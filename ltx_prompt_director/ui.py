@@ -1266,7 +1266,8 @@ class ProjectPreviewPanel(QWidget):
         self.player.stop();self.player.setSource(QUrl());self.pending_preview_path=''
         self.title.setText(name);self._latent_pixmap=QPixmap.fromImage(image)
         self.empty.hide();self.video.hide();self.condition_text.hide();self.latent_image.show();self.latent_image.raise_();self.fit_latent_image()
-        self.export.setEnabled(False);self.fullscreen.setEnabled(False);self.play.setEnabled(False)
+        self.export.setEnabled(False);self.fullscreen.setEnabled(False)
+        self.play.setEnabled(self.transport_in_timeline and self._rendering)
         self.current_frame=image.copy()
 
     def fit_latent_image(self):
@@ -1286,7 +1287,9 @@ class ProjectPreviewPanel(QWidget):
 
     def set_rendering(self,rendering):
         self._rendering=bool(rendering)
-        for control in (self.play,self.stop,self.choose,self.export,self.fullscreen):
+        for control in (self.play, self.stop):
+            control.setVisible(self.transport_in_timeline or not rendering)
+        for control in (self.choose, self.export, self.fullscreen):
             control.setVisible(not rendering)
         for control in (self.seek, self.position):
             control.setVisible(not rendering and not self.transport_in_timeline)
@@ -3821,6 +3824,7 @@ class MainWindow(QMainWindow):
         self.queue_store=QueueStore(self,project_library_path()/"render-queue.json")
         self.panel_rails.buttons[self.render_queue_dock].clicked.connect(self.open_selected_render_preview)
         self.render_queue_panel.list.currentItemChanged.connect(self.render_preview_selection_changed)
+        self.render_queue_panel.list.itemClicked.connect(lambda _: self.open_selected_render_preview())
         self.tabifiedDockWidgetActivated.connect(lambda *_: self.queue_project_panel_width_restore())
         QTimer.singleShot(0, self.restore_startup_workspace)
         self.update_window_title()
@@ -4997,6 +5001,9 @@ class MainWindow(QMainWindow):
         def event(value):
             if value.get('kind')=='preview':
                 self._video_preview_cache[self.resolve_video_key(preview_key)] = {**value,'generation':generation}
+                active = self.render_queue.active
+                if active and active.kind == 'Video' and self.resolve_video_key(active.workspace_key) == self.resolve_video_key(preview_key):
+                    active.preview_event = dict(value)
             if not current(): return
             self.local_video_log.receive_event(value)
             if value.get("kind") == "progress": self.local_video_pill.update_event(value)
@@ -5316,11 +5323,11 @@ class MainWindow(QMainWindow):
             panel.set_rendering(False)
             panel.set_project(job.title, job.output_path)
         elif job and job.kind == 'Video' and job.state in {'Rendering', 'Cancelling'}:
-            value = self._video_preview_cache.get(self.resolve_video_key(job.workspace_key), {})
+            value = job.preview_event
             panel.clear_project()
             panel.title.setText(job.title + ' · Sampling')
             panel.set_rendering(True)
-            if value.get('kind') != 'final' and value.get('path') and job is self.render_queue.active:
+            if value.get('path') and job is self.render_queue.active:
                 self.show_video_render_preview(value)
         else:
             panel.clear_project()
@@ -6492,6 +6499,17 @@ class MainWindow(QMainWindow):
         else:
             self.project_preview_panel.export.setText('Export')
 
+    def play_editing_after_sampling(self):
+        if not getattr(self, '_editing_preview', False):
+            return
+        sequence = self.shot_sequence_panel
+        audio = self.audio_panel.transport
+        if self.workspace_engine == 'shot_sequence':
+            if not sequence._desired_playing:
+                sequence.build_preview()
+        elif self.segments and not audio.playing:
+            audio.play()
+
     def add_preview_video(self, path=None):
         if self.workspace_engine == 'shot_sequence' and self.shot_sequence_panel.owns_preview:
             self.shot_sequence_panel.add_paths([path]) if path else self.shot_sequence_panel.choose()
@@ -6501,6 +6519,11 @@ class MainWindow(QMainWindow):
             self.choose_project_video()
 
     def stop_visible_preview(self):
+        if self.project_preview_panel._rendering and not self.prompt_only_workspace:
+            self.activate_editing_preview()
+            self.audio_panel.transport.pause()
+            self.audio_panel.seek(0)
+            return
         cast = getattr(self, 'cast_preview', None)
         if cast and cast.command('stop'):
             return

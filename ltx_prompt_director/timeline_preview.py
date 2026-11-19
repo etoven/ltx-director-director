@@ -105,8 +105,9 @@ class TimelinePreviewController(QObject):
 
     def begin(self):
         if self.owner.workspace_engine=='shot_sequence':return
-        self.owner.activate_editing_preview()
-        self.dragging=True;self.scrubber.begin()
+        self.dragging=True
+        if not self.panel._rendering:
+            self.scrubber.begin()
 
     def end(self):
         self.dragging=False;self.scrubber.end()
@@ -170,7 +171,10 @@ class TimelinePreviewController(QObject):
 
     def seek(self,seconds,from_audio=False):
         if self.owner.workspace_engine == 'shot_sequence':return
+        was_sampling = self.panel._rendering
         self.owner.activate_editing_preview()
+        if was_sampling:
+            QTimer.singleShot(0, self.owner.play_editing_after_sampling)
         cast = getattr(self.owner, 'cast_preview', None)
         if cast and getattr(self, 'media_offset', None) is not None:
             target = seconds - self.media_offset / 1000

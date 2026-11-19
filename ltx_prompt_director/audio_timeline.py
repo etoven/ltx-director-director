@@ -467,6 +467,11 @@ class AudioTimelinePanel(QFrame):
 
     def update_fields(self):
         clip = self.current()
+        properties = getattr(self, 'properties_button', None)
+        if properties:
+            properties.setEnabled(clip is not None)
+            if clip is None:
+                properties.setChecked(False)
         for field in (self.start, self.end, self.source_in, self.lane, self.mute, self.remove):
             field.setEnabled(clip is not None)
         if clip:

@@ -180,7 +180,10 @@ class GroupedSequence(QObject):
     def play_group(self):
         o=self.owner
 
-        if o.project_preview_panel._rendering:return
+        if o.project_preview_panel._rendering:
+            if not o.segments or o.prompt_only_workspace:
+                return
+            o.audio_panel.seek(o.audio_panel.transport.position)
         cast = getattr(o, 'cast_preview', None)
         if cast and cast.command('toggle'):
             return

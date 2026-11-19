@@ -40,6 +40,7 @@ class RenderJob:
     finished: object = field(default=None,repr=False)
     failed: object = field(default=None,repr=False)
     progress: object = field(default=None,repr=False)
+    preview_event: dict = field(default_factory=dict, repr=False)
     started: object = field(default=None,repr=False)
     cancelled: object = field(default=None,repr=False)
     mode: str = ''

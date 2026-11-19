@@ -21,6 +21,7 @@ MiniMax Keyframes retains its existing conditioning-audio restriction. The refer
 - Put dialogue, subtitle, and conditioning audio strips on the same lane grid. Use rounded pills, elide text at narrow widths, and retain accessible labels or tooltips for icon controls.
 - Start with 28 logical pixels for toolbar buttons, 32 for cue and audio lanes, and 56 for completed-shot thumbnail lanes at 100% scale. Prompt cards retain their inline editing controls within a fixed-height lane.
 - Top-align lanes, properties, and preview content. Place properties below the lane stack. Keep the lane heights consistent and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
+- Keep conditioning audio controls below the lanes. Use one track filter, a monitor-volume menu, and clip properties that activate on selection.
 - Keep a working action reachable after moving it. This includes import, replace, reorder, trim, split, source project, pending edit approval, mute, solo, track filters, and generation options.
 
 ## Playback and preview conventions
@@ -29,9 +30,9 @@ MiniMax Keyframes retains its existing conditioning-audio restriction. The refer
 | --- | --- | --- |
 | Timeline or Shot Sequence | Play/Pause, Stop, frame step, editable playhead position, and ruler seek | Source-specific Export, Fullscreen, and Cast |
 | Completed render | Play/Pause, Stop, frame step, and editable video position | Export, Fullscreen, and Cast |
-| Sampling | Timeline ruler remains available to return to editing | Latest available frame and render status |
+| Sampling | Ruler and transport remain visible. Play and scrubbing start timeline playback | Latest available frame and render status |
 
-Keep the only playback transport in the NLA toolbar. The ruler and editable time field operate the same editing position. Render Queue selects the render source. Seeking the NLA restores editing playback. Only a render with a known time mapping drives the NLA playhead. Use the source's export action, including Bake WebM for Shot Sequence.
+Keep the only playback transport in the NLA toolbar. The ruler and editable time field operate the same editing position. Click a Render Queue tile to show that render, including when the tile is already selected. Scrubbing the NLA during sampling starts editing playback at the scrub position. Only a render with a known time mapping drives the NLA playhead. Use the source's export action, including Bake WebM for Shot Sequence.
 
 A playable cast uses receiver playback and time as the transport state. Live sampling uses the existing cast canvas. Keep the local monitoring audio silent during receiver playback.
 

@@ -39,10 +39,10 @@ def test_reference_look_preserves_current_timeline_controls(tmp_path):
             assert w.timeline_cache_coverage.isVisible() and w.timeline_bottom_scroll.isVisible()
             assert not w.audio_panel.play.isVisible() and not w.audio_panel.time.isVisible()
             assert w.studio.transport.isAncestorOf(w.project_preview_panel.play)
-            assert w.audio_panel.enabled.text()=='Conditioning' and w.audio_panel.edit_controls.isHidden()
+            assert w.audio_panel.enabled.text()=='Conditioning audio' and w.audio_panel.edit_controls.isHidden()
             assert w.audio_panel.canvas.TOP==0
-            assert len(w.audio_panel.findChildren(QLabel,'studioAudioTitle'))==1
-            assert len(w.audio_panel.findChildren(__import__('PySide6.QtWidgets',fromlist=['QPushButton']).QPushButton,'studioFilter'))==4
+            from PySide6.QtWidgets import QComboBox
+            assert w.audio_panel.findChild(QComboBox, 'studioFilter').count() == 4
             assert w.timeline.findChildren(__import__('PySide6.QtWidgets',fromlist=['QWidget']).QWidget,'extensionBlendDiagram')
             w.timeline_cache_coverage.set_coverage([(0,12,True),(12,29.08,False)])
             assert w.studio.dialogue.parentWidget() is sections.tracks

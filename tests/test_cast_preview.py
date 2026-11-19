@@ -81,7 +81,7 @@ def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
                 assert len(pixels)==header['width']*header['height']*4
                 assert '37%' in header['caption'] and '2m 05s' in header['caption']
                 receiver.send(json.dumps(dict(presented=header['sequence'])))
-            assert not panel.play.isVisible() and not panel.seek.isVisible()
+            assert not panel.play.isHidden() and panel.seek.isHidden()
             # Flux uses the same cast destination, including a live draft image.
             flux=QImage(128,96,QImage.Format.Format_RGB888);flux.fill(QColor('#c03060'))
             from PySide6.QtGui import QPixmap

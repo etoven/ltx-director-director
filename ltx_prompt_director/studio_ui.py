@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QObject, QTimer, QEvent, Q
 from PySide6.QtGui import QColor, QPainter, QPen, QIcon, QKeySequence, QShortcut, QDoubleValidator
 from PySide6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QSizePolicy,
     QHBoxLayout, QVBoxLayout, QScrollArea, QDialog, QFormLayout,
-    QDialogButtonBox, QPlainTextEdit, QLayout, QScrollBar, QMenu, QToolButton, QLineEdit)
+    QDialogButtonBox, QPlainTextEdit, QLayout, QScrollBar, QMenu, QToolButton, QLineEdit, QComboBox)
 
 def icon(name):
     return QIcon(str(files('ltx_prompt_director').joinpath(f'assets/studio-{name}.svg')))
@@ -340,6 +340,7 @@ class StudioController(QObject):
         owner.audio_panel.transport.position_changed.connect(lambda _: self.update_playhead())
         from .timeline_sections import TimelineSections
         owner.timeline_sections=TimelineSections(owner,outer,workspace,stack,stack_layout)
+        self.transport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.transport.installEventFilter(self)
         self.update_metrics(owner.settings.value('ui_text_scale', 100, int) / 100)
         self.refresh()
@@ -374,13 +375,11 @@ class StudioController(QObject):
         self.set_sampling(self.preview._rendering)
 
     def set_sampling(self, sampling):
-        wide = self.transport.width() >= round(380 * self.scale)
-        for control in self.frame_buttons:
-            control.setVisible(not sampling and wide)
-        self.time.setVisible(not sampling)
+        if sampling:
+            self.set_time(self.owner.audio_panel.transport.position)
 
     def in_editing_preview(self):
-        return getattr(self.owner, '_editing_preview', False) or self.owner.shot_sequence_panel.owns_preview
+        return self.preview._rendering or getattr(self.owner, '_editing_preview', False) or self.owner.shot_sequence_panel.owns_preview
 
     def update_editing_time(self, position):
         if self.in_editing_preview():
@@ -407,6 +406,9 @@ class StudioController(QObject):
 
     def seek_transport(self, position):
         owner = self.owner
+        if self.preview._rendering:
+            owner.audio_panel.seek(position)
+            return
         cast = getattr(owner, 'cast_preview', None)
         cast_position = position - owner.cast_display_position(0)
         if cast and cast_position >= 0 and cast.command('seek', cast_position / 1000):
@@ -583,27 +585,52 @@ def style_audio(panel, header, row):
     panel.studio_filter=None
     panel.play.hide();panel.time.hide();panel.add.hide();panel.summary.hide()
     panel.handle.hide();panel.collapse.hide()
-    title=next((w for w in header.findChildren(QLabel) if w.text()=='AUDIO'),None)
-    if title:title.setText('AUDIO');title.setObjectName('studioAudioTitle')
-    panel.enabled.setText('Conditioning')
-    row.insertStretch(3,1)
-    panel.add.setText('+ Audio');panel.add.setObjectName('studioAudioButton')
-    # Existing source-range fields remain available on demand.
-    properties=QPushButton('Properties');properties.setObjectName('studioSubtleButton');properties.setCheckable(True)
-    properties.toggled.connect(panel.edit_controls.setVisible);row.addWidget(properties)
+    title = next((label for label in header.findChildren(QLabel) if label.text() == 'AUDIO'), None)
+    if title:
+        title.hide()
+    panel.enabled.setText('Conditioning audio')
+    row.addStretch()
+    track_filter = QComboBox()
+    track_filter.setObjectName('studioFilter')
+    track_filter.setToolTip('Filter conditioning audio lanes')
+    for label, lane in (('All tracks', None), ('Dialogue', 0), ('SFX', 1), ('Music', 2)):
+        track_filter.addItem(label, lane)
+
+    def filter_tracks():
+        panel.studio_filter = track_filter.currentData()
+        panel.canvas.update()
+
+    track_filter.currentIndexChanged.connect(filter_tracks)
+    row.addWidget(track_filter)
+
+    properties = QPushButton('Clip properties')
+    properties.setCheckable(True)
+    properties.setEnabled(False)
+    properties.toggled.connect(panel.edit_controls.setVisible)
+    panel.properties_button = properties
+    row.addWidget(properties)
     panel.edit_controls.hide()
-    for label,lane in (('All',None),('SFX',1),('Dialog',0),('Music',2)):
-        button=QPushButton(label);button.setObjectName('studioFilter');button.setCheckable(True);button.setChecked(lane is None)
-        def changed(checked,key=lane):
-            panel.studio_filter=key
-            for child in header.findChildren(QPushButton):
-                if child.objectName()=='studioFilter':child.setChecked(child.property('lane')==key)
-            panel.canvas.update()
-        button.setProperty('lane',lane);button.clicked.connect(changed);row.addWidget(button)
-    from PySide6.QtWidgets import QSlider
-    volume=QSlider(Qt.Orientation.Horizontal);volume.setRange(0,100);volume.setValue(80);volume.setFixedWidth(80);volume.setToolTip('Audio monitoring volume')
-    volume.valueChanged.connect(lambda value:panel.transport.set_volume(value/100));row.addWidget(volume)
-    row.setContentsMargins(4,2,4,2);row.setSpacing(4)
+
+    from PySide6.QtWidgets import QSlider, QWidgetAction
+    monitor = QToolButton()
+    monitor.setText('Vol')
+    monitor.setAccessibleName('Audio monitor volume')
+    monitor.setToolTip('Audio monitor volume')
+    monitor.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+    menu = QMenu(monitor)
+    volume = QSlider(Qt.Orientation.Horizontal)
+    volume.setRange(0, 100)
+    volume.setValue(80)
+    volume.setMinimumWidth(120)
+    volume.setAccessibleName('Audio monitor volume')
+    volume.valueChanged.connect(lambda value: panel.transport.set_volume(value / 100))
+    action = QWidgetAction(menu)
+    action.setDefaultWidget(volume)
+    menu.addAction(action)
+    monitor.setMenu(menu)
+    row.addWidget(monitor)
+    row.setContentsMargins(4, 2, 4, 2)
+    row.setSpacing(4)
     panel.body.show()
 
 

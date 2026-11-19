@@ -241,6 +241,8 @@ class QueueStore(QObject):
                 elif job.kind=='Image':
                     owner.image_generation_panel.begin();owner.image_generation_dock.show()
         def progress(event):
+            if job.kind == 'Video' and event.get('kind') == 'preview':
+                job.preview_event = dict(event)
             if job.kind=='Video' and str(owner.current_project_id or '')==job.project_id:
                 owner.local_video_log.receive_event(event)
                 if event.get('kind')=='preview':owner.show_video_render_preview(event)
