@@ -28,9 +28,9 @@ class ShotTimeline(QScrollArea):
     trim_requested = Signal(str,int,int)
     split_requested = Signal(str,int)
     LEFT = 94
-    TOP = 50
-    TRACK = 60
-    AUDIO_TRACK = 37
+    TOP = 43
+    TRACK = 56
+    AUDIO_TRACK = 32
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -48,6 +48,7 @@ class ShotTimeline(QScrollArea):
         self.clips = []
         self.playhead = 0.0
         self.coverage=[]
+        self.conditioning_audio = None
         self.replace_target=None
         self.drop_target=None
         self.status_tags=[];self.statuses={}
@@ -177,10 +178,42 @@ class ShotTimeline(QScrollArea):
         return QRectF(self.LEFT+clip['start']*self.scale,self.lane_y(lane)+5,
                       max(1,(clip['end']-clip['start'])*self.scale),(self.AUDIO_TRACK if audio else self.TRACK)-10)
 
+    @property
+    def source_lanes_height(self):
+        return self.TOP + 2 * self.TRACK + 2 * self.AUDIO_TRACK
+
+    def attach_audio(self, panel):
+        if self.conditioning_audio is panel:
+            return
+        self.conditioning_audio = panel
+        panel.scroll.takeWidget()
+        panel.canvas.setParent(self.canvas)
+        panel.canvas.show()
+        panel.timeline_scroll = self
+        self.resize_canvas()
+
+    def detach_audio(self):
+        panel = self.conditioning_audio
+        if panel is None:
+            return
+        self.conditioning_audio = None
+        panel.timeline_scroll = panel.scroll
+        panel.scroll.setWidget(panel.canvas)
+        self.resize_canvas()
+
     def resize_canvas(self):
-        if self._fit:self.scale=max(.2,(self.viewport().width()-self.LEFT-28)/max(1,self.total))
-        self.canvas.resize(max(self.viewport().width(),round(self.LEFT+self.total*self.scale+28)),
-                           max(self.viewport().height(),self.TOP+2*self.TRACK+2*self.AUDIO_TRACK+24))
+        if self._fit:self.scale=max(.2,(self.viewport().width()-self.LEFT-28)/max(1,self.total,self.conditioning_audio.audio_extent if self.conditioning_audio else 0))
+        panel = self.conditioning_audio
+        duration = max(self.total, panel.audio_extent if panel else 0)
+        width = max(self.viewport().width(), round(self.LEFT + duration * self.scale + 28))
+        height = self.source_lanes_height
+        if panel is not None:
+            panel.canvas.setGeometry(0, height, width, panel.lane_count * panel.canvas.ROW)
+            height += panel.lane_count * panel.canvas.ROW
+            desired_height = self.source_lanes_height + min(3, panel.lane_count) * panel.canvas.ROW + 2
+            self.setMinimumHeight(150)
+            self.setMaximumHeight(desired_height)
+        self.canvas.resize(width, max(self.viewport().height(), height))
         self.canvas.update()
         self.view_changed.emit()
 

@@ -2,6 +2,8 @@
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from importlib.resources import files
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 import json
 import contextlib
 import mimetypes
@@ -13,6 +15,7 @@ import time
 from urllib.parse import urlsplit
 from PySide6.QtCore import QObject,Signal,QTimer,Qt
 from PySide6.QtGui import QImage,QColor
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QPushButton,QMenu
 
 
@@ -45,8 +48,9 @@ class PreviewMediaServer:
                 path=server.media
                 if name!='media' or path is None:self.send_error(404);return
                 try:
-                    with Path(path).open('rb') as stream:
-                        size=os.fstat(stream.fileno()).st_size;start=0;end=max(0,size-1)
+                    with (BytesIO(path) if isinstance(path, bytes) else Path(path).open('rb')) as stream:
+                        size=len(path) if isinstance(path, bytes) else os.fstat(stream.fileno()).st_size
+                        start=0;end=max(0,size-1)
                         requested=self.headers.get('Range','')
                         if requested.startswith('bytes='):
                             try:
@@ -56,7 +60,7 @@ class PreviewMediaServer:
                                 if start<0 or start>=size or end<start:raise ValueError()
                             except ValueError:self.send_error(416);return
                         self.send_response(206 if requested else 200)
-                        self.send_header('Content-Type',mimetypes.guess_type(str(path))[0] or 'application/octet-stream')
+                        self.send_header('Content-Type','video/webm' if isinstance(path, bytes) else mimetypes.guess_type(str(path))[0] or 'application/octet-stream')
                         self.send_header('Access-Control-Allow-Origin','*');self.send_header('Accept-Ranges','bytes')
                         self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(end-start+1 if size else 0))
                         if requested:self.send_header('Content-Range',f'bytes {start}-{end}/{size}')
@@ -119,8 +123,12 @@ class CastPreviewController(QObject):
         super().__init__(owner);self.owner=owner;self.devices={};self.browser=None;self.device=None;self.server=None
         self.source='video';self.signature=None;self.busy=False;self.generation=0;self.closed=threading.Event()
         self.snapshot=None;self.snapshot_key=None;self.retry_after=0
-        self.button=QPushButton('Cast…');self.button.setObjectName('castPreview');self.button.setToolTip('Watch Video Preview or Flux images on a Chromecast')
-        owner.network_render.destination_layout.addWidget(self.button)
+        self.button=QPushButton('Cast');self.button.setObjectName('castPreview');self.button.setToolTip('Watch Video Preview or Flux images on a Chromecast')
+        owner.project_preview_panel.cast_controller = self
+        owner.local_video_log.add_header_action(self.button)
+        self.restore_mute = None
+        self.media_url = None
+        self.commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix='director-cast')
         self.button.clicked.connect(self.menu);self.device_found.connect(self.found)
         self.status.connect(lambda message:owner.statusBar().showMessage(message,8000))
         self.timer=QTimer(self);self.timer.setInterval(1000//24);self.timer.timeout.connect(self.update)
@@ -154,11 +162,67 @@ class CastPreviewController(QObject):
         menu.exec(self.button.mapToGlobal(self.button.rect().bottomLeft()))
 
     def start(self,key,source='video'):
-        continuous=self.device is self.devices[key] and self.signature==('live',) and not self.busy
-        self.generation+=1;self.device=self.devices[key];self.source=source
-        if not continuous:self.signature=None;self.busy=False
+        continuous = self.device is self.devices[key] and self.signature == ('live',)
+        if not continuous:
+            self.generation += 1
+            self.signature = None
+            self.busy = False
+            self.media_url = None
+        self.device = self.devices[key]
+        self.source = source
         self.snapshot_key=None;self.retry_after=0
-        self.button.setText('Casting · '+self.device.name);self.timer.start();self.update()
+        self.button.setText('Casting'); self.button.setToolTip('Casting to ' + self.device.name);self.timer.start();self.update()
+
+    def command(self, name, value=None):
+        if self.device is None or not self.media_url or self.busy:
+            return False
+        controller = self.device.media_controller
+        session = self.generation
+        def send():
+            if session != self.generation:
+                return
+            try:
+                if name == 'toggle':
+                    controller.pause() if controller.status.player_state == 'PLAYING' else controller.play()
+                elif name == 'seek':
+                    paused = controller.status.player_state != 'PLAYING'
+                    controller.seek(value)
+                    if paused:
+                        controller.pause()
+                elif name == 'stop':
+                    controller.seek(0)
+                    controller.pause()
+            except Exception as error:
+                self.status.emit('Chromecast transport: ' + str(error)[:160])
+        self.commands.submit(send)
+        return True
+
+    def sync_receiver(self, panel):
+        status = getattr(self.device.media_controller, "status", None)
+        if not self.media_url or status is None or status.content_id != self.media_url:
+            return
+        duration = round(max(0, getattr(status, 'duration', 0) or 0) * 1000)
+        if duration and not getattr(self.owner, '_editing_preview', False) and panel.duration != duration:
+            panel.duration_changed(duration)
+        position = round(max(0, status.adjusted_current_time) * 1000)
+        playing = status.player_state == 'PLAYING'
+        panel.position_changed(self.owner.cast_display_position(position))
+        panel.playback_changed(QMediaPlayer.PlaybackState.PlayingState if playing else QMediaPlayer.PlaybackState.PausedState)
+        self.owner.sync_cast_playhead(position)
+
+    def mute_local(self, mute):
+        panel = self.owner.project_preview_panel
+        audio = self.owner.audio_panel.transport
+        if mute and self.restore_mute is None:
+            audio.suppressed = True
+            panel.player.pause()
+            audio.pause()
+            self.restore_mute = panel.audio.isMuted()
+            panel.audio.setMuted(True)
+        elif not mute and self.restore_mute is not None:
+            panel.audio.setMuted(self.restore_mute)
+            self.restore_mute = None
+            audio.suppressed = False
 
     def update(self):
         if self.device is None or self.closed.is_set():return
@@ -183,11 +247,24 @@ class CastPreviewController(QObject):
             if server is not None and not server.closed.is_set():server.push(*self.snapshot)
         path=panel.pending_preview_path
         attached=self.source=='video' and not panel._rendering and path and Path(path).suffix.lower() in {'.mp4','.mov','.mkv','.webm'} and Path(path).is_file()
-        signature=('media',path) if attached else ('live',)
-        if signature==self.signature or self.busy or time.monotonic()<self.retry_after:return
+        buffer = getattr(panel, '_memory_buffer', None)
+        memory = (self.source == 'video' and not panel._rendering and buffer is not None and buffer.isOpen())
+        attached = bool(attached or memory)
+        signature = ('memory', panel._source_generation) if memory else ('media', path) if attached else ('live',)
+        if signature == self.signature:
+            if attached and not self.busy:
+                self.sync_receiver(panel)
+            return
+        if self.busy or time.monotonic() < self.retry_after:
+            return
+        self.media_url = None
+        was_playing = panel.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        self.mute_local(bool(attached))
         self.signature=signature;self.busy=True;device=self.device;generation=self.generation;snapshot=self.snapshot
         position=panel.player.position()/1000
         existing=self.server
+        panel_generation = panel._source_generation
+        memory_data = buffer.data() if memory else None
         def connect():
             error='';created=None
             try:
@@ -204,9 +281,13 @@ class CastPreviewController(QObject):
                 device.wait(timeout=8)
                 if generation!=self.generation or self.closed.is_set():return
                 if attached:
-                    server.media=Path(path)
-                    device.media_controller.play_media(server.url(host,'media'),mimetypes.guess_type(path)[0] or 'video/mp4',
-                        title='Prompt Director · Video Preview',stream_type='BUFFERED',current_time=position)
+                    server.media = bytes(memory_data) if memory_data is not None else Path(path)
+                    media_url = server.url(host, f'media?source={generation}-{panel_generation}')
+                    device.media_controller.play_media(media_url, mimetypes.guess_type(path)[0] or 'video/mp4',
+                        title='Prompt Director · Video Preview', stream_type='BUFFERED',
+                        current_time=position, autoplay=was_playing)
+                    if generation == self.generation:
+                        self.media_url = media_url
                 else:
                     from pychromecast.controllers.dashcast import DashCastController
                     receiver=getattr(device,'_director_canvas_receiver',None)
@@ -230,10 +311,13 @@ class CastPreviewController(QObject):
         self.busy=False
         if error:
             self.status.emit(error);self.signature=None;self.retry_after=time.monotonic()+3
+            self.mute_local(False)
 
     def stop(self):
-        self.generation+=1;device=self.device;self.device=None;self.timer.stop();self.button.setText('Cast…')
+        self.generation+=1;device=self.device;self.device=None;self.timer.stop();self.button.setText('Cast')
         self.busy=False;self.signature=None;self.snapshot=None;self.snapshot_key=None
+        self.media_url = None
+        self.mute_local(False)
         if device:
             def stop_device():
                 with contextlib.suppress(Exception):device.quit_app()
@@ -243,6 +327,7 @@ class CastPreviewController(QObject):
 
     def close(self):
         self.closed.set();self.stop()
+        self.commands.shutdown(wait=False, cancel_futures=True)
         def disconnect():
             if self.browser:self.browser.stop_discovery()
             for device in self.devices.values():

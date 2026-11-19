@@ -24,8 +24,8 @@ def test_reference_look_preserves_current_timeline_controls(tmp_path):
             w.refresh_timeline();w.resize(1500,1250);w.show();w.resizeDocks([w.timeline_dock],[1000],Qt.Orientation.Vertical)
             w.timeline_scale.setValue(24)
             for _ in range(8):APP.processEvents()
-            sections=w.timeline_sections;s=sections.splitter
-            s.setSizes([285,100,240,155]);QTest.qWait(50)
+            sections=w.timeline_sections
+            QTest.qWait(50)
             card=w.timeline.itemWidget(w.timeline.item(0));body=card.content.layout()
             assert body.itemAt(1).widget() is card.preview
             badge=card.content.findChild(QLabel,'mediaBadge')
@@ -37,15 +37,16 @@ def test_reference_look_preserves_current_timeline_controls(tmp_path):
             assert abs(w.extension_brackets.mapTo(w.editor_root,QPoint(0,0)).x()-w.timeline.viewport().mapTo(w.editor_root,QPoint(0,0)).x())<=2
             assert w.studio.transport.isVisible() and w.studio_snap.isVisible()
             assert w.timeline_cache_coverage.isVisible() and w.timeline_bottom_scroll.isVisible()
-            assert w.audio_panel.play.isVisible() and w.audio_panel.time.isVisible()
-            assert w.audio_panel.enabled.text()=='Conditioning' and w.audio_panel.edit_controls.isVisible()
-            assert w.audio_panel.canvas.TOP==26
+            assert not w.audio_panel.play.isVisible() and not w.audio_panel.time.isVisible()
+            assert w.studio.transport.isAncestorOf(w.project_preview_panel.play)
+            assert w.audio_panel.enabled.text()=='Conditioning' and w.audio_panel.edit_controls.isHidden()
+            assert w.audio_panel.canvas.TOP==0
             assert len(w.audio_panel.findChildren(QLabel,'studioAudioTitle'))==1
             assert len(w.audio_panel.findChildren(__import__('PySide6.QtWidgets',fromlist=['QPushButton']).QPushButton,'studioFilter'))==4
             assert w.timeline.findChildren(__import__('PySide6.QtWidgets',fromlist=['QWidget']).QWidget,'extensionBlendDiagram')
             w.timeline_cache_coverage.set_coverage([(0,12,True),(12,29.08,False)])
-            old=s.sizes();handle=s.handle(1);s.moveSplitter(handle.y()-20,1);APP.processEvents()
-            assert s.sizes()[0]<old[0] and s.sizes()[1]>old[1]
+            assert w.studio.dialogue.parentWidget() is sections.tracks
+            assert w.audio_panel.scroll.y() == w.studio.dialogue.y() + w.studio.dialogue.height()
             assert [item.prompt for item in w.segments]==[text*4,'Enter text prompt…']
             w.timeline_dock.widget().grab().save(str(tmp_path/'reference-timeline.png'))
             w.set_project_type('minimax_frames');APP.processEvents()

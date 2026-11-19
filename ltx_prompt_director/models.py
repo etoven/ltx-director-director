@@ -28,6 +28,7 @@ class Segment:
     render_group: int = 0
     source_project_id: str = ""
     source_prompt_type: str = ""
+    subtitle: str = ""
 
     def __post_init__(self) -> None:
         self.id = self.id or str(uuid4())

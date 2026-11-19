@@ -1,0 +1,42 @@
+# Director timeline and Video Preview
+
+Director uses one NLA editor in every timeline workspace. The workspace decides which lanes are present. Placement, time navigation, and preview controls follow the same rules.
+
+## Workspace layout
+
+| Workspace | Lanes in order | Preview when seeking the timeline |
+| --- | --- | --- |
+| LTX Video | Prompts, Dialogue, Subtitles, conditioning audio | Conditioning media or the applicable render |
+| MiniMax Keyframes | Prompts, Dialogue, Subtitles | Assembled group playback when media is available |
+| MiniMax References | Prompts, Dialogue, Subtitles, conditioning audio | Assembled group playback when media is available |
+| Shot Sequence | Video A/B, linked source audio A/B, conditioning audio | Continuous Shot Sequence preview |
+| Prompt Refinement | Prompt editor | No editing timeline |
+
+MiniMax Keyframes retains its existing conditioning-audio restriction. The reference and conditioning image guides sit outside the timed lanes. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
+
+## Timeline conventions
+
+- Put Add at the left of the toolbar. Group Snap, zoom, Fit, and overflow on the right. Use overflow or a strip context menu for less frequent commands.
+- Use one time ruler, horizontal scroll position, zoom scale, and gold playhead across the lane stack. A lane added later uses the same time-to-pixel mapping. Scroll the lane area when it cannot fit.
+- Put dialogue, subtitle, and conditioning audio strips on the same lane grid. Use rounded pills, elide text at narrow widths, and retain accessible labels or tooltips for icon controls.
+- Start with 28 logical pixels for toolbar buttons, 32 for cue and audio lanes, and 56 for completed-shot thumbnail lanes at 100% scale. Prompt cards retain their inline editing controls within a fixed-height lane.
+- Top-align lanes, properties, and preview content. Place properties below the lane stack. Keep the lane heights consistent and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
+- Keep a working action reachable after moving it. This includes import, replace, reorder, trim, split, source project, pending edit approval, mute, solo, track filters, and generation options.
+
+## Playback and preview conventions
+
+| Source | NLA toolbar | Video Preview |
+| --- | --- | --- |
+| Timeline or Shot Sequence | Play/Pause, Stop, frame step, editable playhead position, and ruler seek | Source-specific Export, Fullscreen, and Cast |
+| Completed render | Play/Pause, Stop, frame step, and editable video position | Export, Fullscreen, and Cast |
+| Sampling | Timeline ruler remains available to return to editing | Latest available frame and render status |
+
+Keep the only playback transport in the NLA toolbar. The ruler and editable time field operate the same editing position. Render Queue selects the render source. Seeking the NLA restores editing playback. Only a render with a known time mapping drives the NLA playhead. Use the source's export action, including Bake WebM for Shot Sequence.
+
+A playable cast uses receiver playback and time as the transport state. Live sampling uses the existing cast canvas. Keep the local monitoring audio silent during receiver playback.
+
+Place Video Preview actions on the Copy output row. Use the vertical divider to resize the preview and expanded verbose output. Keep this divider outside the NLA editor.
+
+## Review checklist
+
+Open each stock workspace with representative content. Check lane order, horizontal alignment and scrolling, action placement, hidden controls, and top alignment at normal and narrow sizes. Switch between workspaces while maximized, then reopen with the same settings and verify saved dock sizes. Open a completed render, switch to a sampling preview, and seek the timeline to return. Capture the running app for review.

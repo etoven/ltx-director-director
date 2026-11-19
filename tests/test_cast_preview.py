@@ -25,10 +25,12 @@ def wait_for(condition):
 
 
 def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
-    calls=[];stops=[];canvases=[]
+    calls=[];stops=[];canvases=[];commands=[]
+    status=SimpleNamespace(content_id=None, player_state="PAUSED", duration=1, adjusted_current_time=.4)
     device=SimpleNamespace(name='Living Room TV',uuid='fixture',cast_info=SimpleNamespace(host='127.0.0.1'),
         wait=lambda **kwargs:None,register_handler=lambda handler:None,quit_app=lambda:stops.append(True),
-        _director_canvas_receiver=SimpleNamespace(load_url=lambda url,**kwargs:canvases.append(url)),media_controller=SimpleNamespace(play_media=lambda *args,**kwargs:calls.append((args,kwargs)),stop=lambda:stops.append(True)),disconnect=lambda:None)
+        _director_canvas_receiver=SimpleNamespace(load_url=lambda url,**kwargs:canvases.append(url)),media_controller=SimpleNamespace(play_media=lambda *args,**kwargs:calls.append((args,kwargs)),stop=lambda:stops.append(True), status=status, play=lambda:commands.append("play"),
+        pause=lambda:commands.append("pause"), seek=lambda value:commands.append(("seek", value))),disconnect=lambda:None)
     settings=QSettings(str(tmp_path/'settings.ini'),QSettings.Format.IniFormat)
     with patch('ltx_prompt_director.ui.QSettings',return_value=settings),patch.object(MainWindow,'restore_startup_workspace'):
         w=MainWindow();w._close_saves_queued=True;w.resize(1300,900);w.show()
@@ -54,6 +56,16 @@ def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
             with urllib.request.urlopen(request,timeout=3) as response:
                 assert response.status==206 and response.read()==video.read_bytes()[:64]
                 assert response.headers['Accept-Ranges']=='bytes'
+            status.content_id = url
+            wait_for(lambda: cast.media_url == url and not cast.busy)
+            assert panel.audio.isMuted()
+            cast.sync_receiver(panel)
+            assert panel.seek.value() == 400
+            assert cast.command('toggle')
+            assert cast.command('seek', .6)
+            assert cast.command('stop')
+            wait_for(lambda:len(commands)==5)
+            assert commands == ['play', ('seek', .6), 'pause', ('seek', 0), 'pause']
             # Live sampling switches the same receiver to a streaming endpoint.
             job=RenderJob('Live MiniMax','', 'network','MiniMax H3','Video',state='Rendering',percent=37,eta_seconds=125)
             w.render_queue.jobs.append(job);panel.set_rendering(True);cast.update()

@@ -60,9 +60,7 @@ class LatentFramePlayer(QObject):
             self.timer.start()
         else:
             self.timer.stop()
-        text = '❚❚ Pause' if playing else '▶ Play'
-        self.panel.play.setText(text)
-        self.panel.fullscreen_window.play.setText(text)
+        self.panel.set_playing_controls(playing)
 
     def tick(self):
         self.position = int((time.monotonic() - self.origin) * 1000) % self.duration

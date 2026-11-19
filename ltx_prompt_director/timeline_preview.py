@@ -104,7 +104,8 @@ class TimelinePreviewController(QObject):
         return self.owner.workspace_revision,self.owner.current_project_id,self.owner.project_type,self.owner._edit_serial
 
     def begin(self):
-        if self.panel._rendering or self.owner.workspace_engine=='shot_sequence':return
+        if self.owner.workspace_engine=='shot_sequence':return
+        self.owner.activate_editing_preview()
         self.dragging=True;self.scrubber.begin()
 
     def end(self):
@@ -112,7 +113,7 @@ class TimelinePreviewController(QObject):
 
     def cancel(self):
         self.serial+=1;self.epoch+=1;self.timer.stop();self.pending_seek=None;self.dragging=False;self.queued=False;self.scrubber.cancel()
-        self.static_key=None;self.follow_playback=False
+        self.static_key=None;self.follow_playback=False;self.media_offset=None
         if self.audio_muted_before is not None:
             self.panel.audio.setMuted(self.audio_muted_before);self.audio_muted_before=None
         if self.owner.ruler._scrubbing:self.owner.ruler._scrubbing=False;self.owner.ruler.releaseMouse()
@@ -121,6 +122,16 @@ class TimelinePreviewController(QObject):
         if not self.panel._rendering and self.panel.duration>0 and self.panel.player.source().isLocalFile():self.scrubber.begin()
 
     def seek_player(self,position):
+        cast = getattr(self.owner, 'cast_preview', None)
+        offset = (getattr(self, 'media_offset', None) or 0) if getattr(self.owner, '_editing_preview', False) else 0
+        if cast and position >= offset and cast.command('seek', (position - offset) / 1000):
+            return
+        if self.owner.shot_sequence_panel.owns_preview:
+            self.owner.shot_sequence_panel.scrub_sequence(position)
+            return
+        if getattr(self.owner, '_editing_preview', False):
+            self.seek(position / 1000)
+            return
         if self.panel.latent_player.active:
             self.panel.seek_to(position)
             return
@@ -129,6 +140,10 @@ class TimelinePreviewController(QObject):
         self.scrubber.seek(position)
 
     def audio_play_state(self,playing):
+        if getattr(self.owner, '_editing_preview', False) and not self.panel._memory_preview:
+            from PySide6.QtMultimedia import QMediaPlayer
+            state = QMediaPlayer.PlaybackState.PlayingState if playing else QMediaPlayer.PlaybackState.PausedState
+            self.panel.playback_changed(state)
         grouped=getattr(self.owner,'grouped_sequence',None)
         if grouped and grouped.enabled and self.owner.workspace_engine!='shot_sequence':
             if playing:grouped.activate_timeline(self.owner.audio_panel.transport.position/1000,True)
@@ -154,12 +169,19 @@ class TimelinePreviewController(QObject):
         self.seek(position/1000,from_audio=True)
 
     def seek(self,seconds,from_audio=False):
-        if self.panel._rendering or self.owner.workspace_engine=='shot_sequence':return
+        if self.owner.workspace_engine == 'shot_sequence':return
+        self.owner.activate_editing_preview()
+        cast = getattr(self.owner, 'cast_preview', None)
+        if cast and getattr(self, 'media_offset', None) is not None:
+            target = seconds - self.media_offset / 1000
+            if 0 <= target <= self.panel.player.duration() / 1000 and cast.command('seek', target):
+                return
         self.from_audio=from_audio
         grouped=getattr(self.owner,'grouped_sequence',None)
         if grouped and grouped.enabled:
             grouped.activate_timeline(seconds,self.owner.audio_panel.transport.playing)
             self.owner.ruler.playhead=seconds;self.owner.ruler.update()
+            self.owner.studio.update_playhead()
             return
         self.latest=max(0.,min(float(seconds),self.owner.total_duration()))
         if not from_audio:
@@ -198,18 +220,26 @@ class TimelinePreviewController(QObject):
         kind=result['kind']
         if kind=='empty':return
         self.owner.project_preview_dock.show()
+        self.owner.project_preview_dock.raise_()
+        self.panel.duration_changed(round(self.owner.total_duration() * 1000))
+        self.panel.position_changed(round(self.latest * 1000))
+        self.panel.play.setEnabled(True)
         if kind=='text':
+            self.media_offset = None
             key=('text',result['name'],result['text'])
             if self.static_key==key and not self.panel.condition_text.isHidden():return
             self.static_key=key
             self.pending_seek=None;self.scrubber.cancel()
-            self.panel.show_conditioning_text(result['name'],result['text']);return
+            self.panel.show_conditioning_text(result['name'],result['text'])
+            self.refresh_transport();return
         if kind=='image':
+            self.media_offset = None
             key=('image',result['name'],result.get('identity',result['image'].cacheKey()))
             if self.static_key==key and not self.panel.latent_image.isHidden():return
             self.static_key=key
             self.pending_seek=None;self.scrubber.cancel()
-            self.panel.show_static_image('Conditioning image · '+result['name'],result['image']);return
+            self.panel.show_static_image('Conditioning image · '+result['name'],result['image'])
+            self.refresh_transport();return
         self.static_key=None
         rendered=kind=='rendered'
         self.follow_playback=self.from_audio and self.owner.audio_panel.transport.playing
@@ -220,12 +250,19 @@ class TimelinePreviewController(QObject):
             self.panel.audio.setMuted(not rendered or conditioning_audio or bool(self.audio_muted_before))
         name=result['name'] if rendered else 'Conditioning video · '+result['name']
         position=result['position'];path=result['path']
+        self.media_offset = round(self.latest * 1000) - position
         current=self.panel.pending_preview_path==path and self.panel.player.source().toLocalFile()==path
         self.pending_seek=(path,position,audible)
         if not current:self.panel.set_project(name,path)
         else:self.panel.title.setText(name)
         from PySide6.QtMultimedia import QMediaPlayer
         if current and self.panel.player.mediaStatus() in {QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia,QMediaPlayer.MediaStatus.BufferingMedia}:self._apply_seek()
+
+    def refresh_transport(self):
+        self.panel.duration_changed(round(self.owner.total_duration() * 1000))
+        self.panel.position_changed(round(self.latest * 1000))
+        self.panel.play.setEnabled(True)
+        self.panel.stop.setEnabled(True)
 
     def _media_ready(self,status):
         from PySide6.QtMultimedia import QMediaPlayer
@@ -237,6 +274,7 @@ class TimelinePreviewController(QObject):
         path,position,audible=self.pending_seek
         if self.panel.player.source().toLocalFile()!=path:return
         self.pending_seek=None;self.panel._initial_media_pending=False
+        self.refresh_transport()
         if self.follow_playback and self.owner.audio_panel.transport.playing:
             self.scrubber.cancel()
             if abs(self.panel.player.position()-position)>110:self.panel.player.setPosition(position)

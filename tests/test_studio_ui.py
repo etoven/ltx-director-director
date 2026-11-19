@@ -17,17 +17,20 @@ def test_studio_transport_snap_and_three_native_groups(tmp_path):
         w.resize(1500,950);w.show();APP.processEvents();w.autofit_timeline();APP.processEvents()
         assert [w.render_group_duration(group) for group in range(3)]==[15,15,15]
         assert len(w.extension_brackets.spans())==3
-        assert w.extension_transition(1)['overlap']==1
+        assert w.extension_transition(1)['overlap']==22/24
         assert w.segments[0].prompt=='Keep this shot and wording.'
         w.studio_snap.setChecked(True)
-        assert snap(w,14.95,100)==15
+        boundary = w.grouped_sequence.display_durations()[0]
+        assert snap(w,boundary-.02,100)==boundary
         w.studio_snap.click()
-        assert snap(w,14.95,100)==14.95
-        assert not w.studio.play.icon().isNull() and w.studio.play.text()==''
-        image=w.studio.play.grab().toImage()
-        assert image.pixelColor(0,0).name()=='#1c1d25'
-        w.studio.play.click();assert w.audio_panel.transport.playing
-        w.studio.play.click();assert not w.audio_panel.transport.playing
+        assert snap(w,boundary-.02,100)==boundary-.02
+        assert w.audio_panel.play.isHidden()
+        w.activate_editing_preview()
+        w.project_preview_panel.play.setEnabled(True)
+        w.project_preview_panel.play.click()
+        assert w.audio_panel.transport.playing
+        w.project_preview_panel.play.click()
+        assert not w.audio_panel.transport.playing
         before=[segment.to_dict() for segment in w.segments]
         payload=w.project_payload(False);w.load_project_payload(copy.deepcopy(payload));APP.processEvents()
         assert [segment.to_dict() for segment in w.segments]==before

@@ -14,7 +14,7 @@ from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,
                               QDoubleSpinBox,QSpinBox,QListWidget,QListWidgetItem,QAbstractItemView,
-                              QSplitter,QMessageBox,QProgressBar)
+                              QDialog,QDialogButtonBox,QFormLayout,QMenu,QToolButton,QMessageBox,QProgressBar,QSizePolicy)
 from .models import Segment
 from .media import prepare_media, safe_media_filename, TIMELINE_VIDEO_SUFFIXES
 from .project_archive import materialize_source
@@ -93,8 +93,10 @@ class ShotSequencePanel(QWidget):
         self._build_timer=QTimer(self);self._build_timer.setSingleShot(True);self._build_timer.setInterval(180)
         self._build_timer.timeout.connect(self._start_cached_preview)
         layout=QVBoxLayout(self)
-        heading=QLabel('SHOT SEQUENCE · completed movies');heading.setObjectName('previewTitle')
-        layout.addWidget(heading)
+        layout.setContentsMargins(7, 2, 7, 2)
+        layout.setSpacing(4)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        row_title = QLabel('Shot properties')
         row=ControlRow()
         self.blend=QComboBox();self.blend.addItems(MODES)
         self.side=QComboBox();self.side.addItem('Source side','source');self.side.addItem('Destination side','destination')
@@ -104,13 +106,16 @@ class ShotSequencePanel(QWidget):
         self.width=QSpinBox();self.height=QSpinBox()
         for field,value in [(self.width,1280),(self.height,704)]:field.setRange(32,8192);field.setSingleStep(2);field.setValue(value)
         row2=ControlRow()
+        self.export_settings = QWidget(self)
+        self.export_settings.setLayout(row2)
+        self.export_settings.hide()
         for text,widget in [('Blend',self.blend),('Overlap',self.overlap),('Side',self.side),('Width',self.width),('Height',self.height),('CRF',self.crf)]:
             target=row2 if text in {"Width","Height","CRF"} else row
             target.addWidget(QLabel(text));target.addWidget(widget)
-        layout.addLayout(row)
-        row2.addStretch();layout.addLayout(row2)
-        split=QSplitter(Qt.Orientation.Vertical)
+        row2.addStretch()
         left=QWidget();column=QVBoxLayout(left)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(2)
         self.shots=ShotTimeline()
         self.shots.movies_dropped.connect(self.add_paths)
         self.shots.movies_replaced.connect(self.replace_paths)
@@ -127,66 +132,79 @@ class ShotSequencePanel(QWidget):
         self.shots.items.itemSelectionChanged.connect(self.sync_transition_controls)
         for signal in (self.blend.currentIndexChanged,self.overlap.valueChanged,self.side.currentIndexChanged):
             signal.connect(self.transition_changed)
-        column.addWidget(QLabel('NLA timeline · thumbnail strips · drag scrubhead to seek · green cached / red rebuilding'))
-        column.addWidget(self.shots,1)
+        self.shots.setFixedHeight(self.shots.TOP + 2*self.shots.TRACK + 2*self.shots.AUDIO_TRACK + 2)
+        column.addWidget(self.shots, 1)
+        self.lane_footer = QVBoxLayout()
+        self.lane_footer.setContentsMargins(0, 0, 0, 0)
+        self.lane_footer.setSpacing(0)
+        column.addLayout(self.lane_footer)
         self.audio_layout=QVBoxLayout()
         self.audio_layout.setContentsMargins(0,0,0,0)
         column.addLayout(self.audio_layout)
-        buttons=ControlRow()
+        buttons=QHBoxLayout()
+        buttons.setSpacing(4)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        overflow = QToolButton()
+        overflow.setText('⋯')
+        overflow.setFixedSize(28, 28)
+        overflow.setToolTip('Shot actions')
+        overflow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(overflow)
+        overflow.setMenu(menu)
         self.timeline_buttons=[]
         actions=[('Add shots…','add',self.choose,'Import completed movie files'),
                  ('Collection previews…','collection',self.add_collection_movies,'Add saved rendered previews from other projects in this collection'),
                  ('Source project…','collection',owner.open_combined_source,'Open this shot’s original prompts, workflow and reference images'),
                  ('Restore full clips','restore',self.restore_full_clips,'Restore each movie to its full source duration'),
                  ('Remove','remove',self.remove,'Remove selected shots from the sequence'),
-                 ('','earlier',lambda:self.move(-1),'Move selected shot earlier'),
-                 ('','later',lambda:self.move(1),'Move selected shot later'),
+                 ('Move earlier','earlier',lambda:self.move(-1),'Move selected shot earlier'),
+                 ('Move later','later',lambda:self.move(1),'Move selected shot later'),
                  ('','zoom-out',lambda:self.shots.zoom(.8),'Zoom out'),
                  ('','zoom-in',lambda:self.shots.zoom(1.25),'Zoom in'),
                  ('Fit','fit',self.shots.fit,'Fit the entire sequence in the timeline')]
         for title,icon,action,hint in actions:
             button=QPushButton(title);button.clicked.connect(action)
             button.setIcon(QIcon(str(files('ltx_prompt_director').joinpath('assets/toolbar-delete.svg'))) if icon=='remove' else shot_icon(icon))
-            button.setIconSize(QSize(24,24));button.setMinimumHeight(34)
+            button.setIconSize(QSize(17,17));button.setFixedHeight(28)
             button.setToolTip(hint);button.setAccessibleName(hint)
-            if not title:button.setFixedWidth(40)
-            self.timeline_buttons.append(button);buttons.addWidget(button)
-        buttons.addStretch()
-        column.addLayout(buttons)
-        self.preview=player_class(self)
-        self.preview.play.clicked.disconnect(self.preview.toggle_playback)
-        self.preview.play.clicked.connect(self.toggle_sequence_playback)
-        self.preview.choose.setText('Add Shots…');self.preview.choose.setIcon(shot_icon('add'))
-        self.preview.export.setText('Bake WebM…');self.preview.export.setIcon(shot_icon('bake'))
-        self.preview.choose_requested.connect(self.choose)
-        self.preview.export_requested.connect(self.bake)
-        self.preview.video_dropped.connect(lambda path:self.add_paths([path]))
-        split.addWidget(self.preview);split.addWidget(left)
-        split.setStretchFactor(0,3);split.setStretchFactor(1,1)
+            self.timeline_buttons.append(button)
+            if icon in {'zoom-out', 'zoom-in', 'fit'}:
+                button.setText('')
+                button.setFixedWidth(28)
+                buttons.addWidget(button)
+            else:
+                button.setParent(left)
+                button.hide()
+                if icon not in {'add'} and title != 'Collection previews…':
+                    menu.addAction(button.icon(), title, button.click)
+        buttons.addWidget(overflow)
+        self.navigation = QWidget(self)
+        self.navigation.setLayout(buttons)
+        self.navigation.setFixedHeight(28)
+        self.navigation.hide()
+        column.addWidget(row_title)
+        column.addLayout(row)
+        self.preview = owner.project_preview_panel
+        layout.addWidget(left)
         self._audio_scrub=AudioScrubber(self.preview.player,self)
         self.shots.seek_requested.connect(self.scrub_sequence)
         self.shots.frame_seek_requested.connect(self.step_sequence)
         self.shots.scrub_started.connect(self._audio_scrub.begin)
         self.shots.scrub_finished.connect(self._audio_scrub.end)
-        for slider,callback in ((self.preview.seek,self.preview.seek_to),
-                                (self.preview.fullscreen_window.seek,self.preview.fullscreen_window.seek_to)):
-            slider.seek_requested.disconnect(callback)
-            slider.seek_requested.connect(self.scrub_sequence)
-            slider.scrub_started.connect(self._audio_scrub.begin)
-            slider.scrub_finished.connect(self._audio_scrub.end)
         self.preview.player.positionChanged.connect(self.sequence_position_changed)
         self.preview.player.playbackStateChanged.connect(self.sequence_playback_changed)
         self.preview.player.mediaStatusChanged.connect(self.sequence_media_status)
-        layout.addWidget(split,1)
         self.summary=QLabel('No shots yet')
+        self.summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         layout.addWidget(self.summary)
         self.bake_progress=QProgressBar()
         self.bake_progress.setRange(0,100);self.bake_progress.setValue(0);self.bake_progress.hide();layout.addWidget(self.bake_progress)
+        layout.addStretch(1)
         for control,signal in [(self.crf,self.crf.valueChanged),
                                (self.width,self.width.valueChanged),(self.height,self.height.valueChanged)]:signal.connect(self.options_changed)
         # Player surfaces and transport buttons share timeline stepping. Editing
         # fields keep their own arrow-key behavior.
-        for widget in [self.preview,*self.preview.findChildren(QWidget),*self.timeline_buttons]:
+        for widget in [self.preview.video, self.preview.fullscreen_window.video, *self.timeline_buttons]:
             widget.installEventFilter(self)
         self.refresh()
 
@@ -201,9 +219,16 @@ class ShotSequencePanel(QWidget):
         else:self.owner.grouped_sequence.shots=value
 
     @property
+    def owns_preview(self):
+        grouped = getattr(self.owner, 'grouped_sequence', None)
+        return (not getattr(self.owner, '_queue_preview', False)
+                and not self.preview._rendering
+                and (self.owner.workspace_engine == 'shot_sequence'
+                     or bool(grouped and grouped.timeline_active)))
+
+    @property
     def playback_panel(self):
-        grouped=getattr(self.owner,'grouped_sequence',None)
-        return self.owner.project_preview_panel if grouped and grouped.enabled and grouped.timeline_active and self.owner.workspace_engine!='shot_sequence' else self.preview
+        return self.preview
 
     def set_coverage(self,ranges):
         self.shots.set_coverage(ranges)
@@ -219,7 +244,7 @@ class ShotSequencePanel(QWidget):
             self.owner.timeline_cache_coverage.set_coverage([(a,b,ready and not any(x<b and y>a for x,y in missing)) for a,b,ready in ranges])
 
     def eventFilter(self,watched,event):
-        if (event.type()==QEvent.Type.KeyPress and self._active
+        if (event.type()==QEvent.Type.KeyPress and self.owns_preview
                 and event.modifiers()==Qt.KeyboardModifier.NoModifier
                 and event.key() in (Qt.Key.Key_Left,Qt.Key.Key_Right)):
             self.shots.step_frame(-1 if event.key()==Qt.Key.Key_Left else 1)
@@ -236,10 +261,12 @@ class ShotSequencePanel(QWidget):
         self._build_timer.stop()
         if self._cancel:self._cancel.set()
         self._cancel=None
-        grouped=getattr(self.owner,'grouped_sequence',None)
-        if self.owner.workspace_engine=='shot_sequence' or grouped and grouped.timeline_active:
-            self._installing=True;self.playback_panel.clear_project();self._installing=False
-        self._available_frames=0
+        self._available_frames = 0
+        if not self.owns_preview:
+            return
+        self._installing = True
+        self.preview.clear_project()
+        self._installing = False
         self.playback_panel.choose.setEnabled(True)
         self.playback_panel.export.setEnabled(bool(self.sequence_shots) and not self._baking)
         self.cache_percent=0;self.playback_panel.play.setToolTip('Play the assembled sequence; the timeline line shows cache coverage')
@@ -514,6 +541,19 @@ class ShotSequencePanel(QWidget):
         self.seek_sequence(milliseconds)
 
     def seek_sequence(self,milliseconds,audible=False):
+        if self.owner.workspace_engine == 'shot_sequence':
+            cast = getattr(self.owner, 'cast_preview', None)
+            if self.owns_preview and cast and cast.command('seek', milliseconds / 1000):
+                return
+            self.owner.activate_editing_preview()
+            self.owner.project_preview_dock.show()
+            self.owner.project_preview_dock.raise_()
+            if not self.preview._memory_preview:
+                self.preview.play.setEnabled(bool(self.sequence_shots))
+                self.preview.export.setEnabled(bool(self.sequence_shots) and not self._baking)
+                self.preview.title.setText('Shot Sequence · RAM preview')
+                self._pending = True
+                self._build_timer.start(0)
         self.owner.audio_panel.transport.seek(milliseconds, audible=audible)
         self._pending_position=milliseconds
         self._waiting_position=milliseconds>=self._available_frames/24*1000
@@ -528,6 +568,7 @@ class ShotSequencePanel(QWidget):
         self.shots.set_playhead(milliseconds)
 
     def sequence_position_changed(self,milliseconds):
+        if not self.owns_preview:return
         if self._audio_scrub.active:return
         if getattr(self.preview,'_memory_preview',False) and not self._installing and not self._waiting_position:
             self._pending_position=milliseconds
@@ -538,6 +579,7 @@ class ShotSequencePanel(QWidget):
             audio.position_changed.emit(milliseconds)
 
     def sequence_playback_changed(self,state):
+        if not self.owns_preview:return
         if self._audio_scrub.active:return
         if not self._installing and state!=QMediaPlayer.PlaybackState.StoppedState:
             self._desired_playing=state==QMediaPlayer.PlaybackState.PlayingState
@@ -551,6 +593,7 @@ class ShotSequencePanel(QWidget):
             audio.pause()
 
     def sequence_media_status(self,status):
+        if not self.owns_preview:return
         if status in {QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia}:
             self.playback_panel.play.setEnabled(True)
             if self._installing:
@@ -579,8 +622,7 @@ class ShotSequencePanel(QWidget):
 
     def install_preview(self,data,frames):
         if not data:return
-        grouped=getattr(self.owner,'grouped_sequence',None)
-        if self.owner.workspace_engine!='shot_sequence' and (not grouped or not grouped.timeline_active or self.owner.project_preview_panel._rendering):
+        if not self.owns_preview:
             self._available_frames=frames
             return
         self._audio_scrub.cancel()
@@ -593,6 +635,7 @@ class ShotSequencePanel(QWidget):
                                       min(self._pending_position,max(0,round(frames/24*1000)-1)),
                                       autoplay=self._desired_playing and playable)
         self.playback_panel.export.setEnabled(not self._baking)
+        self.playback_panel.export.setText("Bake WebM" if self.owner.workspace_engine == "shot_sequence" else "Export")
 
     def restore_full_clips(self):
         if not self.sequence_shots:return
@@ -637,10 +680,11 @@ class ShotSequencePanel(QWidget):
         self._audio_scrub.cancel()
         if self._available_frames and not self._installing:
             self.playback_panel.toggle_playback()
-        elif self._desired_playing:
+        elif self._desired_playing or self.owner.audio_panel.transport.playing:
             self._desired_playing=False
+            self.owner.audio_panel.transport.pause()
         else:self.build_preview()
-        self.playback_panel.play.setText('❚❚ Pause' if self._desired_playing else '▶ Play')
+        self.playback_panel.set_playing_controls(self._desired_playing)
 
     def _start_cached_preview(self):
         if not self._active or not self._pending or not self._plan or not self._plan.parts:return
@@ -678,6 +722,31 @@ class ShotSequencePanel(QWidget):
             if revision!=self._revision:return
             self.playback_panel.empty.setText(message);self.playback_panel.play.setToolTip(message)
         self.owner.start_disk_job(self.cache.build,(plan,cancel,progress.updated.emit,progress.region.emit,progress.thumbnail.emit,progress.partial.emit),ready,failed)
+
+    def show_export_options(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Bake WebM')
+        form = QFormLayout(dialog)
+        fields = []
+        for label, original in (('Width', self.width), ('Height', self.height), ('CRF', self.crf)):
+            field = QSpinBox(dialog)
+            field.setRange(original.minimum(), original.maximum())
+            field.setSingleStep(original.singleStep())
+            field.setValue(original.value())
+            form.addRow(label, field)
+            fields.append((field, original))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText('Bake WebM')
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            for field, original in fields:
+                original.blockSignals(True)
+                original.setValue(field.value())
+                original.blockSignals(False)
+            self.options_changed()
+            self.bake()
 
     def bake(self):
         if self._baking:return

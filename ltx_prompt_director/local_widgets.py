@@ -83,10 +83,12 @@ class GenerationLog(QWidget):
         super().__init__(parent)
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
+        self.header = row
+        row.setSpacing(4)
         self.toggle = QCheckBox('Verbose output'); self.toggle.setChecked(True)
         row.addWidget(self.toggle); row.addStretch()
-        copy_button = QPushButton('Copy output')
-        copy_button.clicked.connect(self.copy_output); row.addWidget(copy_button)
+        self.copy_button = QPushButton('Copy output')
+        self.copy_button.clicked.connect(self.copy_output); row.addWidget(self.copy_button)
         layout.addLayout(row)
         self.output = QPlainTextEdit(); self.output.setReadOnly(True)
         self.output.document().setMaximumBlockCount(1500)
@@ -94,6 +96,9 @@ class GenerationLog(QWidget):
         self.output.setPlaceholderText('Model loading, sampling progress and errors appear here.')
         self.output.setStyleSheet('font-family:monospace;font-size:11px')
         self.toggle.toggled.connect(self.output.setVisible); layout.addWidget(self.output)
+
+    def add_header_action(self, button):
+        self.header.insertWidget(self.header.indexOf(self.copy_button), button)
 
     def copy_output(self):
         from PySide6.QtWidgets import QApplication

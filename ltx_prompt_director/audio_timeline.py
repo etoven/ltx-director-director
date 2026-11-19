@@ -62,7 +62,10 @@ class AudioTransport(QObject):
                 player = self.player_factory(self)
                 player.setAudioOutput(output)
                 self.players[clip.id] = player, output
-                player.mediaStatusChanged.connect(lambda status, p=player: self.media_ready(p, status))
+                # A backend can emit LoadedMedia inside setSource. Defer
+                # transport calls until that Qt multimedia callback returns.
+                player.mediaStatusChanged.connect(
+                    lambda status, p=player: QTimer.singleShot(0, self, lambda: self.media_ready(p, status)))
                 player.errorOccurred.connect(lambda code, message: self.error.emit(message))
                 player.setSource(QUrl.fromLocalFile(clip.media_path))
             else:
@@ -84,7 +87,7 @@ class AudioTransport(QObject):
     def sync_clip(self, clip, audible, force=False):
         player = self.players[clip.id][0]
         frame = self.position * FPS / 1000
-        active = self.enabled and not clip.muted and (not any(c.solo for c in self.clips) or clip.solo) and clip.start_frame <= frame < clip.end_frame
+        active = not getattr(self, "suppressed", False) and self.enabled and not clip.muted and (not any(c.solo for c in self.clips) or clip.solo) and clip.start_frame <= frame < clip.end_frame
         if active:
             target = round((clip.trim_start + frame - clip.start_frame) * 1000 / FPS)
             ready=not hasattr(player,'mediaStatus') or player.mediaStatus() in (QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia,QMediaPlayer.MediaStatus.BufferingMedia)
@@ -97,10 +100,12 @@ class AudioTransport(QObject):
                 player.setPosition(target)
             if audible:
                 player.play()
-            else:
+            elif not hasattr(player, 'playbackState') or player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
                 player.pause()
         else:
-            self.pending_seek.discard(clip.id);player.pause()
+            self.pending_seek.discard(clip.id)
+            if not hasattr(player, 'playbackState') or player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                player.pause()
 
     def sync(self, audible=False, force=False):
         for clip in self.clips:
@@ -365,10 +370,11 @@ class AudioTimelinePanel(QFrame):
         self.mute = QCheckBox('Mute'); self.mute.toggled.connect(self.mute_selected); controls.addWidget(self.mute)
         self.remove = QPushButton('×'); self.remove.setFixedWidth(26); self.remove.setToolTip('Remove selected audio strip')
         self.remove.clicked.connect(self.remove_selected); controls.addWidget(self.remove); controls.addStretch()
-        column.addWidget(self.edit_controls)
         self.scroll = QScrollArea(); self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setMinimumHeight(0); self.scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.canvas = AudioCanvas(self); self.scroll.setWidget(self.canvas); column.addWidget(self.scroll, 1)
+        self.timeline_scroll = self.scroll
+        column.addWidget(self.edit_controls)
         layout.addWidget(self.body)
         height = max(0, min(360, owner.settings.value('audio_panel_height', 0, int)))
         self.handle = AudioHeightHandle(height, self)
@@ -500,24 +506,36 @@ class AudioTimelinePanel(QFrame):
             self.clips.remove(clip); self.select(None); self.edited()
 
     def edited(self):
-        self.update_extent(); self.transport.set_clips(self.clips); self.changed.emit()
+        self.update_extent()
+        if self.timeline_scroll is not self.scroll:
+            self.timeline_scroll.resize_canvas()
+        self.transport.set_clips(self.clips)
+        self.changed.emit()
+
+    @property
+    def audio_extent(self):
+        return max((clip.end_frame / FPS for clip in self.clips), default=0)
+
+    @property
+    def lane_count(self):
+        return max(3, max((clip.lane + 1 for clip in self.clips), default=0))
 
     def update_extent(self):
-        total = max(self.sequence_duration, max((c.end_frame / FPS for c in self.clips), default=0), 1)
+        total = max(self.sequence_duration, self.audio_extent, 1)
         self.transport.duration = round(total * 1000)
-        lanes = max(3, max((c.lane + 1 for c in self.clips), default=0))
-        fitted = hasattr(self.owner, 'studio') and self.owner.timeline_fit_mode and self.owner.workspace_engine != 'shot_sequence'
-        width = self.scroll.viewport().width() if fitted else max(self.scroll.viewport().width(), round(self.left + total * self.scale + 48))
-        self.canvas.resize(width,
-                           max(self.scroll.viewport().height(), self.canvas.TOP + lanes * self.canvas.ROW))
+        if self.timeline_scroll is self.scroll:
+            width = max(self.scroll.viewport().width(), round(self.left + total * self.scale + 48))
+            self.canvas.resize(width, max(self.scroll.viewport().height(), self.canvas.TOP + self.lane_count * self.canvas.ROW))
         self.canvas.update()
-        self.summary.setText(f'{len(self.clips)} strips · {total:.2f}s' if self.clips else 'Drop audio · gaps and overlaps allowed')
+        sections = getattr(self.owner, 'timeline_sections', None)
+        if sections is not None and self.timeline_scroll is self.scroll:
+            sections.update_lane_geometry()
+        self.summary.setText(f'{len(self.clips)} strips · {total:.2f}s' if self.clips else 'Drop audio · overlaps and gaps allowed')
 
     def set_timeline(self, duration, scale, left=38):
-        if hasattr(self.owner, 'studio') and self.owner.timeline_fit_mode and self.owner.workspace_engine != 'shot_sequence' and duration:
-            extent = max(duration, max((clip.end_frame / FPS for clip in self.clips), default=0))
-            scale = max(.1, (self.scroll.viewport().width() - left - 12) / extent)
-        self.sequence_duration = duration; self.scale = max(.1, scale); self.left = left
+        self.sequence_duration = duration
+        self.scale = max(.1, scale)
+        self.left = left
         self.update_extent()
 
     def resizeEvent(self, event):
@@ -526,6 +544,9 @@ class AudioTimelinePanel(QFrame):
             self.update_extent()
 
     def set_body_height(self, height):
+        if hasattr(self.owner, 'timeline_sections'):
+            self.body.show()
+            return
         height = 0 if height < 45 else max(90, min(360, height))
         self.handle.current_height = height
         if height:

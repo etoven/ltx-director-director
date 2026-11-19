@@ -1021,6 +1021,7 @@ class ProjectFilesPanel(QWidget):
         layout.setSpacing(5)
         self.title = QLabel("No saved project selected")
         self.title.setObjectName("previewTitle")
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.files = WorkflowDropList()
         self.files.setObjectName("projectWorkflowList")
@@ -1119,6 +1120,9 @@ class FullscreenVideoDialog(QDialog):
 
 
 class ProjectPreviewPanel(QWidget):
+    stop_requested = Signal()
+    transport_position_changed = Signal(int, int)
+    sampling_changed = Signal(bool)
     video_dropped = Signal(str)
     choose_requested = Signal()
     export_requested = Signal()
@@ -1158,6 +1162,7 @@ class ProjectPreviewPanel(QWidget):
         layout.setSpacing(5)
         self.title = QLabel("No saved project selected")
         self.title.setObjectName("previewTitle")
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty = QLabel("Save or open a project, then drop a rendered video here")
         self.empty.setObjectName("previewEmpty")
@@ -1187,7 +1192,8 @@ class ProjectPreviewPanel(QWidget):
         self.condition_text.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
         self.condition_text.hide();video_stack.addWidget(self.condition_text)
         layout.addWidget(self.title)
-        layout.addWidget(self.video_surface,1)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(self.video_surface, 1)
         seek_row = QHBoxLayout()
         self.position = QLabel("00:00 / 00:00")
         self.seek = SeekSlider(Qt.Orientation.Horizontal)
@@ -1197,15 +1203,29 @@ class ProjectPreviewPanel(QWidget):
         seek_row.addWidget(self.position)
         layout.addLayout(seek_row)
         controls = ControlRow()
+        self.transport_row = controls
+        self.transport_in_timeline = False
         self.play = QPushButton("▶ Play")
         self.play.clicked.connect(self.toggle_playback)
-        self.choose = QPushButton("Add Video…")
+        self.stop = QPushButton("■")
+        self.stop.setFixedWidth(28)
+        self.stop.setToolTip("Stop")
+        self.stop.setAccessibleName("Stop playback")
+        self.stop.clicked.connect(self.stop_requested)
+        self.choose = QPushButton("＋")
+        self.choose.setToolTip("Attach a video as this project’s preview")
+        self.choose.setAccessibleName("Add video preview")
         self.choose.clicked.connect(self.choose_requested)
-        self.export = QPushButton("Export Video…")
+        self.export = QPushButton("Export")
+        self.export.setToolTip("Export the video shown in Video Preview")
         self.export.clicked.connect(self.export_requested)
-        self.fullscreen = QPushButton("⛶ Fullscreen")
+        self.fullscreen = QPushButton("⛶")
+        self.fullscreen.setToolTip("Fullscreen")
+        self.fullscreen.setAccessibleName("Fullscreen")
+        self.fullscreen.setFixedWidth(28)
         self.fullscreen.clicked.connect(self.open_fullscreen)
         controls.addWidget(self.play)
+        controls.addWidget(self.stop)
         controls.addWidget(self.choose)
         controls.addWidget(self.export)
         controls.addWidget(self.fullscreen)
@@ -1257,10 +1277,23 @@ class ProjectPreviewPanel(QWidget):
         super().resizeEvent(event)
         QTimer.singleShot(0,self.fit_latent_image)
 
+    def use_timeline_transport(self):
+        self.transport_in_timeline = True
+        for control in (self.seek, self.position, self.fullscreen_window.play,
+                        self.fullscreen_window.seek, self.fullscreen_window.position):
+            control.hide()
+        self.set_playing_controls(False)
+
     def set_rendering(self,rendering):
         self._rendering=bool(rendering)
-        for control in (self.play,self.choose,self.export,self.fullscreen,self.seek,self.position):
+        for control in (self.play,self.stop,self.choose,self.export,self.fullscreen):
             control.setVisible(not rendering)
+        for control in (self.seek, self.position):
+            control.setVisible(not rendering and not self.transport_in_timeline)
+        self.sampling_changed.emit(bool(rendering))
+        cast = getattr(self, 'cast_controller', None)
+        if cast:
+            cast.button.setVisible(not rendering)
         if rendering and self.fullscreen_window.isVisible():self.fullscreen_window.reject()
 
     @Slot(QVideoFrame)
@@ -1463,10 +1496,7 @@ class ProjectPreviewPanel(QWidget):
             if pending and Path(pending).is_file() and not self.player.source().isLocalFile():
                 QTimer.singleShot(0, lambda p=pending, token=self._source_generation: self.load_project_video(p, token))
         else:
-            self._source_generation += 1
-            self.player.stop()
-            self.player.setSource(QUrl())
-            self.current_frame = None
+            self.player.pause()
 
     def media_error(self, *_args) -> None:
         if self.latent_player.active:return
@@ -1561,15 +1591,22 @@ class ProjectPreviewPanel(QWidget):
             self.seek.setValue(position)
         self.position.setText(f"{self.time_text(position)} / {self.time_text(self.duration)}")
         self.fullscreen_window.update_position(position, self.duration)
+        self.transport_position_changed.emit(position, self.duration)
 
     def playback_changed(self, state) -> None:
         if hasattr(self, 'latent_player') and self.latent_player.active:return
-        playing = state == QMediaPlayer.PlaybackState.PlayingState
-        self.play.setText("❚❚ Pause" if playing else "▶ Play")
-        self.fullscreen_window.play.setText("❚❚ Pause" if playing else "▶ Play")
+        self.set_playing_controls(state == QMediaPlayer.PlaybackState.PlayingState)
+
+    def set_playing_controls(self, playing):
+        label = "Pause" if playing else "Play"
+        symbol = "❚❚" if playing else "▶"
+        self.play.setText(symbol if self.transport_in_timeline else f"{symbol} {label}")
+        self.play.setToolTip(label + " (Space in Timeline)")
+        self.play.setAccessibleName(label)
+        self.fullscreen_window.play.setText(f"{symbol} {label}")
 
     def fullscreen_changed(self, fullscreen: bool) -> None:
-        self.fullscreen.setText("Exit Fullscreen" if fullscreen else "⛶ Fullscreen")
+        self.fullscreen.setToolTip("Exit Fullscreen" if fullscreen else "Fullscreen")
 
     def open_fullscreen(self) -> None:
         if getattr(self,"_rendering",False):return
@@ -3782,6 +3819,8 @@ class MainWindow(QMainWindow):
         ])
         from .queue_persistence import QueueStore
         self.queue_store=QueueStore(self,project_library_path()/"render-queue.json")
+        self.panel_rails.buttons[self.render_queue_dock].clicked.connect(self.open_selected_render_preview)
+        self.render_queue_panel.list.currentItemChanged.connect(self.render_preview_selection_changed)
         self.tabifiedDockWidgetActivated.connect(lambda *_: self.queue_project_panel_width_restore())
         QTimer.singleShot(0, self.restore_startup_workspace)
         self.update_window_title()
@@ -4209,13 +4248,15 @@ class MainWindow(QMainWindow):
         self.sequence_bar = QLabel()
         self.sequence_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.sequence_bar.setObjectName("sequenceBar")
-        self.sequence_controls = QHBoxLayout()
+        self.sequence_controls = ControlRow()
         self.sequence_controls.setContentsMargins(0, 0, 0, 0)
         self.sequence_controls.setSpacing(3)
         self.sequence_controls.addWidget(self.sequence_bar)
         # Bulk review is inside the existing metadata strip, not a new row.
         self.timeline_approve_all = QCheckBox("✓ All")
+        self.timeline_approve_all.hide()
         self.timeline_deny_all = QCheckBox("× Deny all")
+        self.timeline_deny_all.hide()
         for checkbox, color, tooltip in (
             (self.timeline_approve_all, "#1e4933", "Approve all pending timeline edits"),
             (self.timeline_deny_all, "#542d33", "Deny all pending timeline edits"),
@@ -4239,6 +4280,7 @@ class MainWindow(QMainWindow):
         self.sequence_options_scroll.setWidgetResizable(True)
         self.sequence_options_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.sequence_options_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.sequence_options_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.sequence_options_scroll.setWidget(self.sequence_options)
         self.sequence_options_scroll.setMinimumWidth(0)
         self.sequence_options_scroll.horizontalScrollBar().rangeChanged.connect(self.fit_sequence_options)
@@ -4631,7 +4673,7 @@ class MainWindow(QMainWindow):
         outer.addWidget(self.shot_sequence_panel, 1)
         self.shot_sequence_panel.hide()
         self.editor_root=root
-        root.setMinimumWidth(480)
+        root.setMinimumWidth(160)
         root.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Minimum)
         outer.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         root.installEventFilter(self)
@@ -4643,7 +4685,7 @@ class MainWindow(QMainWindow):
         # Retain a centre column for Qt's side-dock sizing, without a visible
         # central surface competing with the timeline and prompt docks.
         anchor = QWidget(); anchor.setObjectName('dockLayoutAnchor')
-        anchor.setMinimumWidth(320); anchor.setFixedHeight(0)
+        anchor.setMinimumWidth(160); anchor.setFixedHeight(0)
         anchor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCentralWidget(anchor)
         self.setCorner(Qt.Corner.TopLeftCorner, Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -4679,7 +4721,7 @@ class MainWindow(QMainWindow):
         from .render_widgets import RenderQueuePanel
         self.render_queue_dock=QDockWidget('RENDER QUEUE',self)
         self.render_queue_dock.setObjectName('renderQueueDock')
-        self.render_queue_dock.setMinimumWidth(260)
+        self.render_queue_dock.setMinimumWidth(200)
         self.render_queue_panel=RenderQueuePanel(self.render_queue)
         self.render_queue_panel.project_requested.connect(self.open_render_project)
         self.render_queue_panel.export_requested.connect(self.export_render_result)
@@ -4701,11 +4743,57 @@ class MainWindow(QMainWindow):
         panel.layout().insertLayout(1, row)
         self.local_video_pill = ProgressPill(panel, anchor=lambda: panel.empty if panel.video.isHidden() else panel.video)
         self.local_video_log = GenerationLog()
-        panel.layout().addWidget(self.local_video_log)
+        log = self.local_video_log
+        log.toggle.setText("Verbose")
+        log.toggle.setToolTip("Show verbose render output")
+        log.toggle.setChecked(False)
+        log.output.setMaximumHeight(16777215)
+        log.output.setMinimumHeight(48)
+        log.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        for action in (panel.choose, panel.export, panel.fullscreen):
+            log.add_header_action(action)
+        self.preview_log_split = QSplitter(Qt.Orientation.Vertical)
+        self.preview_log_split.setObjectName('previewLogSplit')
+        self.preview_log_split.setChildrenCollapsible(False)
+        self.preview_log_split.setHandleWidth(7)
+        self.preview_log_split.setStyleSheet(
+            'QSplitter#previewLogSplit::handle{background:#2d3642;border-top:1px solid #627287;border-bottom:1px solid #141a22}'
+            'QSplitter#previewLogSplit::handle:hover{background:#526780}')
+        preview_layout = panel.layout()
+        video_index = preview_layout.indexOf(panel.video_surface)
+        preview_layout.removeWidget(panel.video_surface)
+        self.preview_log_split.addWidget(panel.video_surface)
+        self.preview_log_split.addWidget(log)
+        self.preview_log_split.setStretchFactor(0, 4)
+        self.preview_log_split.setStretchFactor(1, 1)
+        self.preview_log_split.handle(1).setToolTip("Resize Video Preview and verbose output")
+        preview_layout.insertWidget(video_index, self.preview_log_split, 1)
+        log.toggle.toggled.connect(self.update_preview_log_split)
+        self.preview_log_split.splitterMoved.connect(self.save_preview_log_split)
+        self.update_preview_log_split(False)
         from .network_render import NetworkRenderController
         self.network_render=NetworkRenderController(self)
         from .cast_preview import CastPreviewController
         self.cast_preview=CastPreviewController(self)
+
+    def update_preview_log_split(self, expanded):
+        handle = self.preview_log_split.handle(1)
+        handle.setVisible(expanded)
+        if expanded:
+            saved = self.settings.value('window/previewLogSplit/' + self.project_type)
+            if isinstance(saved, list) and len(saved) == 2:
+                sizes = [int(size) for size in saved]
+            else:
+                height = self.preview_log_split.height()
+                sizes = [max(90, height-160), 160]
+            self.preview_log_split.setSizes(sizes)
+        else:
+            self.preview_log_split.setSizes([self.preview_log_split.height(), self.local_video_log.minimumSizeHint().height()])
+
+    def save_preview_log_split(self, *_):
+        if self.local_video_log.toggle.isChecked():
+            self.settings.setValue('window/previewLogSplit/' + self.project_type, self.preview_log_split.sizes())
+            self.queue_settings_sync()
 
     def open_render_project(self,project_id):
         if project_id and project_id!=self.current_project_id:self.open_library_project(project_id=project_id,reveal=True)
@@ -4965,7 +5053,8 @@ class MainWindow(QMainWindow):
 
             if not current():
                 self.statusBar().showMessage("Queued video saved for its original project.", 8000); return
-            self.project_preview_panel.set_project(self.current_project_name or "Generated video", result["path"], preserve_frame=True)
+            if not self._preview_is_pinned():
+                self.project_preview_panel.set_project(self.current_project_name or "Generated video", result["path"], preserve_frame=True)
             self._local_result_video = {"scope": result_scope, "path": result["path"]}
             self.statusBar().showMessage("Local video ready · " + result["path"], 12000)
         def failed(message):
@@ -5088,6 +5177,14 @@ class MainWindow(QMainWindow):
 
     def show_video_render_preview(self,value):
         panel = self.project_preview_panel
+        if getattr(self, '_editing_preview', False):
+            return
+        if getattr(self, '_queue_preview', False):
+            active = self.render_queue.active
+            selected = self.render_queue_panel.selected_job()
+            if not active or not selected or (selected.id != active.id and selected.id != active.group_id):
+                return
+        panel.set_rendering(True)
         key = self.video_preview_key()
         if getattr(panel, '_render_workspace_key', None) != key:
             panel.clear_project()
@@ -5176,6 +5273,59 @@ class MainWindow(QMainWindow):
         self.render_queue_dock.show();self.render_queue_dock.raise_()
         return job
 
+    def open_selected_render_preview(self):
+        if self.render_queue_dock.isHidden():
+            return
+        self._queue_preview = True
+        self.project_preview_panel.export.setText("Export")
+        self._editing_preview = False
+        self._queue_preview_signature = None
+        self.timeline_preview.cancel()
+        self.grouped_sequence.timeline_active = False
+        self.shot_sequence_panel._desired_playing = False
+        self.audio_panel.transport.pause()
+        self.project_preview_dock.show()
+        if self.prompt_only_workspace:
+            self.timeline_dock.toggleViewAction().setVisible(True)
+            self.timeline_dock.toggleViewAction().setEnabled(True)
+            self.timeline_dock.show()
+        self.reveal_selected_render_preview()
+
+    def render_preview_selection_changed(self, *_):
+        if getattr(self, '_queue_preview', False):
+            QTimer.singleShot(0, self.reveal_selected_render_preview)
+
+    def reveal_selected_render_preview(self):
+        if getattr(self, '_queue_preview', False):
+            self.refresh_selected_render_preview()
+            self.project_preview_dock.raise_()
+
+    def refresh_selected_render_preview(self):
+        job = self.render_queue_panel.selected_job()
+        if job and job.kind == 'Group':
+            videos = [entry for entry in self.render_queue.jobs
+                      if entry.group_id == job.id and entry.kind == 'Video']
+            job = next((entry for entry in reversed(videos) if entry.state == 'Rendering'),
+                       next((entry for entry in reversed(videos) if entry.output_path), None))
+        panel = self.project_preview_panel
+        signature = (job.id, job.state, job.output_path) if job else ()
+        if signature == getattr(self, '_queue_preview_signature', None):
+            return
+        self._queue_preview_signature = signature
+        if job and job.kind == 'Video' and job.state == 'Complete' and Path(job.output_path).is_file():
+            panel.set_rendering(False)
+            panel.set_project(job.title, job.output_path)
+        elif job and job.kind == 'Video' and job.state in {'Rendering', 'Cancelling'}:
+            value = self._video_preview_cache.get(self.resolve_video_key(job.workspace_key), {})
+            panel.clear_project()
+            panel.title.setText(job.title + ' · Sampling')
+            panel.set_rendering(True)
+            if value.get('kind') != 'final' and value.get('path') and job is self.render_queue.active:
+                self.show_video_render_preview(value)
+        else:
+            panel.clear_project()
+            panel.set_rendering(False)
+
     def update_render_controls(self):
         self.refresh_render_scope()
         active=[j for j in self.render_queue.jobs if j.kind=='Video' and j.state in {'Waiting','Rendering','Cancelling'}]
@@ -5188,7 +5338,10 @@ class MainWindow(QMainWindow):
             number=self._video_generation_counts.get(key,0)+1
             destination=self.network_render.target if hasattr(self,'network_render') else None
             self.local_video_generate.setText(('✦ Generate on '+destination['name'] if destination else '✦ Generate locally')+(f' ({number})' if number>1 else ''))
-            self.project_preview_panel.set_rendering(rendering)
+            if getattr(self, '_queue_preview', False):
+                self.refresh_selected_render_preview()
+            elif not getattr(self, '_editing_preview', False):
+                self.project_preview_panel.set_rendering(rendering)
         if hasattr(self,'project_list'):self.project_list.viewport().update()
 
     def cancel_queued_video(self):
@@ -5264,18 +5417,23 @@ class MainWindow(QMainWindow):
             | QDockWidget.DockWidgetFeature.DockWidgetMovable
             | QDockWidget.DockWidgetFeature.DockWidgetFloatable
         )
-        self.project_preview_dock.setMinimumWidth(200)
+        self.project_preview_dock.setMinimumWidth(175)
         self.project_preview_panel = ProjectPreviewPanel(self.project_preview_dock)
         self.project_preview_panel.video_dropped.connect(self.attach_project_video)
         self.project_preview_panel.choose_requested.connect(self.choose_project_video)
-        self.project_preview_panel.export_requested.connect(self.export_project_video)
+        self.project_preview_panel.export_requested.connect(self.export_visible_preview)
+        self.project_preview_panel.stop_requested.connect(self.stop_visible_preview)
+        self.project_preview_panel.video_dropped.disconnect(self.attach_project_video)
+        self.project_preview_panel.video_dropped.connect(self.add_preview_video)
+        self.project_preview_panel.choose_requested.disconnect(self.choose_project_video)
+        self.project_preview_panel.choose_requested.connect(lambda: self.add_preview_video())
         self.project_preview_dock.setWidget(self.project_preview_panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.project_preview_dock)
         self.project_preview_dock.dockLocationChanged.connect(lambda *_: self.save_window_panel_state())
         self.project_preview_dock.topLevelChanged.connect(lambda *_: self.save_window_panel_state())
         self.project_preview_dock.visibilityChanged.connect(lambda *_: self.save_window_panel_state())
         self.project_preview_dock.visibilityChanged.connect(self.project_preview_panel.set_preview_visible)
-        self.project_preview_dock.visibilityChanged.connect(lambda visible:self.restore_video_render_preview() if visible else None)
+        self.project_preview_dock.visibilityChanged.connect(lambda visible:self.restore_video_render_preview() if visible and not getattr(self, "_editing_preview", False) and not getattr(self, "_queue_preview", False) and self.workspace_engine != "shot_sequence" else None)
         self.project_preview_dock.hide()
 
     def _build_project_files_dock(self) -> None:
@@ -5555,6 +5713,7 @@ class MainWindow(QMainWindow):
 
     def finish_layout_restore(self) -> None:
         self._restoring_layout = False
+        QTimer.singleShot(0, self.restore_mode_dock_sizes)
 
     def set_project_panel_width(self, width: int, persist: bool = True) -> None:
         width = max(180, int(width))
@@ -5593,7 +5752,7 @@ class MainWindow(QMainWindow):
         self._settings_sync_timer.start()
 
     def save_window_panel_state(self) -> None:
-        if self._restoring_layout:
+        if self._restoring_layout or getattr(self, '_restoring_mode_sizes', False):
             return
         self.settings.setValue("window/state", self.saveState())
         self.queue_settings_sync()
@@ -5757,6 +5916,15 @@ class MainWindow(QMainWindow):
         self.ruler.setFixedHeight(metric(28))
         self.ruler_spacer.setFixedHeight(metric(28))
         self.timeline_navigation.setFixedHeight(metric(28))
+        if hasattr(self, 'studio'):
+            self.studio.update_metrics(scale)
+            self.studio.dialogue.update_metrics(scale)
+            self.audio_panel.canvas.ROW = metric(32)
+        panel = self.project_preview_panel
+        for action in (panel.play, panel.stop, panel.fullscreen, panel.choose, panel.export, self.cast_preview.button, self.local_video_log.copy_button):
+            action.setFixedHeight(metric(28))
+        for action in (panel.fullscreen, panel.choose):
+            action.setFixedWidth(metric(28))
         self.timeline_height_handle.set_scale(scale)
         self.conditioning_height_handle.set_scale(scale)
         self.project_list.setSpacing(metric(4))
@@ -5788,8 +5956,8 @@ class MainWindow(QMainWindow):
         self.output_width.setMinimumWidth(metric(74))
         self.output_height.setMinimumWidth(metric(74))
         self.duration_spin.setFixedWidth(metric(68))
-        self.ruler_spacer.setFixedWidth(metric(38))
-        self.main_track_label.setFixedWidth(metric(38))
+        self.ruler_spacer.setFixedWidth(metric(80))
+        self.main_track_label.setFixedWidth(metric(80))
         self.add_tile_wrap.setFixedWidth(metric(44))
         self.add_tile.setFixedSize(metric(32), metric(32))
         self.add_text_tile.setFixedSize(metric(32), metric(32))
@@ -6251,7 +6419,8 @@ class MainWindow(QMainWindow):
                 cached=self._video_preview_cache.get(self.video_preview_key(workspace))
                 scrubbing=hasattr(self,'timeline_preview') and (self.timeline_preview.dragging or self.timeline_preview.scrubber.active or self.timeline_preview.pending_seek is not None)
                 if not scrubbing and (not cached or cached.get('path')==source_path):
-                    self.project_preview_panel.set_project(str(latest.get("name") or "Generated video"), path)
+                    if not self._preview_is_pinned():
+                        self.project_preview_panel.set_project(str(latest.get("name") or "Generated video"), path)
         self.start_disk_job(copy_render, (), ready,
             lambda message: self.statusBar().showMessage("Video remains in the generation folder: " + str(message), 12000), serialized=True)
 
@@ -6288,6 +6457,83 @@ class MainWindow(QMainWindow):
         self.project_preview_panel.set_project(str(meta.get("name") or "Untitled project"), str(destination))
         self.project_preview_dock.show()
         self.statusBar().showMessage(f"Rendered video saved to project: {meta.get('name', 'Untitled project')}")
+
+    def cast_display_position(self, position):
+        if getattr(self, '_editing_preview', False) and not self.shot_sequence_panel.owns_preview:
+            return position + (getattr(self.timeline_preview, 'media_offset', None) or 0)
+        return position
+
+    def sync_cast_playhead(self, position):
+        if self.shot_sequence_panel.owns_preview:
+            self.shot_sequence_panel.shots.set_playhead(position, follow=True)
+            self.shot_sequence_panel._pending_position = position
+        elif getattr(self, '_editing_preview', False):
+            local = getattr(self.timeline_preview, 'media_offset', None)
+            if local is None:
+                return
+            position += local
+            self.timeline_preview.latest = position / 1000
+        else:
+            return
+        self.audio_panel.transport.position = position
+        self.audio_panel.transport.position_changed.emit(position)
+
+    def _preview_is_pinned(self):
+        return getattr(self, '_editing_preview', False) or getattr(self, '_queue_preview', False)
+
+    def activate_editing_preview(self):
+        self._queue_preview = False
+        self._queue_preview_signature = None
+        self._editing_preview = True
+        self.project_preview_panel.set_rendering(False)
+        if self.workspace_engine == 'shot_sequence':
+            self.project_preview_panel.choose.hide()
+            self.project_preview_panel.export.setText('Bake WebM')
+        else:
+            self.project_preview_panel.export.setText('Export')
+
+    def add_preview_video(self, path=None):
+        if self.workspace_engine == 'shot_sequence' and self.shot_sequence_panel.owns_preview:
+            self.shot_sequence_panel.add_paths([path]) if path else self.shot_sequence_panel.choose()
+        elif path:
+            self.attach_project_video(path)
+        else:
+            self.choose_project_video()
+
+    def stop_visible_preview(self):
+        cast = getattr(self, 'cast_preview', None)
+        if cast and cast.command('stop'):
+            return
+        panel = self.project_preview_panel
+        if panel.latent_player.active:
+            panel.latent_player.set_playing(False)
+            panel.latent_player.seek(0)
+        panel._initial_media_pending = False
+        panel.player.pause()
+        self.audio_panel.transport.pause()
+        if self.shot_sequence_panel.owns_preview:
+            self.shot_sequence_panel._desired_playing = False
+            self.shot_sequence_panel.seek_sequence(0)
+        elif getattr(self, '_editing_preview', False):
+            self.timeline_preview.seek(0)
+        else:
+            panel.seek_to(0)
+
+    def export_visible_preview(self):
+        panel = self.project_preview_panel
+        if panel._rendering:
+            return
+        if self.workspace_engine == 'shot_sequence' and self.shot_sequence_panel.owns_preview:
+            self.shot_sequence_panel.show_export_options()
+            return
+        path = panel.pending_preview_path
+        if not path or not Path(path).is_file():
+            self.export_project_video()
+            return
+        source = Path(path)
+        target = self.next_export_path(source.name)
+        self.start_disk_job(shutil.copy2, (source, target), lambda _: self.record_export(target),
+                            lambda error: self.export_failed(target, error), serialized=True)
 
     def export_project_video(self) -> None:
         meta = self.current_library_metadata()
@@ -7172,6 +7418,7 @@ class MainWindow(QMainWindow):
         else:
             self.settings.remove("last_project_id")
         if hasattr(self,"panel_rails"):self.panel_rails.save()
+        self.save_mode_dock_sizes()
         self.settings.setValue("window/geometry", self.saveGeometry())
         self.settings.setValue("window/state", self.saveState())
         self.settings.sync()
@@ -7197,18 +7444,26 @@ class MainWindow(QMainWindow):
     def keep_window_on_screen(self) -> None:
         if not self.isVisible():return
         self.fit_internal_panels()
+        for dock in self.findChildren(QDockWidget, options=Qt.FindChildOption.FindDirectChildrenOnly):
+            if dock.isFloating() and dock.isVisible():
+                self.clamp_window_frame(dock)
         if self.isMaximized() or self.isFullScreen():return
-        screen=self.screen() or QApplication.primaryScreen()
-        if not screen:return
-        available=screen.availableGeometry();frame=self.frameGeometry()
-        border_x=max(0,frame.width()-self.width());border_y=max(0,frame.height()-self.height())
-        width=min(self.width(),max(1,available.width()-border_x))
-        height=min(self.height(),max(1,available.height()-border_y))
-        if width!=self.width() or height!=self.height():self.resize(width,height)
-        frame=self.frameGeometry()
+        self.clamp_window_frame(self)
+
+    @staticmethod
+    def clamp_window_frame(window):
+        screen = window.screen() or QApplication.primaryScreen()
+        if not screen:
+            return
+        available=screen.availableGeometry();frame=window.frameGeometry()
+        border_x=max(0,frame.width()-window.width());border_y=max(0,frame.height()-window.height())
+        width=min(window.width(),max(1,available.width()-border_x))
+        height=min(window.height(),max(1,available.height()-border_y))
+        if width!=window.width() or height!=window.height():window.resize(width,height)
+        frame=window.frameGeometry()
         x=max(available.left(),min(frame.left(),available.right()-frame.width()+1))
         y=max(available.top(),min(frame.top(),available.bottom()-frame.height()+1))
-        if x!=frame.left() or y!=frame.top():self.move(self.pos()+QPoint(x-frame.left(),y-frame.top()))
+        if x!=frame.left() or y!=frame.top():window.move(window.pos()+QPoint(x-frame.left(),y-frame.top()))
 
     def eventFilter(self,watched,event):
         if watched is getattr(getattr(self,'timeline',None),'viewport',lambda:None)() and event.type() in (QEvent.Type.Resize,QEvent.Type.Show):
@@ -7271,7 +7526,7 @@ class MainWindow(QMainWindow):
                 horizontal_docks = any(not dock.isHidden() and not dock.isFloating()
                     and self.dockWidgetArea(dock) in (Qt.DockWidgetArea.TopDockWidgetArea, Qt.DockWidgetArea.BottomDockWidgetArea)
                     for dock in self.findChildren(QDockWidget, options=Qt.FindChildOption.FindDirectChildrenOnly))
-                minimum, maximum = (320, 16777215) if horizontal_docks else (0, 0)
+                minimum, maximum = (160, 16777215) if horizontal_docks else (0, 0)
                 if anchor.minimumWidth() != minimum or anchor.maximumWidth() != maximum:
                     anchor.setMinimumWidth(minimum); anchor.setMaximumWidth(maximum)
                 anchor.setVisible(horizontal_docks)
@@ -7297,11 +7552,8 @@ class MainWindow(QMainWindow):
         if not hasattr(self, 'sequence_options_scroll'):
             return
         scroll = self.sequence_options_scroll
-        preferred_width = self.sequence_controls.sizeHint().width()
-        if self.sequence_options.minimumWidth() != preferred_width:
-            self.sequence_options.setMinimumWidth(preferred_width)
-        bar = scroll.horizontalScrollBar()
-        height = self.sequence_options.sizeHint().height() + (bar.sizeHint().height() if bar.maximum() else 0) + 2
+        width = max(1, scroll.viewport().width())
+        height = self.sequence_controls.heightForWidth(width) + 2
         if scroll.height() != height:
             scroll.setFixedHeight(height)
 
@@ -7473,30 +7725,22 @@ class MainWindow(QMainWindow):
     def timeline_item_widths(self, durations: list[float] | None = None) -> list[int]:
         values = durations if durations is not None else self.grouped_sequence.display_durations() if hasattr(self,'grouped_sequence') else [segment.duration for segment in self.segments]
         chrome=self.extension_chrome() if len(values)==len(self.segments) else [0]*len(values)
-        if not self.timeline_fit_mode:
-            widths = [max(48, int(value * self.pixels_per_second))+gap for value,gap in zip(values,chrome)]
-            if widths:
-                widths[-1] += self.autofit_tail_extension
-            return widths
-        available = max(1, self.timeline.viewport().width() - 6 - sum(chrome))
-        total = sum(max(MIN_DURATION, value) for value in values)
-        if durations is None and total > 0:
-            self.pixels_per_second = available / total
-            self.ruler.set_scale(self.pixels_per_second)
-        boundaries = [0]
-        elapsed = 0.0
-        for value in values:
-            elapsed += max(MIN_DURATION, value)
-            boundaries.append(round(available * elapsed / total))
-        widths = [max(1, boundaries[index + 1] - boundaries[index]) for index in range(len(values))]
-        overflow = sum(widths) - available
-        for index in range(len(widths) - 1, -1, -1):
-            if overflow <= 0:
-                break
-            reduction = min(overflow, widths[index] - 1)
-            widths[index] -= reduction
-            overflow -= reduction
-        return [width+gap for width,gap in zip(widths,chrome)]
+        scale = self.pixels_per_second
+        if self.timeline_fit_mode:
+            available = max(1, self.timeline.viewport().width() - 6 - sum(chrome))
+            total = max(sum(values), self.audio_panel.audio_extent if not self.audio_panel.isHidden() else 0)
+            if total > 0:
+                scale = available / total
+                if durations is None:
+                    self.pixels_per_second = scale
+                    self.ruler.set_scale(scale)
+        widths = []
+        end = 0.0
+        for duration, gap in zip(values, chrome):
+            start = end
+            end += duration
+            widths.append(max(1, round(end * scale) - round(start * scale)) + gap)
+        return widths
 
     def maximum_safe_timeline_height(self) -> int:
         """Keep timeline growth inside the current desktop-sized client area."""
@@ -7520,8 +7764,7 @@ class MainWindow(QMainWindow):
 
     def set_timeline_height(self, value: int) -> None:
         if hasattr(self,'timeline_sections'):
-            chrome=max(0,self.timeline_shell.height()-self.timeline.height())
-            self.timeline_sections.resize_section('visual',max(122,int(value))+chrome)
+            self.timeline_height = self.timeline.height()
             return
         value = max(122, min(int(value), 430))
         self.timeline_height = value
@@ -9665,6 +9908,35 @@ class MainWindow(QMainWindow):
         if self.workspace_store.errors:
             self.statusBar().showMessage("Some workspace definitions could not be loaded. Review Settings → Workspaces.")
 
+    def save_mode_dock_sizes(self):
+        if not hasattr(self, 'timeline_dock') or getattr(self, '_restoring_mode_sizes', False):
+            return
+        sizes = {dock.objectName(): [dock.width(), dock.height()]
+                 for dock in self.findChildren(QDockWidget, options=Qt.FindChildOption.FindDirectChildrenOnly)
+                 if not dock.isFloating() and not dock.isHidden() and not dock.visibleRegion().isEmpty()}
+        if sizes:
+            self.settings.setValue('window/modeSizes/' + self.project_type, sizes)
+
+    def restore_mode_dock_sizes(self):
+        sizes = self.settings.value('window/modeSizes/' + self.project_type, {})
+        if not isinstance(sizes, dict):
+            return
+        self._restoring_mode_sizes = True
+        try:
+            for dock in self.findChildren(QDockWidget, options=Qt.FindChildOption.FindDirectChildrenOnly):
+                size = sizes.get(dock.objectName())
+                if not size or dock.isHidden() or dock.isFloating():
+                    continue
+                area = self.dockWidgetArea(dock)
+                if area in (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea):
+                    self.resizeDocks([dock], [int(size[0])], Qt.Orientation.Horizontal)
+                elif area in (Qt.DockWidgetArea.TopDockWidgetArea, Qt.DockWidgetArea.BottomDockWidgetArea):
+                    self.resizeDocks([dock], [int(size[1])], Qt.Orientation.Vertical)
+        finally:
+            self._restoring_mode_sizes = False
+        self.update_preview_log_split(self.local_video_log.toggle.isChecked())
+        self._viewport_timer.start()
+
     def set_project_type(self, project_type: str) -> None:
         self.reject_segment_prompt_review()
         if project_type not in self.workspace_definitions:
@@ -9674,6 +9946,7 @@ class MainWindow(QMainWindow):
             return
         if getattr(self, "duration_animation", None):
             self.duration_animation.stop()
+        self.save_mode_dock_sizes()
         was_sequence = self.workspace_engine == "shot_sequence"
         target_engine=self.workspace_definitions[project_type].get('engine','')
         self.grouped_sequence.switch(self.workspace_engine,target_engine)
@@ -9683,6 +9956,8 @@ class MainWindow(QMainWindow):
         if was_sequence and self.workspace_engine!='shot_sequence' and self.grouped_sequence.data.get('authoring'):
             length=self.render_group_options.get(str(self._active_render_group),{}).get('requestedLength',0)
             self.requested_length.blockSignals(True);self.requested_length.setValue(length);self.requested_length.blockSignals(False)
+        self._editing_preview = False
+        self._queue_preview = False
         self.workspace_revision += 1
         if self.unified_workspace:
             self.load_minimax_draft(("frames" if self.workspace_engine == "generic" else self.workspace_engine.removeprefix("minimax_")))
@@ -9695,6 +9970,7 @@ class MainWindow(QMainWindow):
         if was_sequence or self.workspace_engine == "shot_sequence":self.refresh_timeline()
         if self.workspace_engine!='shot_sequence' and self.grouped_sequence.enabled:self.grouped_sequence.show_group()
         self.mark_dirty()
+        QTimer.singleShot(0, self.restore_mode_dock_sizes)
 
     def apply_project_type_ui(self) -> None:
         if hasattr(self,'timeline_preview'):self.timeline_preview.cancel()
@@ -9803,7 +10079,13 @@ class MainWindow(QMainWindow):
             self.shot_sequence_panel.setVisible(sequence)
             for i in range(self.sequence_controls.count()):
                 widget=self.sequence_controls.itemAt(i).widget()
-                if widget:widget.setVisible(not sequence and not prompt_only and (audio or widget not in (self.sfx,self.spoken_dialog,self.reduce_music,self.voice_options_button)))
+                if widget:
+                    visible = not sequence and not prompt_only
+                    if widget in (self.timeline_approve_all, self.timeline_deny_all):
+                        visible = visible and bool(getattr(self, 'timeline_review_pending', ()))
+                    if widget in (self.sfx,self.spoken_dialog,self.reduce_music,self.voice_options_button):
+                        visible = visible and audio
+                    widget.setVisible(visible)
             self.intent_prompt_splitter.hide()
             if sequence:
                 self.segment_quick_fix_button.hide()
@@ -9834,6 +10116,8 @@ class MainWindow(QMainWindow):
             self._timeline_dock_available = available
             self.timeline_dock.toggleViewAction().setVisible(available)
             self.timeline_dock.toggleViewAction().setEnabled(available)
+        if self.workspace_engine == 'shot_sequence' and not self._preview_is_pinned():
+            self.project_preview_panel.set_rendering(False)
         if hasattr(self,'timeline_sections'):
             self.timeline_sections.sync_workspace()
             self.sync_audio_timeline()
@@ -9860,12 +10144,16 @@ class MainWindow(QMainWindow):
             shots = self.shot_sequence_panel.shots
             self.audio_panel.set_timeline(shots.total, shots.scale, shots.LEFT)
         else:
-            self.audio_panel.set_timeline(sum(self.grouped_sequence.display_durations()) if hasattr(self,'grouped_sequence') and self.grouped_sequence.enabled else self.total_duration(), self.pixels_per_second, 80 if hasattr(self, 'studio') else 38)
+            visual_origin = self.timeline.viewport().mapTo(self.editor_root, QPoint()).x()
+            audio_origin = self.audio_panel.scroll.viewport().mapTo(self.editor_root, QPoint()).x()
+            duration = sum(self.grouped_sequence.display_durations()) if hasattr(self,'grouped_sequence') and self.grouped_sequence.enabled else self.total_duration()
+            self.audio_panel.set_timeline(duration, self.pixels_per_second, max(0, visual_origin-audio_origin))
 
     def audio_scroll_from_sequence(self, offset):
         if not getattr(self, '_syncing_audio_scroll', False):
             self._syncing_audio_scroll = True
-            self.audio_panel.scroll.horizontalScrollBar().setValue(offset)
+            if self.workspace_engine != "shot_sequence":
+                self.audio_panel.scroll.horizontalScrollBar().setValue(offset)
             self._syncing_audio_scroll = False
 
     def sequence_scroll_from_audio(self, offset):
@@ -10017,7 +10305,8 @@ class MainWindow(QMainWindow):
             self.conditioning_height=0 if height<48 else max(96,min(260,height))
             self.conditioning_guide.setVisible(self.conditioning_height>0 and self.unified_workspace and not self.prompt_only_workspace)
             self.timeline_sections.sync_workspace()
-            if self.conditioning_height:self.timeline_sections.resize_section('conditioning',self.conditioning_height)
+            if self.conditioning_height:
+                self.conditioning_guide.setFixedHeight(self.conditioning_height)
             return
         self.conditioning_height = 0 if height < 48 else max(96, min(260, height))
         self.conditioning_height_handle.current_height = self.conditioning_height
@@ -12151,6 +12440,7 @@ class MainWindow(QMainWindow):
         }
 
     def load_project_payload(self, payload: dict) -> None:
+        self.save_mode_dock_sizes()
         self.finish_prompt_reviews()
         self.prompt_surface.clear_refinement_feedback()
         from .prompt_migration import migrate_project
@@ -12267,6 +12557,7 @@ class MainWindow(QMainWindow):
         self.refresh_timeline()
         if auto_fit:
             self.apply_timeline_fit()
+        QTimer.singleShot(0, self.restore_mode_dock_sizes)
         self.project_dirty = False
 
     def export_directory(self, project_directory: str | None = None) -> Path:

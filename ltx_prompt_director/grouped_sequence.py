@@ -29,9 +29,10 @@ class GroupedSequence(QObject):
         owner.shot_sequence_panel.shots.items.currentRowChanged.connect(self.select_sequence_group)
         panel.play.clicked.disconnect(panel.toggle_playback)
         panel.play.clicked.connect(self.play_group)
-        panel.player.positionChanged.connect(self.position)
-        panel.player.mediaStatusChanged.connect(self.media_status)
-        panel.player.playbackStateChanged.connect(self.playback_state)
+        panel.video.play_requested.disconnect(panel.toggle_playback)
+        panel.video.play_requested.connect(self.play_group)
+        panel.fullscreen_window.play.clicked.disconnect(panel.toggle_playback)
+        panel.fullscreen_window.play.clicked.connect(self.play_group)
     @property
     def enabled(self):
         return self.owner.workspace_engine.startswith('minimax') or bool(self.data.get('authoring'))
@@ -81,7 +82,6 @@ class GroupedSequence(QObject):
         return shots
     def switch(self, before, after):
         o=self.owner
-        o.shot_sequence_panel.preview.fullscreen_window.reject()
         o.project_preview_panel.fullscreen_window.reject()
         o.project_preview_panel.player.pause()
         o.project_preview_panel.release_memory_video()
@@ -103,12 +103,13 @@ class GroupedSequence(QObject):
                 self.data['authoring']=rows
             self.from_sequence()
             o.segments=[]
-            for raw in self.data['authoring']:
+            for raw in self.data.get('authoring', []):
                 segment=Segment.from_dict(raw)
                 if raw.get('archiveOriginal'):segment._archive_source=tuple(raw['archiveOriginal'])
                 o.segments.append(segment)
             o.video_extensions=max(0,len(o.render_groups())-1)
-            if o._active_render_group not in o.render_groups():o._active_render_group=next(iter(o.render_groups()))
+            if o._active_render_group not in o.render_groups():
+                o._active_render_group = next(iter(o.render_groups()), 0)
     def from_sequence(self):
         o=self.owner
         if not self.data.get('authoring'):return
@@ -170,7 +171,7 @@ class GroupedSequence(QObject):
     def show_group(self):
         o=self.owner
         # Editor selection must not replace a running sampler's live preview.
-        if o.project_preview_panel._rendering:return
+        if o.project_preview_panel._rendering or o._preview_is_pinned():return
         clip=self.selected_clip()
         if self.timeline_active:o.audio_panel.transport.pause()
         self.timeline_active=False
@@ -178,9 +179,17 @@ class GroupedSequence(QObject):
             o.project_preview_panel.set_project(f'Group {o._active_render_group+1}',clip['path'])
     def play_group(self):
         o=self.owner
+
         if o.project_preview_panel._rendering:return
-        if self.enabled and o.workspace_engine!='shot_sequence' and self.timeline_active:self.show_group()
-        o.project_preview_panel.toggle_playback()
+        cast = getattr(o, 'cast_preview', None)
+        if cast and cast.command('toggle'):
+            return
+        if o.shot_sequence_panel.owns_preview:
+            o.shot_sequence_panel.toggle_sequence_playback()
+        elif getattr(o, '_editing_preview', False):
+            o.audio_panel.toggle_play()
+        else:
+            o.project_preview_panel.toggle_playback()
     def activate_timeline(self,seconds,playing=False):
         o=self.owner
         if o.project_preview_panel._rendering:return
@@ -196,12 +205,6 @@ class GroupedSequence(QObject):
         else:
             panel._pending=True;panel._build_timer.start(0)
         o.project_preview_dock.show()
-    def position(self,value):
-        if self.timeline_active:self.owner.shot_sequence_panel.sequence_position_changed(value)
-    def media_status(self,status):
-        if self.timeline_active:self.owner.shot_sequence_panel.sequence_media_status(status)
-    def playback_state(self,state):
-        if self.timeline_active:self.owner.shot_sequence_panel.sequence_playback_changed(state)
     def warning(self):
         o=self.owner
         if hasattr(o,'keyframes_audio_warning'):
