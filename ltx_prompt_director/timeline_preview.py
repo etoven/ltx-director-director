@@ -93,12 +93,11 @@ class TimelinePreviewController(QObject):
         owner.ruler.scrub_started.connect(self.begin)
         owner.ruler.scrub_requested.connect(self.seek)
         owner.ruler.scrub_finished.connect(self.end)
-        for slider,callback in [(self.panel.seek,self.panel.seek_to),
-                                (self.panel.fullscreen_window.seek,self.panel.fullscreen_window.seek_to)]:
-            slider.seek_requested.disconnect(callback)
-            slider.seek_requested.connect(self.seek_player)
-            slider.scrub_started.connect(self.begin_player)
-            slider.scrub_finished.connect(self.scrubber.end)
+        slider = self.panel.seek
+        slider.seek_requested.disconnect(self.panel.seek_to)
+        slider.seek_requested.connect(self.seek_player)
+        slider.scrub_started.connect(self.begin_player)
+        slider.scrub_finished.connect(self.scrubber.end)
 
     def scope(self):
         return self.owner.workspace_revision,self.owner.current_project_id,self.owner.project_type,self.owner._edit_serial
