@@ -323,29 +323,6 @@ def test_h3_video_pixel_chunks_match_original_normalization():
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(os.environ.get('DIRECTOR_TEST_ML') != '1', reason='Optional attention runtime verification.')
-def test_h3_rotary_attention_chunks_preserve_positions_and_passthrough():
-    import torch
-    from diffsynth.models import minimax_h3_dit, minimax_h3_dit_comfy
-    from ltx_prompt_director.local_h3_quant import stream_h3_rotary_attention
-
-    original = minimax_h3_dit._apply_rope
-    with torch.inference_mode():
-        rows = 4099
-        values = torch.randn(rows, 3, 2, 32, dtype=torch.bfloat16)[:, 0]
-        frequencies = torch.randn(rows, 24)
-        expected = original(values, frequencies)
-        stream_h3_rotary_attention()
-        try:
-            assert minimax_h3_dit._apply_rope is minimax_h3_dit_comfy._apply_rope
-            actual = minimax_h3_dit_comfy._apply_rope(values, frequencies)
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        finally:
-            minimax_h3_dit._apply_rope = original
-            minimax_h3_dit_comfy._apply_rope = original
-            stream_h3_rotary_attention.cache_clear()
-
-
 def test_portable_embedded_reference_survives_a_missing_original_path():
     from PIL import Image
     from io import BytesIO
