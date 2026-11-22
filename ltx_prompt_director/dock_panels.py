@@ -17,11 +17,12 @@ QMainWindow::separator:hover{{background:#568de5}}
 QDockWidget[adobePanel="true"]{{background:#292929;color:#e3e3e3}}
 QDockWidget[adobePanel="true"] QWidget{{background-color:#292929;color:#e3e3e3}}
 QDockWidget[adobePanel="true"] QLabel{{background-color:transparent}}
+QToolBar#fixedPanelIconRailleft,QToolBar#fixedPanelIconRailright{{background:#202020;border:0;margin:0;padding:0;spacing:0}}
 QFrame#panelIconRail{{background:#202020;border:0}}
 QToolButton#panelRailButton{{background:transparent;border:1px solid transparent;border-radius:{s(4)}px;padding:0;min-height:0}}
 QToolButton#panelRailButton:hover{{background:#383838;border-color:#545454}}
-QToolButton#panelRailButton:checked{{background:#393939;border-color:#525252;border-left:2px solid #6ea8ff}}
-QToolButton#panelRailButton:focus{{border:2px solid #6ea8ff}}
+QToolButton#panelRailButton:checked{{background:#393939;border-color:#6ea8ff}}
+QToolButton#panelRailButton:focus{{border-color:#a2c8ff}}
 QToolButton#railChevron{{background:transparent;border:0;border-bottom:1px solid #3a3a3a;border-radius:0;color:#c4c4c4;font-size:{s(17)}px;padding:0;min-height:0}}
 QToolButton#railChevron:hover{{background:#383838;color:#fff}}
 QWidget#panelGroupHeader{{background:#292929;border:0;border-bottom:1px solid #1b1b1b}}
@@ -377,13 +378,13 @@ class PanelRails(QObject):
         self.scale=scale
         s=lambda n:max(1,round(n*scale))
         for rail in self.rails.values():
-            rail.setFixedWidth(s(38))
+            rail.setFixedWidth(s(32) + 2 * s(3))
             rail.icons.setContentsMargins(s(3), s(2), s(3), 0)
             rail.icons.setSpacing(s(3))
             rail.icons.setAlignment(Qt.AlignmentFlag.AlignHCenter)
             rail.chevron.setFixedSize(s(32), s(26))
         for button in self.buttons.values():
-            button.setFixedSize(s(32),s(36));button.setIconSize(QSize(s(20),s(20)))
+            button.setFixedSize(s(32),s(32));button.setIconSize(QSize(s(19),s(19)))
             icon=QIcon()
             for mode,color in ((QIcon.Mode.Normal,'#c6c6c6'),(QIcon.Mode.Active,'#fff'),(QIcon.Mode.Selected,'#8bbcff'),(QIcon.Mode.Disabled,'#707070')):
                 pixmap=button.panel_icon.pixmap(s(20),s(20))
@@ -392,5 +393,7 @@ class PanelRails(QObject):
             button.setIcon(icon)
         for header in self.headers.values():
             header.setFixedHeight(s(28))
+            header.layout().setContentsMargins(s(7), 0, s(4), 0)
+            header.layout().setSpacing(s(3))
             for button in (header.collapse,header.menu,header.close):button.setFixedSize(s(22),s(18))
         self.schedule()

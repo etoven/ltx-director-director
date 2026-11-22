@@ -236,6 +236,5 @@ class TimelineSections(QObject):
         if self.brackets_layout is not None:
             self.brackets_layout.setContentsMargins(owner.main_track_label.width(), 0, 0, 0)
         owner.timeline_height = owner.timeline.height()
-        owner.conditioning_height = 0 if owner.conditioning_guide.isHidden() else owner.conditioning_guide.height()
         owner.studio.update_playhead()
         owner.update_timeline_layout()

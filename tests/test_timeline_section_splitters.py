@@ -55,7 +55,7 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
                        for action in actions)
             timeline_actions = (studio.add, *studio.frame_buttons, preview.play, preview.stop,
                                 director.studio_snap, director.timeline_fit_button, studio.tools,
-                                studio.audio_options, studio.timeline_options, studio.shot_options,
+                                studio.audio_options, studio.shot_options,
                                 *director.shot_sequence_panel.navigation_buttons)
             for button in timeline_actions:
                 assert button.size() == preview.play.size() and not button.icon().isNull(), (
@@ -122,7 +122,7 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
         director.timeline_dock.show()
         director.segment_prompt_dock.show()
         director.segment_prompt_dock.raise_()
-        for scale in (100, 150):
+        for scale in (80, 100, 150):
             director.set_ui_text_scale(scale)
             QTest.qWait(20)
             area = director.sequence_options_scroll.viewport()
@@ -133,3 +133,11 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
                 if control is not None and control.isVisible():
                     assert area.rect().contains(QRect(control.mapTo(area, QPoint()), control.size()))
             assert director.requested_length.isVisible()
+            visible = [controls.itemAt(index).widget() for index in range(controls.count())
+                       if not controls.itemAt(index).isEmpty()]
+            assert len({widget.y() for widget in visible}) == 1
+            assert len({widget.height() for widget in visible}) == 1
+            assert len({(button.width(), button.height()) for button in director.prompt_surface.segment_commands}) == 1
+        studio.populate_tools_menu()
+        has_guide = any(action.text() == 'Conditioning frames' for action in studio.tools_menu.actions())
+        assert has_guide == (not director.conditioning_guide.isHidden())

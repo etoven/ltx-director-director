@@ -22,9 +22,9 @@ Change Total Clip Length in Segment Prompt or drag the right edge of a group bra
 - Use one time ruler, horizontal scroll position, zoom scale, and gold playhead across the lane stack. Ctrl+wheel zooms around the pointer throughout the Timeline dock, including over clip cards and track controls. Middle-drag pans the NLA without moving the playhead. A lane added later uses the same time-to-pixel mapping.
 - Put dialogue, subtitle, and conditioning audio strips on the same lane grid. Use rounded pills, elide text at narrow widths, and retain accessible labels or tooltips for icon controls.
 - Start with 28 logical pixels for toolbar buttons, 32 for cue and audio lanes, and 56 for completed-shot thumbnail lanes at 100% scale. Prompt cards retain their inline editing controls within a fixed-height lane.
-- Top-align lanes, properties, and preview content. Open the conditioning frame guide and shot properties from the toolbar. Continue the time grid and playhead below the last lane. Resize each track using the grip in its header. Store track and dock sizes by workspace.
+- Top-align lanes, properties, and preview content. Show the conditioning frame guide in Timeline overflow when a group has one. Open shot properties from the Shot Sequence toolbar. Continue the time grid and playhead below the last lane. Resize each track using the grip in its header. Store track and dock sizes by workspace.
 - Put conditioning audio controls in the toolbar’s Audio menu. Use one track filter and a monitor-volume menu. Open clip properties in a dialog for the selected strip.
-- Wrap the Segment Prompt controls to the dock width. Anchor Recent exports directly beneath the downloads button, within the window and screen.
+- Keep Segment Prompt timing, generation, and audio controls in one top row with controls of the same height. Use that row’s overflow when the dock is narrow. Keep rail icons centered with the same inset on both edges. Anchor Recent exports directly beneath the downloads button, within the window and screen.
 - Drop a Director project on the window frame to open it, or on a populated prompt timeline to insert it at a group boundary.
 - Keep a working action reachable after moving it. This includes import, replace, reorder, trim, split, source project, pending edit approval, mute, solo, track filters, and generation options.
 

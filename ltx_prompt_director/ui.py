@@ -4814,7 +4814,7 @@ class MainWindow(QMainWindow):
         voice_form.addRow(accent_label, self.speaker_accent)
         self.voice_options_button = QToolButton()
         self.voice_options_button.setObjectName("voiceOptions")
-        self.voice_options_button.setText("⚙")
+        self.voice_options_button.setIcon(studio_icon('voice'))
         self.voice_options_button.setAccessibleName("Spoken dialog language and accent")
         self.voice_options_button.setToolTip("Language and accent for spoken dialogue")
         self.voice_options_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -6261,7 +6261,8 @@ class MainWindow(QMainWindow):
         from .window_chrome import chrome_style
         from .dock_panels import panel_style
         from .scope_style import scope_style
-        self.setStyleSheet(workspace_style(theme,scale)+chrome_style(scale)+panel_style(scale)+scope_style(scale)+STUDIO_STYLE)
+        studio_style = STUDIO_STYLE.replace('font:12px Arial', f'font:{scaled(12)}px Arial')
+        self.setStyleSheet(workspace_style(theme,scale)+chrome_style(scale)+panel_style(scale)+scope_style(scale)+studio_style)
         self.render_queue_panel.list.ui_scale = scale
         self.render_queue_panel.list.doItemsLayout()
         self.findChild(QToolBar,'mainToolbar').setIconSize(QSize(metric(24),metric(24)))
@@ -6292,8 +6293,29 @@ class MainWindow(QMainWindow):
         for option in (self.hdr, self.sfx, self.spoken_dialog, self.reduce_music):
             option.setMinimumWidth(0)
             option.setFixedWidth(option.fontMetrics().horizontalAdvance(option.text()) + metric(12))
-            option.setFixedHeight(max(metric(20), option.fontMetrics().height() + metric(4)))
-        self.voice_options_button.setFixedSize(metric(24), metric(23))
+            option.setStyleSheet(f'padding:0 {metric(5)}px;min-height:0')
+        sound_buttons = (self.hdr, self.sfx, self.spoken_dialog)
+        choice_width = max(button.width() for button in sound_buttons)
+        for button in sound_buttons:
+            button.setFixedWidth(choice_width)
+        self.voice_options_button.setFixedSize(metric(26), metric(26))
+        self.voice_options_button.setIconSize(QSize(metric(15), metric(15)))
+        self.voice_options_button.setStyleSheet('QToolButton::menu-indicator{image:none;width:0}')
+        self.segment_meta.layout().setContentsMargins(0, 0, 0, 0)
+        self.segment_meta.layout().setSpacing(metric(3))
+        self.duration_control.setStyleSheet('#outputSizeControl{background:transparent;border:0}')
+        for spinner in (self.requested_length, self.duration_spin):
+            spinner.setStyleSheet(f'background:#252733;border:1px solid #444956;border-radius:{metric(4)}px;'
+                                  f'padding-top:0;padding-bottom:0;padding-left:{metric(6)}px;min-height:0')
+        for widget in (self.sequence_bar, self.requested_length, self.segment_meta,
+            self.hdr, self.sfx, self.spoken_dialog, self.voice_options_button, self.reduce_music,
+            self.start_button, self.end_button, self.duration_spin, self.timeline_approve_all, self.timeline_deny_all,
+        ):
+            widget.setFixedHeight(metric(26))
+        frame_width = max(button.fontMetrics().horizontalAdvance(button.text()) for button in (self.start_button, self.end_button))
+        for button in (self.start_button, self.end_button):
+            button.setFixedWidth(frame_width + metric(14))
+            button.setStyleSheet(f'padding:0 {metric(6)}px;min-height:0')
         self.prompt_scope.setFixedWidth(metric(94))
         self.prompt_scope.setFixedHeight(metric(28))
         self.ruler.setFixedHeight(metric(28))
@@ -6304,6 +6326,10 @@ class MainWindow(QMainWindow):
             self.studio.dialogue.update_metrics(scale)
             self.audio_panel.canvas.ROW = metric(32)
         panel = self.project_preview_panel
+        for surface in (panel, self.project_files_panel):
+            surface.layout().setContentsMargins(*([metric(6)] * 4))
+            surface.layout().setSpacing(metric(5))
+        panel.preview_header.layout().setSpacing(metric(4))
         for action in (panel.play, panel.stop, self.local_video_log.copy_button):
             action.setFixedHeight(metric(28))
         for action in (panel.choose, panel.export, panel.fullscreen, self.cast_preview.button):
@@ -6314,8 +6340,7 @@ class MainWindow(QMainWindow):
         self.timeline_height_handle.set_scale(scale)
         self.conditioning_height_handle.set_scale(scale)
         self.project_list.setSpacing(metric(4))
-        for button in (self.provider_button, self.refine_timing_button,
-                       self.refine_prompt_button, self.start_button, self.end_button):
+        for button in (self.provider_button, self.refine_timing_button, self.refine_prompt_button):
             button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + metric(18))
         for action, image in (
             (self.magic_button, "action-generate"),
@@ -6363,6 +6388,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "magic_overlay"):
             self.magic_overlay.set_scale(scale)
         if hasattr(self, 'prompt_surface'):
+            self.prompt_surface.update_metrics(scale)
             self.prompt_surface.rail.setFixedWidth(metric(76))
             self.prompt_surface.setMinimumHeight(metric(210))
             for control in (self.prompt_surface.quick,self.prompt_surface.generate,self.prompt_surface.refine,self.prompt_surface.scope):
@@ -8018,7 +8044,9 @@ class MainWindow(QMainWindow):
             return
         scroll = self.sequence_options_scroll
         width = max(1, scroll.viewport().width() if width is None else width)
-        height = self.sequence_controls.heightForWidth(width) + 2
+        if hasattr(self, 'prompt_surface'):
+            self.prompt_surface.fit_segment_controls(width)
+        height = self.sequence_controls.heightForWidth(width)
         if scroll.maximumHeight() != height:
             scroll.setFixedHeight(height)
 
@@ -10600,8 +10628,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "shot_sequence_panel"):
             sequence = self.workspace_engine == "shot_sequence"
             self.shot_sequence_panel.setVisible(sequence)
-            for i in range(self.sequence_controls.count()):
-                widget=self.sequence_controls.itemAt(i).widget()
+            for widget in self.prompt_surface.sequence_widgets:
                 if widget:
                     visible = not sequence and not prompt_only
                     if widget in (self.timeline_approve_all, self.timeline_deny_all):
@@ -10691,7 +10718,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "conditioning_guide"):
             return
         available = self.unified_workspace and not self.prompt_only_workspace
-        self.conditioning_guide.setVisible(available and bool(self.active_group_segments()) and self.conditioning_height > 0)
+        self.conditioning_guide.setVisible(available and bool(self.active_group_segments()))
         self.conditioning_height_handle.setVisible(available)
         if self.prompt_only_workspace:
             return
@@ -11984,6 +12011,7 @@ class MainWindow(QMainWindow):
         visible = bool(pending)
         self.timeline_approve_all.setVisible(visible)
         self.timeline_deny_all.setVisible(visible)
+        self.fit_sequence_options()
         self.update_sync_timeline_enabled()
         if visible:
             self.timeline_approve_all.setToolTip(

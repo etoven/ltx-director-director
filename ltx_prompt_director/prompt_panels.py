@@ -1,10 +1,12 @@
 """Independent dockable prompt documents, retaining existing AI action routes."""
-from PySide6.QtCore import Qt, QTimer, QEvent
-from PySide6.QtWidgets import (QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
+from PySide6.QtCore import Qt, QTimer, QEvent, QSize
+from PySide6.QtWidgets import (QDockWidget, QWidget, QWidgetAction, QVBoxLayout, QHBoxLayout, QPushButton,
     QStackedWidget, QApplication, QToolButton, QMenu, QFrame, QLabel,
     QDialog, QDialogButtonBox, QPlainTextEdit)
 from .panel_design import PromptSurface
 from .structured_prompt_panel import StructuredPromptPanel
+from .responsive_layout import ControlRow, control_size
+from .studio_ui import icon
 
 
 class DockPromptSurface(PromptSurface):
@@ -12,6 +14,7 @@ class DockPromptSurface(PromptSurface):
         super().__init__(owner)
         self.scope.hide()
         self.docks = {}; self.actions = {}; self.panel_workspace = None
+        self.prompt_rows = {}
         self.panel_available = {}; self.panel_visibility = {'global': True, 'segment': True, 'unified': True}
         for editor in (owner.intent, owner.intent_segment_prompt, owner.segment_prompt,
                        owner.unified_prompt, owner.global_prompt):
@@ -43,11 +46,20 @@ class DockPromptSurface(PromptSurface):
             else:
                 refine = QPushButton('Refine')
             for button in (quick, generate, refine):
-                button.setObjectName('promptAction'); bar.addWidget(button)
+                button.setObjectName('promptAction')
+                if scope != 'segment':
+                    bar.addWidget(button)
             refine.clicked.connect(lambda _, k=scope: self.run_panel(k, True))
-            copy = QToolButton(); copy.setText('Copy'); bar.addWidget(copy)
+            copy = QToolButton(); copy.setText('Copy')
+            if scope != 'segment':
+                bar.addWidget(copy)
             copy.clicked.connect(lambda _, k=scope: QApplication.clipboard().setText(self.panel_text(k)))
-            layout.addLayout(bar)
+            self.prompt_rows[scope] = (layout, bar)
+            if scope == 'segment':
+                layout.addWidget(owner.sequence_options_scroll)
+                self.set_segment_toolbar(quick, generate, refine, copy)
+            else:
+                layout.addLayout(bar)
             if scope == 'unified':
                 self.reference_flag = QFrame(); self.reference_flag.setObjectName('minimaxMessagePanel')
                 self.reference_flag.setProperty('level', 'warning')
@@ -76,7 +88,6 @@ class DockPromptSurface(PromptSurface):
                        'unified': owner.minimax_panel.ai_marquee}[scope]
             layout.addWidget(marquee)
             if scope == 'segment':
-                layout.addWidget(owner.sequence_options_scroll)
                 editor_row=QHBoxLayout();self.segment_add=QPushButton('+');self.segment_add.setFixedWidth(30)
                 self.segment_add.setToolTip('Add a blank timeline entry');self.segment_add.clicked.connect(self.structured.add_segment)
                 editor_row.addWidget(self.segment_add,0,Qt.AlignmentFlag.AlignTop);editor_row.addWidget(widget,1);layout.addLayout(editor_row,1)
@@ -94,6 +105,100 @@ class DockPromptSurface(PromptSurface):
         self.hide()
         for editor in (owner.intent, owner.segment_prompt, owner.intent_segment_prompt, owner.unified_prompt):
             editor.installEventFilter(self)
+
+    def set_segment_toolbar(self, quick, generate, refine, copy):
+        owner = self.owner
+        self.segment_commands = (quick, generate, refine, copy)
+        self.sequence_widgets = tuple(owner.sequence_controls.itemAt(index).widget()
+                                      for index in range(owner.sequence_controls.count()))
+        self.segment_widgets = (*self.sequence_widgets, *self.segment_commands)
+        for button in self.segment_commands:
+            button.setAccessibleName(button.text())
+            button.setToolTip(button.text())
+            owner.sequence_controls.addWidget(button)
+        self.segment_more = QToolButton()
+        self.segment_more.setObjectName('segmentMoreControls')
+        self.segment_more.setIcon(icon('more'))
+        self.segment_more.setStyleSheet('QToolButton{padding:0;min-height:0} QToolButton::menu-indicator{image:none;width:0}')
+        self.segment_more.setToolTip('More Segment Prompt controls')
+        self.segment_more.setAccessibleName('More Segment Prompt controls')
+        self.segment_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.segment_overflow = QMenu(self.segment_more)
+        self.segment_more.setMenu(self.segment_overflow)
+        owner.sequence_controls.addWidget(self.segment_more)
+        self.segment_more.hide()
+        self.overflow_panel = QWidget()
+        self.overflow_controls = ControlRow(self.overflow_panel)
+        overflow_action = QWidgetAction(self.segment_overflow)
+        overflow_action.setDefaultWidget(self.overflow_panel)
+        self.segment_overflow.addAction(overflow_action)
+        self.segment_overflow.aboutToShow.connect(self.fit_segment_overflow)
+        self.segment_overflow.aboutToHide.connect(lambda: QTimer.singleShot(0, owner.fit_sequence_options))
+        self.primary_segment_widgets = (owner.requested_length, owner.segment_meta, generate,
+                                        owner.sfx, owner.spoken_dialog, refine)
+
+    def update_metrics(self, scale):
+        self.ui_scale = scale
+        metric = lambda size: max(1, round(size * scale))
+        for layout, bar in self.prompt_rows.values():
+            layout.setContentsMargins(metric(7), metric(5), metric(7), metric(5))
+            layout.setSpacing(metric(4))
+            bar.setSpacing(metric(4))
+        self.segment_add.setFixedSize(metric(28), metric(28))
+        self.segment_more.setFixedSize(metric(26), metric(26))
+        self.segment_more.setIconSize(QSize(metric(16), metric(16)))
+        width = max(button.fontMetrics().horizontalAdvance(button.text()) for button in self.segment_commands)
+        for button in self.segment_commands:
+            button.setFixedSize(width + metric(24), metric(26))
+            button.setStyleSheet(f'padding:0 {metric(6)}px;min-height:0')
+        self.overflow_controls.setSpacing(metric(4))
+        self.overflow_controls.setContentsMargins(metric(8), metric(8), metric(8), metric(8))
+        QTimer.singleShot(0, self.owner.fit_sequence_options)
+
+    def fit_segment_overflow(self):
+        available = self.segment_more.screen().availableGeometry().width() - 16
+        width = min(available, round(405 * getattr(self, 'ui_scale', 1)))
+        self.overflow_panel.setFixedSize(width, self.overflow_controls.heightForWidth(width))
+
+    def fit_segment_controls(self, width):
+        if self.segment_overflow.isVisible() or getattr(self, '_fitting_segment', False):
+            return
+        self._fitting_segment = True
+        try:
+            row = self.owner.sequence_controls
+            spacing = row.spacing()
+            visible = [widget for widget in self.segment_widgets if not widget.isHidden()]
+            full_width = sum(control_size(widget).width() + spacing for widget in visible) - spacing
+            keep = set(visible)
+            if full_width > width:
+                keep.clear()
+                remaining = width - control_size(self.segment_more).width()
+                for widget in dict.fromkeys((*self.primary_segment_widgets, *visible)):
+                    if widget.isHidden():
+                        continue
+                    cost = control_size(widget).width() + spacing
+                    if cost <= remaining:
+                        keep.add(widget)
+                        remaining -= cost
+            top = [widget for widget in self.segment_widgets if widget in keep or widget.isHidden()]
+            extra = [widget for widget in visible if widget not in keep]
+            self.place_segment_controls(row, [*top, self.segment_more])
+            self.place_segment_controls(self.overflow_controls, extra)
+            self.segment_more.setVisible(bool(extra))
+        finally:
+            self._fitting_segment = False
+
+    @staticmethod
+    def place_segment_controls(layout, widgets):
+        current = [layout.itemAt(index).widget() for index in range(layout.count())]
+        if current == widgets:
+            return
+        for widget in current:
+            layout.removeWidget(widget)
+        for widget in widgets:
+            shown = not widget.isHidden()
+            layout.addWidget(widget)
+            widget.setVisible(shown)
 
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.FocusIn and hasattr(self, 'docks'):

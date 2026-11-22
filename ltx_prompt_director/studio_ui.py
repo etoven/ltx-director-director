@@ -353,10 +353,12 @@ class StudioController(QObject):
         self.timeline_settings_scroll.setWidgetResizable(True)
         self.timeline_settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.timeline_settings_scroll.setWidget(settings)
-        settings_icon = icon('settings', 'toolbar')
-        self.timeline_options = self.options_button(bar, settings_icon, 'Conditioning frames', self.timeline_settings_scroll)
-        self.timeline_options.menu().aboutToShow.connect(self.fit_timeline_settings)
-        self.shot_options = self.options_button(bar, settings_icon, 'Shot properties', owner.shot_sequence_panel.inspector)
+        self.conditioning_menu = QMenu('Conditioning frames', self.tools_menu)
+        guide_action = QWidgetAction(self.conditioning_menu)
+        guide_action.setDefaultWidget(self.timeline_settings_scroll)
+        self.conditioning_menu.addAction(guide_action)
+        self.conditioning_menu.aboutToShow.connect(self.fit_timeline_settings)
+        self.shot_options = self.options_button(bar, icon('settings', 'toolbar'), 'Shot properties', owner.shot_sequence_panel.inspector)
         shot_actions = owner.shot_sequence_panel.actions_menu
         self.shot_frame_actions = (
             shot_actions.addAction(icon('previous'), 'Previous frame', lambda: self.step_frame(-1)),
@@ -404,7 +406,7 @@ class StudioController(QObject):
         scroll = self.timeline_settings_scroll
         content = scroll.widget()
         content.ensurePolished()
-        available = self.timeline_options.screen().availableGeometry()
+        available = self.tools.screen().availableGeometry()
         width = max(1, min(round(460 * self.scale), available.width() - 16))
         max_height = max(1, available.height() - 16)
         height = content.sizeHint().height()
@@ -414,11 +416,12 @@ class StudioController(QObject):
         self.scale = scale
         size = round(28 * scale)
         self.transport.setFixedHeight(round(38 * scale))
+        self.transport.layout().setContentsMargins(round(4 * scale), 0, round(8 * scale), 0)
         shots = self.owner.shot_sequence_panel
         shots.navigation.setFixedHeight(size)
         shots.navigation.layout().setSpacing(round(4 * scale))
         for button in (*self.frame_buttons, self.preview.play, self.preview.stop, self.add, self.tools,
-                       self.audio_options, self.timeline_options, self.shot_options,
+                       self.audio_options, self.shot_options,
                        self.owner.studio_snap, self.owner.timeline_fit_button, *shots.navigation_buttons):
             button.setFixedSize(size, size)
             button.setIconSize(QSize(round(17 * scale), round(17 * scale)))
@@ -653,6 +656,8 @@ class StudioController(QObject):
                 continue
             action = menu.addAction(button.icon(), button.accessibleName() or button.toolTip(), button.click)
             action.setEnabled(button.isEnabled())
+        if not owner.conditioning_guide.isHidden():
+            menu.addMenu(self.conditioning_menu)
 
     def adjust_zoom(self, factor):
         owner = self.owner
@@ -677,7 +682,6 @@ class StudioController(QObject):
         self.owner.studio_snap.setVisible(not sequence)
         self.tools.setVisible(not sequence)
         self.audio_options.setVisible(self.supports_conditioning_audio())
-        self.timeline_options.setVisible(not sequence and not self.owner.prompt_only_workspace)
         self.shot_options.setVisible(sequence)
         self.fit_toolbar()
         if hasattr(self.owner,'timeline_bottom_scroll'):self._sync_scrollbar()

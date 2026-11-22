@@ -3,6 +3,10 @@ from PySide6.QtCore import QRect,QSize,Qt
 from PySide6.QtWidgets import QLayout, QWidgetItem
 
 
+def control_size(widget):
+    return widget.sizeHint().boundedTo(widget.maximumSize()).expandedTo(widget.minimumSize())
+
+
 class ControlRow(QLayout):
     def __init__(self,parent=None):
         self._items=[]
@@ -48,9 +52,8 @@ class ControlRow(QLayout):
         x=area.left();y=area.top();height=0;gap=max(0,self.spacing())
         for item in getattr(self,'_items',()):
             if item.isEmpty():continue
-            size=item.sizeHint().expandedTo(item.minimumSize())
-            if item.widget() is not None:
-                size=size.expandedTo(item.widget().sizeHint())
+            widget = item.widget()
+            size = control_size(widget) if widget is not None else item.sizeHint().expandedTo(item.minimumSize())
             size.setWidth(min(size.width(),max(1,area.width())))
             if x>area.left() and x+size.width()>area.right()+1:
                 x=area.left();y+=height+gap;height=0
