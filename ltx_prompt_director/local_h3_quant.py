@@ -5,6 +5,7 @@ On pre-Blackwell GPUs the packed matrix is dequantized per layer for BF16 GEMM.
 """
 import json
 from dataclasses import dataclass
+from functools import cache
 import torch
 from diffsynth.core.quant.base import BackendConfig, QuantBackend, register_quant_backend
 from diffsynth.core.quant.config import register_quant_method
@@ -260,3 +261,25 @@ class ChunkedH3MLP(MiniMaxH3MLP):
 def stream_h3_feed_forward(pipe):
     for module in pipe.dit.modules():
         if isinstance(module, MiniMaxH3MLP): module.__class__ = ChunkedH3MLP
+
+
+
+@cache
+def stream_h3_rotary_attention():
+    """Bound rotary temporaries while preserving every token and its position."""
+    from diffsynth.models import minimax_h3_dit, minimax_h3_dit_comfy
+
+    apply_rope = minimax_h3_dit._apply_rope
+
+    def apply_in_chunks(values, frequencies):
+        rows = 2048
+        if values.shape[0] <= rows or frequencies.shape[0] != values.shape[0]:
+            return apply_rope(values, frequencies)
+        rotated = torch.empty_like(values, memory_format=torch.contiguous_format)
+        for start in range(0, values.shape[0], rows):
+            end = start + rows
+            rotated[start:end] = apply_rope(values[start:end], frequencies[start:end])
+        return rotated
+
+    minimax_h3_dit._apply_rope = apply_in_chunks
+    minimax_h3_dit_comfy._apply_rope = apply_in_chunks

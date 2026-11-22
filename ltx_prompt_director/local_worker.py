@@ -281,8 +281,10 @@ def _load_video_pipeline(request):
         processor_config=ModelConfig(path=profile['video_assets']), vram_limit=limit)
     from .local_lora import load_video_loras, generation_prompt
     load_video_loras(pipe, profile, progress)
-    from .local_h3_quant import optimize_h3_convolutions, stream_h3_feed_forward, stream_h3_video_pixels
+    from .local_h3_quant import (optimize_h3_convolutions, stream_h3_feed_forward,
+                                 stream_h3_rotary_attention, stream_h3_video_pixels)
     optimize_h3_convolutions(pipe); stream_h3_feed_forward(pipe); stream_h3_video_pixels(pipe)
+    stream_h3_rotary_attention()
     encoder = pipe.text_encoder.model
     for label, layers in (('vision', encoder.visual.blocks), ('prompt', encoder.language_model.layers)):
         for index, layer in enumerate(layers):
