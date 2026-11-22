@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QObject, QTimer, QEvent, Q
 from PySide6.QtGui import QColor, QPainter, QPen, QIcon, QKeySequence, QShortcut, QDoubleValidator
 from PySide6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QSizePolicy,
     QHBoxLayout, QVBoxLayout, QScrollArea, QDialog, QFormLayout,
-    QDialogButtonBox, QPlainTextEdit, QLayout, QScrollBar, QMenu, QToolButton, QLineEdit, QComboBox)
+    QDialogButtonBox, QPlainTextEdit, QLayout, QScrollBar, QMenu, QToolButton, QLineEdit, QComboBox, QWidgetAction)
 
 def icon(name):
     return QIcon(str(files('ltx_prompt_director').joinpath(f'assets/studio-{name}.svg')))
@@ -325,13 +325,21 @@ class StudioController(QObject):
         self.tools.setMenu(self.tools_menu)
         bar.addWidget(self.tools)
         bar.addWidget(owner.shot_sequence_panel.navigation)
+        self.audio_options = self.options_button(bar, 'Audio', 'Conditioning audio controls', owner.audio_panel)
+        settings = QWidget()
+        settings.setMinimumWidth(460)
+        settings_layout = QVBoxLayout(settings)
+        settings_layout.addWidget(owner.sequence_options_scroll)
+        settings_layout.addWidget(owner.conditioning_guide)
+        self.timeline_options = self.options_button(bar, '⚙', 'Timeline and generation settings', settings)
+        self.shot_options = self.options_button(bar, '⚙', 'Shot properties', owner.shot_sequence_panel.inspector)
         owner.main_track_label.setFixedWidth(80)
         owner.main_track_label.setMinimumWidth(80)
         owner.main_track_label.setMaximumWidth(80)
         owner.main_track_label.setText('Prompts')
         owner.timeline_navigation.setFixedWidth(138)
         for button in (owner.add_tile,owner.add_text_tile,owner.sync_timeline_button,owner.retime_all_button,owner.add_extension_tile):button.setObjectName('studioActionButton')
-        outer.insertWidget(2,workspace);outer.setContentsMargins(0,0,0,0);outer.setSpacing(0)
+        outer.insertWidget(2,workspace,1);outer.setContentsMargins(0,0,0,0);outer.setSpacing(0)
         self.playhead = QFrame(owner.timeline.viewport())
         self.playhead.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.playhead.setStyleSheet('background:#f2c96b;border:0')
@@ -345,6 +353,23 @@ class StudioController(QObject):
         self.update_metrics(owner.settings.value('ui_text_scale', 100, int) / 100)
         self.refresh()
 
+    def options_button(self, toolbar, label, description, content):
+        button = QToolButton()
+        button.setText(label)
+        button.setAccessibleName(description)
+        button.setToolTip(description)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(button)
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(content)
+        menu.addAction(action)
+        button.setMenu(menu)
+        toolbar.addWidget(button)
+        return button
+
+    def supports_conditioning_audio(self):
+        return self.owner.workspace_engine != 'minimax_frames' and not self.owner.prompt_only_workspace
+
     def update_metrics(self, scale):
         self.scale = scale
         size = round(28 * scale)
@@ -353,6 +378,10 @@ class StudioController(QObject):
             button.setFixedSize(size, size)
             button.setIconSize(QSize(round(14 * scale), round(14 * scale)))
         self.add.setFixedHeight(size)
+        for button in (self.audio_options, self.timeline_options, self.shot_options):
+            button.setFixedHeight(size)
+        for button in (self.timeline_options, self.shot_options):
+            button.setFixedWidth(size)
         self.owner.studio_snap.setFixedHeight(size)
         self.time.setFixedSize(round(79 * scale), size)
         self.owner.timeline_fit_button.setFixedSize(size, size)
@@ -474,7 +503,7 @@ class StudioController(QObject):
                 menu.addAction('Add video extension', o.add_video_extension)
             menu.addAction('Add dialogue cue…', lambda: self.dialogue.add_cue())
             menu.addAction('Add subtitle cue…', lambda: self.dialogue.add_cue(True))
-        if not o.audio_panel.isHidden():
+        if self.supports_conditioning_audio():
             menu.addAction('Add audio…', o.audio_panel.choose)
 
     def populate_tools_menu(self):
@@ -513,6 +542,9 @@ class StudioController(QObject):
         self.owner.timeline_navigation.setVisible(not sequence)
         self.owner.studio_snap.setVisible(not sequence)
         self.tools.setVisible(not sequence)
+        self.audio_options.setVisible(self.supports_conditioning_audio())
+        self.timeline_options.setVisible(not sequence and not self.owner.prompt_only_workspace)
+        self.shot_options.setVisible(sequence)
         self.fit_toolbar()
         if hasattr(self.owner,'timeline_bottom_scroll'):self._sync_scrollbar()
         for index in range(self.owner.timeline.count()):
@@ -547,12 +579,8 @@ def paint_audio(canvas, event):
         p.setPen(QColor('#2c3d46'));p.drawLine(QRectF(x,canvas.TOP,0,canvas.height()-canvas.TOP).topLeft(),QRectF(x,canvas.TOP,0,canvas.height()-canvas.TOP).bottomLeft())
 
     solo=any(getattr(c,'solo',False) for c in panel.clips)
-    for lane in range(lanes):
-        y=canvas.TOP+lane*canvas.ROW;color=QColor(colors[lane%3]);p.setPen(color);p.drawText(5,y+20,f'A{lane+1}')
-        for x,label,key in ((30,'M','muted'),(51,'S','solo')):
-            active=any(getattr(c,key,False) for c in panel.clips if c.lane==lane)
-            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor('#155e59' if active else '#2b303c'));p.drawRoundedRect(QRectF(x,y+7,17,18),3,3)
-            p.setPen(QColor('#a5dcd6' if active else '#94a3b8'));p.drawText(QRectF(x,y+7,17,18),Qt.AlignmentFlag.AlignCenter,label)
+    p.save()
+    p.setClipRect(QRectF(visible + left, 0, max(0, right - visible - left), canvas.height()))
     for clip in panel.clips:
         if getattr(panel,'studio_filter',None) is not None and clip.lane%3!=panel.studio_filter:continue
         rect=canvas.clip_rect(clip)
@@ -561,13 +589,21 @@ def paint_audio(canvas, event):
         if muted:color=QColor('#64748b')
         fill=QColor(color);fill.setAlpha(24)
         p.setPen(QPen(color,2 if clip.id==panel.selected else 1.5));p.setBrush(fill);p.drawRoundedRect(rect.adjusted(1,1,-1,-1),5,5)
-        p.save();p.setClipRect(rect.adjusted(8,2,-8,-2));middle=round(rect.center().y())
+        p.save()
+        p.setClipRect(rect.adjusted(6, 2, -6, -2))
+        show_name = rect.width() >= 68
+        if show_name:
+            label = p.fontMetrics().elidedText(clip.name, Qt.TextElideMode.ElideRight, int(rect.width()) - 16)
+            p.setPen(color.lighter(145))
+            p.drawText(QRectF(rect.x()+8, rect.y()+1, rect.width()-16, rect.height()/2+1),
+                       Qt.AlignmentFlag.AlignVCenter, label)
+        middle = round(rect.y() + rect.height() * (.76 if show_name else .5))
         p.setPen(QPen(QColor(color.red(),color.green(),color.blue(),110),1));p.drawLine(round(rect.left()),middle,round(rect.right()),middle)
         p.setPen(QPen(color,1.5));normalizer=max(.001,max(clip.peaks,default=1))
         for x in range(max(int(rect.left())+12,visible),min(int(rect.right())-8,right),4):
             local=(x-rect.left())/scale;index=int((clip.trim_start/24+local)/clip.source_duration*len(clip.peaks))
             peak=clip.peaks[min(len(clip.peaks)-1,max(0,index))] if clip.peaks else 0
-            height=max(1,min(1,peak/normalizer)*(rect.height()/2-7));p.drawLine(QRectF(x,middle-height,0,height*2).topLeft(),QRectF(x,middle-height,0,height*2).bottomLeft())
+            height=max(1,min(1,peak/normalizer)*(rect.height()*(.21 if show_name else .39)));p.drawLine(QRectF(x,middle-height,0,height*2).topLeft(),QRectF(x,middle-height,0,height*2).bottomLeft())
         p.restore();p.setPen(Qt.PenStyle.NoPen);p.setBrush(color)
         p.drawRoundedRect(QRectF(rect.left(),rect.top(),6,rect.height()),3,3);p.drawRoundedRect(QRectF(rect.right()-6,rect.top(),6,rect.height()),3,3)
 
@@ -576,6 +612,15 @@ def paint_audio(canvas, event):
 
     if not panel.clips:
         p.setPen(QColor('#78859d'));p.drawText(QRectF(left+12,canvas.TOP,canvas.width()-left-25,80),Qt.AlignmentFlag.AlignVCenter,'Add dialogue, ambience / SFX, or music to display decoded waveforms.')
+
+    p.restore()
+    p.fillRect(QRectF(visible, 0, left, canvas.height()), QColor('#142027'))
+    for lane in range(lanes):
+        y=canvas.TOP+lane*canvas.ROW;color=QColor(colors[lane%3]);p.setPen(color);p.drawText(visible+5,y+20,f'A{lane+1}')
+        for x,label,key in ((30,'M','muted'),(51,'S','solo')):
+            active=any(getattr(c,key,False) for c in panel.clips if c.lane==lane)
+            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor('#155e59' if active else '#2b303c'));p.drawRoundedRect(QRectF(visible+x,y+7,17,18),3,3)
+            p.setPen(QColor('#a5dcd6' if active else '#94a3b8'));p.drawText(QRectF(visible+x,y+7,17,18),Qt.AlignmentFlag.AlignCenter,label)
 
 
 def style_audio(panel, header, row):
@@ -588,6 +633,7 @@ def style_audio(panel, header, row):
     title = next((label for label in header.findChildren(QLabel) if label.text() == 'AUDIO'), None)
     if title:
         title.hide()
+    panel.setMinimumWidth(315)
     panel.enabled.setText('Conditioning audio')
     row.addStretch()
     track_filter = QComboBox()
@@ -604,16 +650,15 @@ def style_audio(panel, header, row):
     row.addWidget(track_filter)
 
     properties = QPushButton('Clip properties')
-    properties.setCheckable(True)
     properties.setEnabled(False)
-    properties.toggled.connect(panel.edit_controls.setVisible)
+    properties.clicked.connect(panel.show_clip_properties)
     panel.properties_button = properties
     row.addWidget(properties)
     panel.edit_controls.hide()
 
-    from PySide6.QtWidgets import QSlider, QWidgetAction
+    from PySide6.QtWidgets import QSlider
     monitor = QToolButton()
-    monitor.setText('Vol')
+    monitor.setText('Volume')
     monitor.setAccessibleName('Audio monitor volume')
     monitor.setToolTip('Audio monitor volume')
     monitor.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)

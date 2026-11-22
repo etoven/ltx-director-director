@@ -12,7 +12,7 @@ Director uses one NLA editor in every timeline workspace. The workspace decides 
 | Shot Sequence | Video A/B, linked source audio A/B, conditioning audio | Continuous Shot Sequence preview |
 | Prompt Refinement | Prompt editor | No editing timeline |
 
-MiniMax Keyframes retains its existing conditioning-audio restriction. The reference and conditioning image guides sit outside the timed lanes. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
+MiniMax Keyframes retains its existing conditioning-audio restriction. The conditioning image guide is available in the Timeline settings menu, outside the timed lanes. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
 
 ## Timeline conventions
 
@@ -20,8 +20,8 @@ MiniMax Keyframes retains its existing conditioning-audio restriction. The refer
 - Use one time ruler, horizontal scroll position, zoom scale, and gold playhead across the lane stack. A lane added later uses the same time-to-pixel mapping. Scroll the lane area when it cannot fit.
 - Put dialogue, subtitle, and conditioning audio strips on the same lane grid. Use rounded pills, elide text at narrow widths, and retain accessible labels or tooltips for icon controls.
 - Start with 28 logical pixels for toolbar buttons, 32 for cue and audio lanes, and 56 for completed-shot thumbnail lanes at 100% scale. Prompt cards retain their inline editing controls within a fixed-height lane.
-- Top-align lanes, properties, and preview content. Place properties below the lane stack. Keep the lane heights consistent and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
-- Keep conditioning audio controls below the lanes. Use one track filter, a monitor-volume menu, and clip properties that activate on selection.
+- Top-align lanes, properties, and preview content. Open timeline settings and shot properties from the toolbar. Let the lane canvas fill the usable dock height. Keep the lane heights consistent and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
+- Put conditioning audio controls in the toolbar’s Audio menu. Use one track filter and a monitor-volume menu. Open clip properties in a dialog for the selected strip.
 - Keep a working action reachable after moving it. This includes import, replace, reorder, trim, split, source project, pending edit approval, mute, solo, track filters, and generation options.
 
 ## Playback and preview conventions

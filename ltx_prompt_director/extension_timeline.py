@@ -77,7 +77,9 @@ class ExtensionBrackets(QWidget):
                 painter.setPen(QColor('#a8bfc7'))
                 setting=self.owner.extension_transition(group)
                 label='Hard cut' if setting['blend']=='cut' else f'↔ {setting["overlap"]:.3f} s blend included'
-                painter.drawText(QRectF(visible_left+5,22,max(0,visible_right-visible_left-10),18),Qt.AlignmentFlag.AlignLeft,label)
+                width = max(0, visible_right-visible_left-10)
+                label = painter.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, width)
+                painter.drawText(QRectF(visible_left+5,22,width,18),Qt.AlignmentFlag.AlignLeft,label)
 
 
 class BlendEdgeHandle(QWidget):
@@ -182,7 +184,10 @@ class BlendControl(QWidget):
         width=max(1,min(8,self.width()//10))
         self.left_handle.setFixedWidth(width);self.right_handle.setFixedWidth(width)
         available=max(0,self.width()-2*width-4)
-        self.mode.setMaximumWidth(available);self.side.setMaximumWidth(available)
+        self.mode.setMaximumWidth(available)
+        self.side.setMaximumWidth(available)
+        for control in (self.mode, self.side):
+            control.setVisible(available >= 70)
         self.mode.setToolTip(self.mode.currentText());self.side.setToolTip(self.side.currentText())
 
 
@@ -246,5 +251,7 @@ class BlendDiagram(QWidget):
         length=0 if mode=='cut' else self.owner.extension_transition(self.group)['overlap']
         text=f'{length:.3f} s'
         width=painter.fontMetrics().horizontalAdvance(text)+8
+        if self.width() < width + 4:
+            return
         label=QRectF(self.width()-width-2,1,width,painter.fontMetrics().height()+2)
         painter.fillRect(label,QColor(0,0,0,175));painter.setPen(QColor('#d3e6e8'));painter.drawText(label,Qt.AlignmentFlag.AlignCenter,text)

@@ -25,10 +25,11 @@ class TimelineSections(QObject):
         lanes = QVBoxLayout(self.tracks)
         lanes.setContentsMargins(0, 0, 0, 0)
         lanes.setSpacing(0)
-        lanes.setAlignment(Qt.AlignmentFlag.AlignTop)
         audio = owner.audio_panel
-        for widget in (owner.timeline_shell, owner.studio.dialogue, audio.scroll):
-            lanes.addWidget(widget)
+        lanes.addWidget(owner.timeline_shell)
+        lanes.addWidget(owner.studio.dialogue)
+        lanes.addWidget(audio.scroll, 1)
+        audio.scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         audio.handle.hide()
         audio.collapse.hide()
         audio.body.setMinimumHeight(0)
@@ -42,16 +43,12 @@ class TimelineSections(QObject):
         self.viewport.setWidgetResizable(True)
         self.viewport.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.viewport.setWidget(self.tracks)
-        self.viewport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        self.viewport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.viewport.setMinimumHeight(80)
-        layout.addWidget(self.viewport)
-        for widget in (owner.timeline_cache_coverage, owner.timeline_bottom_scroll,
-                       audio, owner.sequence_options_scroll, owner.conditioning_guide):
+        layout.addWidget(self.viewport, 1)
+        for widget in (owner.timeline_cache_coverage, owner.timeline_bottom_scroll):
             layout.addWidget(widget)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        outer.setAlignment(Qt.AlignmentFlag.AlignTop)
         workspace.setObjectName('timelineSharedPanel')
-        workspace.layout().setAlignment(Qt.AlignmentFlag.AlignTop)
         workspace.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         owner.timeline.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         owner.timeline_shell.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -81,9 +78,8 @@ class TimelineSections(QObject):
     def update_lane_geometry(self):
         audio = self.owner.audio_panel
         height = audio.lane_count * audio.canvas.ROW
-        if audio.scroll.height() != height:
-            audio.scroll.setFixedHeight(height)
-        self.viewport.setMaximumHeight(self.tracks.sizeHint().height())
+        if audio.scroll.minimumHeight() != height:
+            audio.scroll.setMinimumHeight(height)
 
     def sync_workspace(self):
         owner = self.owner
@@ -91,12 +87,10 @@ class TimelineSections(QObject):
         audio = owner.audio_panel
         if sequence:
             owner.shot_sequence_panel.shots.attach_audio(audio)
-            owner.shot_sequence_panel.audio_layout.addWidget(audio)
         else:
             owner.shot_sequence_panel.shots.detach_audio()
         audio.scroll.setVisible(not sequence and owner.workspace_engine != 'minimax_frames')
         audio.body.show()
-        audio.setVisible(owner.workspace_engine != 'minimax_frames')
         self.frame.setVisible(not sequence and not owner.prompt_only_workspace)
         for index, widget in enumerate((owner.timeline_cache_coverage, owner.timeline_bottom_scroll), 1):
             if sequence:
@@ -106,9 +100,6 @@ class TimelineSections(QObject):
             elif self.layout.indexOf(widget) < 0:
                 self.layout.insertWidget(self.layout.indexOf(self.viewport) + index, widget)
             widget.show()
-        if not sequence and self.layout.indexOf(audio) != self.layout.indexOf(owner.timeline_bottom_scroll) + 1:
-            self.layout.removeWidget(audio)
-            self.layout.insertWidget(self.layout.indexOf(owner.timeline_bottom_scroll) + 1, audio)
         self.update_lane_geometry()
         self.timer.start()
 

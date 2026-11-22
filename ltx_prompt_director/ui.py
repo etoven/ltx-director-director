@@ -7751,7 +7751,7 @@ class MainWindow(QMainWindow):
         scale = self.pixels_per_second
         if self.timeline_fit_mode:
             available = max(1, self.timeline.viewport().width() - 6 - sum(chrome))
-            total = max(sum(values), self.audio_panel.audio_extent if not self.audio_panel.isHidden() else 0)
+            total = max(sum(values), self.audio_panel.audio_extent if self.studio.supports_conditioning_audio() else 0)
             if total > 0:
                 scale = available / total
                 if durations is None:
@@ -7892,7 +7892,7 @@ class MainWindow(QMainWindow):
             rect=self.timeline.visualItemRect(self.timeline.item(row))
             setting=self.extension_transition(group)
             cut=setting['blend']=='cut'
-            width=1 if cut else max(1,round(setting['overlap']*self.pixels_per_second))
+            width=12 if cut else max(12,round(setting['overlap']*self.pixels_per_second))
             x=rect.left()-width//2
             from .extension_timeline import preview_bounds
             before=self.timeline.itemWidget(self.timeline.item(max(0,row-1)))
@@ -7981,7 +7981,7 @@ class MainWindow(QMainWindow):
     def apply_render_group(self,context):
         previous=self._loading;self._loading=True
         scope=self.prompt_surface.scope.currentData();previous_type=self.project_type
-        audio_visible=not self.audio_panel.isHidden()
+        audio_visible=self.studio.supports_conditioning_audio()
         if hasattr(self,'timeline_preview'):self.timeline_preview.cancel()
         try:
             definition=context.get('workspaceDefinition',{})
@@ -10144,17 +10144,6 @@ class MainWindow(QMainWindow):
         if hasattr(self,'timeline_sections'):
             self.timeline_sections.sync_workspace()
             self.sync_audio_timeline()
-        else:
-            if hasattr(self, 'audio_panel'):
-                self.audio_main_layout.removeWidget(self.audio_panel)
-                self.shot_sequence_panel.audio_layout.removeWidget(self.audio_panel)
-                if self.workspace_engine == 'shot_sequence':
-                    self.shot_sequence_panel.audio_layout.addWidget(self.audio_panel)
-                else:
-                    index = self.audio_main_layout.indexOf(self.studio.dialogue) if hasattr(self, 'studio') else self.audio_main_layout.indexOf(self.timeline_shell)
-                    self.audio_main_layout.insertWidget(index + 1, self.audio_panel)
-                self.audio_panel.setVisible(self.workspace_engine!='minimax_frames')
-                self.sync_audio_timeline()
         if hasattr(self,'grouped_sequence'):self.grouped_sequence.warning()
         if hasattr(self, 'editor_root'):
             self.editor_root.layout().invalidate()

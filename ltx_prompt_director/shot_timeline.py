@@ -208,11 +208,9 @@ class ShotTimeline(QScrollArea):
         width = max(self.viewport().width(), round(self.LEFT + duration * self.scale + 28))
         height = self.source_lanes_height
         if panel is not None:
-            panel.canvas.setGeometry(0, height, width, panel.lane_count * panel.canvas.ROW)
-            height += panel.lane_count * panel.canvas.ROW
-            desired_height = self.source_lanes_height + min(3, panel.lane_count) * panel.canvas.ROW + 2
-            self.setMinimumHeight(150)
-            self.setMaximumHeight(desired_height)
+            audio_height = max(panel.lane_count * panel.canvas.ROW, self.viewport().height() - height)
+            panel.canvas.setGeometry(0, height, width, audio_height)
+            height += audio_height
         self.canvas.resize(width, max(self.viewport().height(), height))
         self.canvas.update()
         self.view_changed.emit()

@@ -242,14 +242,17 @@ class AudioCanvas(QWidget):
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
             return
-        if event.position().y() >= self.TOP and 30 <= event.position().x() <= 68:
-            key = 'muted' if event.position().x() < 50 else 'solo'
+        header_x = event.position().x() - self.panel.timeline_scroll.horizontalScrollBar().value()
+        if event.position().y() >= self.TOP and 30 <= header_x <= 68:
+            key = 'muted' if header_x < 50 else 'solo'
             clips = [clip for clip in self.panel.clips if clip.lane == self.lane_at(event.position().y())]
             value = not any(getattr(clip, key) for clip in clips)
             for clip in clips:
                 setattr(clip, key, value)
             self.panel.transport.sync(self.panel.transport.playing, force=True)
             self.panel.update_fields();self.panel.changed.emit();self.update();return
+        if header_x < self.panel.left:
+            return
         self.setFocus()
         clip = self.hit(event.position()) if event.position().y() >= self.TOP else None
         if clip:
@@ -470,8 +473,6 @@ class AudioTimelinePanel(QFrame):
         properties = getattr(self, 'properties_button', None)
         if properties:
             properties.setEnabled(clip is not None)
-            if clip is None:
-                properties.setChecked(False)
         for field in (self.start, self.end, self.source_in, self.lane, self.mute, self.remove):
             field.setEnabled(clip is not None)
         if clip:
@@ -480,6 +481,27 @@ class AudioTimelinePanel(QFrame):
                 field.blockSignals(True)
                 field.setChecked(value) if field is self.mute else field.setValue(value)
                 field.blockSignals(False)
+
+    def show_clip_properties(self):
+        clip = self.current()
+        if clip is None:
+            return
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox
+        dialog = QDialog(self.owner)
+        dialog.setWindowTitle('Conditioning audio · ' + clip.name)
+        dialog.setMinimumWidth(470)
+        layout = QVBoxLayout(dialog)
+        controls = self.edit_controls
+        original_layout = self.body.layout()
+        layout.addWidget(controls)
+        controls.show()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+        controls.hide()
+        original_layout.addWidget(controls)
+        dialog.deleteLater()
 
     def fields_edited(self):
         clip = self.current()
