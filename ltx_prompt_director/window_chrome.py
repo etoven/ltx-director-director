@@ -75,7 +75,7 @@ class WindowChrome(QObject):
         # Panel/workflow/generation controls retain their order on the lower row.
         for action in self.original_actions:
             if (action is getattr(owner,'toolbar_brand_action',None)
-                    or action.text().replace('&','') in ('New Project','Open','Save to Library','Export Project')):
+                    or action.text().replace('&','') in ('New Project','Open','Save to Library','Save All','Export Project')):
                 toolbar.removeAction(action);self.project_commands.addAction(action)
         row.addWidget(self.title_balance)
         self.document=DocumentDragArea(document_title,self.command_row)

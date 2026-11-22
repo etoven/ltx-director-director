@@ -3,7 +3,13 @@ from PySide6.QtCore import QObject, QEvent, QPoint, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QFrame, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
-from .studio_ui import paint_timeline_grid
+from .studio_ui import paint_timeline_grid, paint_track_grip
+
+
+class PromptTrackGrip(QWidget):
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        paint_track_grip(painter, self.width() // 2, self.height())
 
 
 class TimelineGrid(QWidget):
@@ -44,6 +50,19 @@ class TimelineSections(QObject):
         for handle in (owner.timeline_height_handle, owner.conditioning_height_handle):
             handle.setParent(self.parking)
             handle.hide()
+        self.heights = {}
+        self.resize_start = None
+        self.hover_grip = None
+        self.workspace = None
+        label = owner.main_track_label
+        label_layout = QVBoxLayout(label)
+        label_layout.setContentsMargins(0, 0, 4, 0)
+        label_layout.addStretch()
+        self.prompts_grip = PromptTrackGrip(label)
+        self.prompts_grip.setCursor(Qt.CursorShape.SizeVerCursor)
+        self.prompts_grip.setToolTip('Drag to change the Prompts track height')
+        self.prompts_grip.setAccessibleName('Resize Prompts track')
+        label_layout.addWidget(self.prompts_grip, 0, Qt.AlignmentFlag.AlignRight)
 
         self.tracks = QWidget(stack)
         self.tracks.setObjectName('nlaLanes')
@@ -95,22 +114,91 @@ class TimelineSections(QObject):
 
     def update_metrics(self, scale):
         owner = self.owner
-        owner.timeline.setFixedHeight(round(148 * scale))
+        self.scale = scale
+        owner.main_track_label.setFixedWidth(round(80 * scale))
+        self.prompts_grip.setFixedSize(round(22 * scale), round(10 * scale))
+        owner.timeline.setFixedHeight(self.track_height('prompts', 148))
+        owner.extension_brackets.setFixedHeight(round(42 * scale))
         owner.conditioning_guide.setFixedHeight(round(144 * scale))
+        owner.studio.dialogue.update_metrics(scale)
         shots = owner.shot_sequence_panel.shots
+        shots.track_sections = self
+        shots.LEFT = round(94 * scale)
         shots.TRACK = round(56 * scale)
         shots.AUDIO_TRACK = round(32 * scale)
+        owner.audio_panel.canvas.ROW = round(32 * scale)
         shots.resize_canvas()
+        owner.audio_panel.update_extent()
         self.update_lane_geometry()
+
+    def track_height(self, key, default):
+        return round(self.heights.get(key, default) * self.scale)
+
+    def track_grip_at(self, widget, point):
+        owner = self.owner
+        if widget is self.prompts_grip:
+            return 'prompts', 148
+        dialogue = owner.studio.dialogue
+        audio = owner.audio_panel.canvas
+        shots = owner.shot_sequence_panel.shots
+        if widget is dialogue and point.x() < dialogue.label_width():
+            candidates = ((f'cue{lane}', 32, dialogue.lane_y(lane + 1)) for lane in range(2))
+        elif widget is audio and point.x() - audio.panel.timeline_scroll.horizontalScrollBar().value() < audio.panel.left:
+            candidates = ((f'audio{lane}', 32, audio.lane_y(lane + 1)) for lane in range(audio.panel.lane_count))
+        elif widget is shots.canvas and point.x() - shots.horizontalScrollBar().value() < shots.LEFT:
+            candidates = ((f'shot{lane}', 56 if lane < 2 else 32, shots.lane_y(lane + 1)) for lane in range(4))
+        else:
+            return None
+        return next(((key, default) for key, default, bottom in candidates
+                     if bottom - round(9 * self.scale) <= point.y() < bottom), None)
+
+    def resize_track(self, widget, event):
+        kind = event.type()
+        if self.resize_start is not None:
+            key, default, original, anchor = self.resize_start
+            if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                self.owner.settings.setValue('timeline/tracks/' + self.workspace, self.heights)
+                self.resize_start = None
+                return True
+            if kind == QEvent.Type.MouseMove:
+                if not event.buttons() & Qt.MouseButton.LeftButton:
+                    self.resize_start = None
+                    return False
+                delta = (event.globalPosition().y() - anchor) / self.scale
+                self.heights[key] = max(default, min(default + 128, round(original + delta)))
+                self.update_metrics(self.scale)
+                return True
+        match = self.track_grip_at(widget, event.position())
+        if (kind == QEvent.Type.MouseMove and self.hover_grip is not None
+                and (widget is not self.hover_grip or match is None)):
+            self.hover_grip.unsetCursor()
+            self.hover_grip = None
+        if match is None:
+            return False
+        if kind == QEvent.Type.MouseMove and not event.buttons():
+            if widget is not self.prompts_grip:
+                widget.setCursor(Qt.CursorShape.SizeVerCursor)
+                self.hover_grip = widget
+            return True
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            key, default = match
+            self.resize_start = key, default, self.heights.get(key, default), event.globalPosition().y()
+            return True
+        return False
 
     def update_lane_geometry(self):
         audio = self.owner.audio_panel
-        height = audio.lane_count * audio.canvas.ROW
+        height = audio.canvas.lane_y(audio.lane_count)
         if audio.scroll.minimumHeight() != height:
             audio.scroll.setMinimumHeight(height)
 
     def sync_workspace(self):
         owner = self.owner
+        if self.workspace != owner.project_type:
+            self.workspace = owner.project_type
+            saved = owner.settings.value('timeline/tracks/' + self.workspace, {})
+            self.heights = saved if isinstance(saved, dict) else {}
+            self.update_metrics(self.scale)
         sequence = owner.workspace_engine == 'shot_sequence'
         audio = owner.audio_panel
         if sequence:

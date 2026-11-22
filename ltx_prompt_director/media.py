@@ -23,7 +23,7 @@ from PySide6.QtCore import QStandardPaths
 _os_cache = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericCacheLocation)
 APP_CACHE = (Path(_os_cache) if _os_cache else Path(tempfile.gettempdir())) / "ltx-director-director"
 APP_CACHE.mkdir(parents=True, exist_ok=True)
-TIMELINE_VIDEO_SUFFIXES = {".webm", ".mp4"}
+TIMELINE_VIDEO_SUFFIXES = {".webm", ".mp4", ".mov", ".mkv", ".avi", ".m4v"}
 THUMBNAIL_EDGE = 640
 _VIDEO_DIMENSIONS: dict[str, tuple[int, int]] = {}
 

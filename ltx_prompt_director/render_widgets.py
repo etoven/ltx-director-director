@@ -47,6 +47,7 @@ class JobFileList(QListWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.ui_scale = 1
         self.drop_y=None;self.drop_before=None;self.drop_valid=False;self.validate_drop=None
         self.setDragEnabled(True);self.setMouseTracking(True)
         self.setAcceptDrops(True)
@@ -59,9 +60,9 @@ class JobFileList(QListWidget):
         if item:
             job=item.data(Qt.ItemDataRole.UserRole)
             tooltip=job.title+'\n'+job.state+'\n'+job.model_label
-            if QueueJobDelegate.delete_button(self.visualItemRect(item)).contains(event.position().toPoint()):
+            if QueueJobDelegate.delete_button(self.visualItemRect(item), self.ui_scale).contains(event.position().toPoint()):
                 tooltip = 'Delete job and cancel dependent work'
-            for area,label in QueueJobDelegate.file_buttons(self.visualItemRect(item)):
+            for area,label in QueueJobDelegate.file_buttons(self.visualItemRect(item), self.ui_scale):
                 if job.output_path and area.contains(event.position().toPoint()):tooltip='Open containing folder' if label=='Folder' else 'Export file…'
             item.setToolTip(tooltip)
         super().mouseMoveEvent(event)
@@ -141,25 +142,29 @@ class QueueJobDelegate(QStyledItemDelegate):
     """Paint only inside the list viewport; no oversized row widgets by the scrollbar."""
     def sizeHint(self,option,index):
         job=index.data(Qt.ItemDataRole.UserRole)
+        scale=self.parent().ui_scale
         extra=30 if job and job.state in ACTIVE_STATES and job.kind!='Group' else 0
-        return QSize(160, option.fontMetrics.height()+20 if job and job.kind=='Group' else option.fontMetrics.height()*3+26+extra)
+        group = job and job.kind=='Group'
+        height = option.fontMetrics.height()+20 if group else option.fontMetrics.height()*3+26+extra
+        return QSize(160, max(height, round((32 if group else 82)*scale)))
 
     def paint(self,painter,option,index):
         job=index.data(Qt.ItemDataRole.UserRole)
         if job is None:return
+        scale=self.parent().ui_scale
         painter.save();painter.setClipRect(option.rect);painter.setRenderHint(painter.RenderHint.Antialiasing)
         card=option.rect.adjusted(15 if job.group_id and job.kind!='Group' else 1,2,-1,-2)
         if job.kind=='Group':
             painter.setPen(QColor('#abd8dc'))
             painter.drawText(card.adjusted(5,0,-34,0), Qt.AlignmentFlag.AlignVCenter,
                              option.fontMetrics.elidedText(job.title, Qt.TextElideMode.ElideRight, max(0,card.width()-39)))
-            self.paint_delete(painter, option.rect)
+            self.paint_delete(painter, option.rect, scale)
             painter.restore();return
         selected=bool(option.state & QStyle.StateFlag.State_Selected)
         painter.setPen(QColor('#67b5c7' if selected else '#354858'));painter.setBrush(QColor('#213f4b' if selected else '#1d2b36'))
         painter.drawRoundedRect(card,4,4)
         font=QFont(option.font);painter.setFont(font);fm=painter.fontMetrics();line=fm.height()+4
-        text=card.adjusted(10,7,-42,-7)
+        text=card.adjusted(10,7,-round(43*scale),-7)
         # Both source text and icon are laid out against viewport-bounded card,
         # with a separate gutter after them before the scrollbar.
         source=job.remote_target.get('name','Network') if job.source=='network' else 'Cloud' if job.source=='cloud' else 'Local'
@@ -189,35 +194,39 @@ class QueueJobDelegate(QStyledItemDelegate):
             painter.setPen(QColor('#d5f9f0'))
             painter.drawText(pill.adjusted(10,5,-10,-5),Qt.AlignmentFlag.AlignVCenter,label)
         if job.output_path and Path(job.output_path).is_file():
-            for area, label in self.file_buttons(option.rect):
+            for area, label in self.file_buttons(option.rect, scale):
                 standard=QStyle.StandardPixmap.SP_DirOpenIcon if label=='Folder' else QStyle.StandardPixmap.SP_DialogSaveButton
-                QApplication.style().standardIcon(standard).paint(painter,area.adjusted(2,2,-2,-2))
-        self.paint_delete(painter, option.rect)
+                padding=round(4*scale)
+                QApplication.style().standardIcon(standard).paint(painter,area.adjusted(padding,padding,-padding,-padding))
+        self.paint_delete(painter, option.rect, scale)
         painter.restore()
 
     @staticmethod
-    def delete_button(rect):
-        return QRect(rect.right()-28, rect.top()+3, 23, 20)
+    def delete_button(rect, scale=1):
+        size=round(22*scale)
+        return QRect(rect.right()-round(8*scale)-size+1, rect.top()+round(6*scale), size, size)
 
     @classmethod
-    def paint_delete(cls, painter, rect):
-        area = cls.delete_button(rect)
+    def paint_delete(cls, painter, rect, scale=1):
+        area = cls.delete_button(rect, scale)
         painter.setPen(QColor('#e6a4a4'))
         painter.drawText(area, Qt.AlignmentFlag.AlignCenter, '×')
 
-    @staticmethod
-    def file_buttons(rect):
-        x=rect.right()-28;y=rect.top()+27
-        return [(QRect(x,y,23,20),'Folder'),(QRect(x,y+23,23,20),'Export…')]
+    @classmethod
+    def file_buttons(cls, rect, scale=1):
+        first=cls.delete_button(rect, scale)
+        step=first.height()+round(3*scale)
+        return [(first.translated(0,step),'Folder'),(first.translated(0,2*step),'Export…')]
 
     def editorEvent(self,event,model,option,index):
         if event.type()==event.Type.MouseButtonRelease and event.button()==Qt.MouseButton.LeftButton:
             job=index.data(Qt.ItemDataRole.UserRole)
-            if job and self.delete_button(option.rect).contains(event.position().toPoint()):
+            scale=self.parent().ui_scale
+            if job and self.delete_button(option.rect, scale).contains(event.position().toPoint()):
                 self.parent().delete_requested.emit(job.id)
                 return True
             if job and job.output_path and Path(job.output_path).is_file():
-                for area,label in self.file_buttons(option.rect):
+                for area,label in self.file_buttons(option.rect, scale):
                     if area.contains(event.position().toPoint()):
                         self.parent().file_action.emit(job,label);return True
         return super().editorEvent(event,model,option,index)

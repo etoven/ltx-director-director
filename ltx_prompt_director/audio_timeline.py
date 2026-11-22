@@ -5,7 +5,7 @@ import copy
 import math
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, QObject, QTimer, QElapsedTimer, QRectF, QSize, QUrl
+from PySide6.QtCore import Qt, Signal, QObject, QTimer, QElapsedTimer, QPointF, QRectF, QSize, QUrl
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QWidget, QFrame, QScrollArea, QVBoxLayout, QHBoxLayout,
@@ -223,12 +223,31 @@ class AudioCanvas(QWidget):
         return frame
 
     def lane_at(self, y):
-        return max(0, int((y - self.TOP) // self.ROW))
+        for lane in range(self.panel.lane_count):
+            if y < self.lane_y(lane + 1):
+                return lane
+        return self.panel.lane_count + max(0, int((y - self.lane_y(self.panel.lane_count)) // self.ROW))
+
+    def lane_height(self, lane):
+        sections = getattr(self.panel.owner, 'timeline_sections', None)
+        return sections.track_height(f'audio{lane}', 32) if sections else self.ROW
+
+    def lane_y(self, lane):
+        return self.TOP + sum(self.lane_height(index) for index in range(lane))
+
+    def header_buttons(self, lane):
+        scale = self.ROW / 32
+        size = round(17 * scale)
+        gap = max(3, round(4 * scale))
+        left = self.panel.left - 2 * size - 2 * gap
+        y = self.lane_y(lane) + (self.lane_height(lane) - size) // 2
+        return tuple(QRectF(left + index * (size + gap), y, size, size)
+                     for index in range(2))
 
     def clip_rect(self, clip):
         return QRectF(self.panel.left + clip.start_frame / FPS * self.panel.scale,
-                      self.TOP + clip.lane * self.ROW + 4,
-                      max(2, clip.duration_frames / FPS * self.panel.scale), self.ROW - 8)
+                      self.lane_y(clip.lane) + 4,
+                      max(2, clip.duration_frames / FPS * self.panel.scale), self.lane_height(clip.lane) - 8)
 
     def hit(self, point):
         selected_filter = getattr(self.panel, 'studio_filter', None)
@@ -245,15 +264,19 @@ class AudioCanvas(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         header_x = event.position().x() - self.panel.timeline_scroll.horizontalScrollBar().value()
-        if event.position().y() >= self.TOP and 30 <= header_x <= 68:
-            key = 'muted' if header_x < 50 else 'solo'
-            clips = [clip for clip in self.panel.clips if clip.lane == self.lane_at(event.position().y())]
-            value = not any(getattr(clip, key) for clip in clips)
-            for clip in clips:
-                setattr(clip, key, value)
-            self.panel.transport.sync(self.panel.transport.playing, force=True)
-            self.panel.update_fields();self.panel.changed.emit();self.update();return
         if header_x < self.panel.left:
+            lane = self.lane_at(event.position().y())
+            if lane < self.panel.lane_count:
+                local = QPointF(header_x, event.position().y())
+                for rect, key in zip(self.header_buttons(lane), ('muted', 'solo')):
+                    if rect.contains(local):
+                        clips = [clip for clip in self.panel.clips if clip.lane == lane]
+                        value = not any(getattr(clip, key) for clip in clips)
+                        for clip in clips:
+                            setattr(clip, key, value)
+                        self.panel.transport.sync(self.panel.transport.playing, force=True)
+                        self.panel.update_fields();self.panel.changed.emit();self.update()
+                        break
             return
         self.setFocus()
         clip = self.hit(event.position()) if event.position().y() >= self.TOP else None
@@ -554,7 +577,7 @@ class AudioTimelinePanel(QFrame):
         self.transport.duration = round(total * 1000)
         if self.timeline_scroll is self.scroll:
             width = max(self.scroll.viewport().width(), round(self.left + total * self.scale + 48))
-            self.canvas.resize(width, max(self.scroll.viewport().height(), self.canvas.TOP + self.lane_count * self.canvas.ROW))
+            self.canvas.resize(width, max(self.scroll.viewport().height(), self.canvas.lane_y(self.lane_count)))
         self.canvas.update()
         sections = getattr(self.owner, 'timeline_sections', None)
         if sections is not None and self.timeline_scroll is self.scroll:

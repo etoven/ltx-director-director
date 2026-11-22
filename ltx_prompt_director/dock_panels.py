@@ -3,7 +3,7 @@ import json
 from PySide6.QtCore import Qt, QObject, QTimer, QSize
 from PySide6.QtGui import QColor, QIcon, QPainter
 from PySide6.QtWidgets import (QDockWidget, QFrame, QHBoxLayout, QLabel, QMenu,
-    QMainWindow, QSizePolicy, QTabBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget)
+    QMainWindow, QScrollArea, QSizePolicy, QTabBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 LEFT=Qt.DockWidgetArea.LeftDockWidgetArea
 RIGHT=Qt.DockWidgetArea.RightDockWidgetArea
@@ -123,9 +123,24 @@ class IconRail(QToolBar):
         self.toggleViewAction().setVisible(False)
         self.rail=QFrame();self.rail.setObjectName('panelIconRail')
         self.rail.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Expanding)
-        self.icons=QVBoxLayout(self.rail);self.icons.setContentsMargins(3,0,3,0);self.icons.setSpacing(3)
+        layout = QVBoxLayout(self.rail)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         self.chevron=QToolButton();self.chevron.setObjectName('railChevron');self.chevron.setText('»' if side=='left' else '«');self.chevron.setToolTip('Expand panels')
-        self.chevron.clicked.connect(lambda:manager.toggle_column(side));self.icons.addWidget(self.chevron);self.icons.addStretch();self.addWidget(self.rail)
+        self.chevron.clicked.connect(lambda:manager.toggle_column(side))
+        layout.addWidget(self.chevron, 0, Qt.AlignmentFlag.AlignHCenter)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.icon_container = QWidget()
+        self.icons = QVBoxLayout(self.icon_container)
+        self.icons.addStretch()
+        scroll.setWidget(self.icon_container)
+        layout.addWidget(scroll, 1)
+        self.addWidget(self.rail)
 
 
 class PanelRails(QObject):
@@ -326,7 +341,7 @@ class PanelRails(QObject):
             ordered=[d for _,_,d,_ in self.entries if self.side_for(d)==side]
             for index,dock in enumerate(ordered):
                 button=self.buttons[dock]
-                if button.parentWidget() is not rail.rail:rail.icons.insertWidget(rail.icons.count()-1,button)
+                if button.parentWidget() is not rail.icon_container:rail.icons.insertWidget(rail.icons.count()-1,button)
                 button.setVisible(dock.toggleViewAction().isVisible())
                 button.setChecked(not dock.isFloating() and not dock.isHidden() and not dock.visibleRegion().isEmpty())
                 header=self.headers[dock];header.collapse.setText('«' if side=='left' else '»')
@@ -361,7 +376,12 @@ class PanelRails(QObject):
     def update_metrics(self,scale=1):
         self.scale=scale
         s=lambda n:max(1,round(n*scale))
-        for rail in self.rails.values():rail.setFixedWidth(s(38));rail.chevron.setFixedSize(s(32),s(26))
+        for rail in self.rails.values():
+            rail.setFixedWidth(s(38))
+            rail.icons.setContentsMargins(s(3), s(2), s(3), 0)
+            rail.icons.setSpacing(s(3))
+            rail.icons.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            rail.chevron.setFixedSize(s(32), s(26))
         for button in self.buttons.values():
             button.setFixedSize(s(32),s(36));button.setIconSize(QSize(s(20),s(20)))
             icon=QIcon()

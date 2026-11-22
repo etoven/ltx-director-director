@@ -22,13 +22,13 @@ from uuid import uuid4
 from .video_runtime import configure_playback
 configure_playback()
 
-from PySide6.QtCore import QBuffer, QIODevice, QDateTime, QEasingCurve, QEvent, QEventLoop, QItemSelectionModel, QObject, QRunnable, QPoint, QRectF, QSettings, QSize, QStandardPaths, Qt, QThreadPool, QTimer, QUrl, QVariantAnimation, Signal, Slot
-from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QCursor, QIcon, QImageReader, QPainter, QPen, QPixmap, QPalette, QTextCharFormat, QTextCursor, QTextOption
+from PySide6.QtCore import QBuffer, QIODevice, QDateTime, QEasingCurve, QEvent, QEventLoop, QItemSelectionModel, QMimeData, QObject, QRunnable, QPoint, QRectF, QSettings, QSize, QSizeF, QStandardPaths, Qt, QThreadPool, QTimer, QUrl, QVariantAnimation, Signal, Slot
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QCursor, QDrag, QIcon, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QPalette, QTextCharFormat, QTextCursor, QTextOption
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame
-from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtMultimediaWidgets import QGraphicsVideoItem, QVideoWidget
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSlider, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QColorDialog, QDateTimeEdit, QDockWidget, QGraphicsOpacityEffect, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
+    QColorDialog, QDateTimeEdit, QDockWidget, QGraphicsOpacityEffect, QGraphicsScene, QGraphicsView, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
     QListWidget, QListWidgetItem, QSplitter, QStackedLayout, QStackedWidget, QTabBar, QTabWidget, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QProgressBar, QPlainTextEdit, QStatusBar, QStyle, QStyledItemDelegate, QStyleOptionSlider, QStyleOptionViewItem, QTextEdit, QToolBar, QToolButton, QToolTip, QVBoxLayout, QWidget, QWidgetAction,
 )
@@ -421,6 +421,75 @@ def _read_duplicate_name(path: Path) -> list[dict]:
     except (OSError, ValueError, TypeError):
         return []
 
+
+def project_segments(payload, cache_key):
+    loaded = []
+    for index, original in enumerate(payload.get("frames", [])):
+        raw = dict(original)
+        is_text = raw.get("kind") == "text"
+        preview_path = APP_CACHE / f"project-{cache_key}-{index}.jpg"
+        if raw.get("_recoveredMediaPath"):
+            media_path = Path(raw["_recoveredMediaPath"])
+            preview_path = Path(raw["_archivePreviewPath"])
+        elif raw.get("_archivePath"):
+            preview_path = Path(raw["_archivePreviewPath"])
+            media_path = Path(raw["_archiveMediaPath"])
+        else:
+            if raw.get("previewData"):
+                write_data_url(raw["previewData"], preview_path)
+            media_path = "" if is_text else preview_path
+        if not raw.get("_archivePath") and raw.get("sourceData"):
+            original_suffix = Path(raw.get("name", "")).suffix.lower()
+            header = base64.b64decode(raw["sourceData"].split(",", 1)[1][:5464])
+            suffix = MEDIA_SUFFIXES.get(media_mime_from_header(header, original_suffix),
+                                        ".webm" if raw.get("kind") == "video" else ".png")
+            media_path = APP_CACHE / f"project-source-{cache_key}-{index}{suffix}"
+            write_data_url(raw["sourceData"], media_path)
+        if not raw.get("_archivePath") and not is_text and preview_path.is_file():
+            preview_path = Path(thumbnail_for_image(str(preview_path)))
+        raw.update({"preview_path": "" if is_text else str(preview_path), "media_path": str(media_path)})
+        if not is_text:
+            fallback = ".webm" if raw.get("kind") == "video" else ".png"
+            suffix = (raw.get("_archiveSourceSuffix", fallback) if raw.get("_archivePath") else
+                      media_suffix(media_path, fallback) if Path(media_path).is_file() else fallback)
+            raw["name"] = safe_media_filename(raw.get("name", ""), f"Segment_{index + 1:02d}", suffix=suffix)
+        for key in ("previewData", "sourceData"):
+            raw.pop(key, None)
+        segment = Segment.from_dict(raw)
+        if raw.get("_archivePath"):
+            segment._archive_source = (raw["_archivePath"], raw["archiveSource"])
+            segment._source_suffix = raw.get("_archiveSourceSuffix", "")
+            segment._media_digest = raw.get("mediaDigest", "")
+            segment._source_size = raw.get("sourceSize")
+        loaded.append(segment)
+    return loaded
+
+
+def project_audio_clips(audio, cache_key):
+    audio_clips = copy.deepcopy(audio.get('clips', []))
+    for index, clip in enumerate(audio_clips):
+        if clip.get('sourceData'):
+            suffix = MEDIA_SUFFIXES.get(clip["sourceData"].split(";", 1)[0].removeprefix("data:"), Path(clip["name"]).suffix)
+            destination = APP_CACHE / f"audio-{cache_key}-{index}{suffix}"
+            write_data_url(clip.pop('sourceData'), destination)
+            clip['media_path'] = str(destination)
+    return audio_clips
+
+
+def read_project_groups(paths):
+    result = []
+    for path in paths:
+        payload = read_project(path)
+        if payload.get('app') not in {'ltx-director-director', 'ltx-prompt-director-python'}:
+            raise ValueError(f'{Path(path).name} is not a Director project.')
+        cache_key = uuid4().hex[:10]
+        segments = project_segments(payload, cache_key)
+        if not segments:
+            raise ValueError(f'{Path(path).name} has no timeline clips.')
+        result.append((payload, segments, project_audio_clips(payload.get('conditioningAudio', {}), cache_key)))
+    return result
+
+
 def _prepare_media_batch(paths: list[str]) -> tuple[list[tuple[str, str, str, int | None, int | None]], list[str]]:
     prepared, errors = [], []
     for path in paths:
@@ -517,6 +586,7 @@ class TimelineListWidget(QListWidget):
     files_dropped = Signal(list, int)
     files_replaced = Signal(list, int)
     projects_dropped = Signal(list)
+    project_groups_dropped = Signal(list, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -605,7 +675,10 @@ class TimelineListWidget(QListWidget):
         if media_paths or project_paths:
             replacing = bool(getattr(event, "modifiers", lambda: Qt.KeyboardModifier.NoModifier)() & Qt.KeyboardModifier.ControlModifier)
             target = self.itemAt(event.position().toPoint()) if replacing else None
-            self._drop_index = self.row(target) if target else self.insertion_index(event.position().toPoint()) if media_paths else -1
+            if project_paths and all(Path(path).suffix.casefold() == '.ltxd' for path in project_paths):
+                self._drop_index = self.group_insertion_index(event.position().toPoint())
+            else:
+                self._drop_index = self.row(target) if target else self.insertion_index(event.position().toPoint()) if media_paths else -1
             self.viewport().update()
             event.acceptProposedAction()
             return
@@ -619,9 +692,13 @@ class TimelineListWidget(QListWidget):
         paths = self._media_paths(event)
         project_paths = self._project_paths(event)
         insertion_index = self.insertion_index(event.position().toPoint())
+        group_index = self.group_insertion_index(event.position().toPoint())
         self._clear_drop_state()
         if project_paths:
-            self.projects_dropped.emit(project_paths)
+            if all(Path(path).suffix.casefold() == '.ltxd' for path in project_paths) and self.count():
+                self.project_groups_dropped.emit(project_paths, group_index)
+            else:
+                self.projects_dropped.emit(project_paths)
             event.acceptProposedAction()
             return
         if paths:
@@ -648,6 +725,18 @@ class TimelineListWidget(QListWidget):
         row = self.row(item)
         rect = self.visualItemRect(item)
         return row + (1 if point.x() >= rect.center().x() else 0)
+
+    def group_insertion_index(self, point):
+        if not self.count():
+            return 0
+        boundaries = [0] + [row for row in range(1, self.count())
+                            if self.item(row - 1).data(Qt.ItemDataRole.UserRole + 1)
+                            != self.item(row).data(Qt.ItemDataRole.UserRole + 1)] + [self.count()]
+        def x(row):
+            if row == self.count():
+                return self.visualItemRect(self.item(row - 1)).right() + 1
+            return self.visualItemRect(self.item(row)).left()
+        return min(boundaries, key=lambda row: abs(point.x() - x(row)))
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -745,6 +834,21 @@ class ProjectListWidget(QListWidget):
             self.drag_started.emit()
             self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
         position = event.position().toPoint()
+        if not self.viewport().rect().contains(position):
+            metadata = self.item(self._drag_row).data(Qt.ItemDataRole.UserRole)
+            path = metadata.get('projectPath') if isinstance(metadata, (dict, ProjectMetadata)) else None
+            if path and Path(path).is_file():
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(path)])
+                drag = QDrag(self)
+                drag.setMimeData(mime)
+                self._drag_row = -1
+                self._press_position = None
+                self._reordering = False
+                self.viewport().unsetCursor()
+                drag.exec(Qt.DropAction.CopyAction)
+                event.accept()
+                return
         edge = 34
         if position.y() < edge:
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - 24)
@@ -933,15 +1037,7 @@ class ProjectVideoWidget(QVideoWidget):
         super().mouseDoubleClickEvent(event)
 
     def contextMenuEvent(self, event) -> None:
-        menu = QMenu(self)
-        export_frame = menu.addAction("Export Current Frame…")
-        copy_frame = menu.addAction("Copy Current Frame to Clipboard")
-        selected = menu.exec(event.globalPos())
-        if selected == export_frame:
-            self.export_frame_requested.emit()
-        elif selected == copy_frame:
-            self.copy_frame_requested.emit()
-        event.accept()
+        video_frame_menu(self, event)
 
     def dragEnterEvent(self, event) -> None:
         urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
@@ -963,6 +1059,50 @@ class ProjectVideoWidget(QVideoWidget):
         path = event.mimeData().urls()[0].toLocalFile()
         self.video_dropped.emit(path)
         event.acceptProposedAction()
+
+
+def video_frame_menu(surface, event):
+    menu = QMenu(surface)
+    menu.addAction("Export Current Frame…", lambda: surface.export_frame_requested.emit())
+    menu.addAction("Copy Current Frame to Clipboard", lambda: surface.copy_frame_requested.emit())
+    menu.exec(event.globalPos())
+    event.accept()
+
+
+class FullscreenVideoSurface(QGraphicsView):
+    fullscreen_requested = Signal()
+    export_frame_requested = Signal()
+    copy_frame_requested = Signal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setScene(QGraphicsScene(self))
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setBackgroundBrush(QColor("black"))
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.item = QGraphicsVideoItem()
+        self.scene().addItem(self.item)
+
+    def videoSink(self):
+        return self.item.videoSink()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        size = QSizeF(self.viewport().size())
+        self.item.setSize(size)
+        self.setSceneRect(QRectF(0, 0, size.width(), size.height()))
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.fullscreen_requested.emit()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):
+        video_frame_menu(self, event)
 
 
 class WorkflowDropList(QListWidget):
@@ -1077,6 +1217,8 @@ class ProjectFilesPanel(QWidget):
 
 
 class FullscreenVideoDialog(QDialog):
+    CONTROL_IDLE_MS = 1800
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("fullscreenPlayer")
@@ -1085,7 +1227,7 @@ class FullscreenVideoDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.video = ProjectVideoWidget(self)
+        self.video = FullscreenVideoSurface(self)
         layout.addWidget(self.video, 1)
         self.still = QLabel()
         self.still.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1094,10 +1236,10 @@ class FullscreenVideoDialog(QDialog):
         self.still.hide()
         self.held_frame = QPixmap()
         layout.addWidget(self.still, 1)
-        controls = QWidget()
-        controls.setObjectName("fullscreenPlayerControls")
-        controls_layout = QVBoxLayout(controls)
-        controls_layout.setContentsMargins(16, 5, 16, 8)
+        self.bottom_controls = QFrame(self)
+        self.bottom_controls.setObjectName("fullscreenBottomControls")
+        controls_layout = QVBoxLayout(self.bottom_controls)
+        controls_layout.setContentsMargins(16, 20, 16, 10)
         controls_layout.setSpacing(2)
         self.seek = SeekSlider(Qt.Orientation.Horizontal)
         self.seek.setAccessibleName("Seek video")
@@ -1117,21 +1259,47 @@ class FullscreenVideoDialog(QDialog):
         buttons.addWidget(self.stop)
         buttons.addWidget(self.position)
         buttons.addStretch()
-        buttons.addWidget(self.cast)
         buttons.addWidget(exit_button)
         controls_layout.addLayout(buttons)
-        layout.addWidget(controls)
+        self.top_controls = QFrame(self)
+        self.top_controls.setObjectName("fullscreenTopControls")
+        header = QHBoxLayout(self.top_controls)
+        header.setContentsMargins(16, 10, 16, 16)
+        header.addStretch()
+        header.addWidget(self.cast)
+        self.control_surfaces = (self.top_controls, self.bottom_controls)
+        self.control_opacity = []
+        for surface in self.control_surfaces:
+            effect = QGraphicsOpacityEffect(surface)
+            effect.setOpacity(1)
+            surface.setGraphicsEffect(effect)
+            self.control_opacity.append(effect)
+        self.fade = QVariantAnimation(self)
+        self.fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.fade.valueChanged.connect(self.set_control_opacity)
+        self.fade.finished.connect(self.finish_control_fade)
+        self.idle = QTimer(self)
+        self.idle.setSingleShot(True)
+        self.idle.setInterval(self.CONTROL_IDLE_MS)
+        self.idle.timeout.connect(self.fade_controls)
+        self.keyboard_navigation = False
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for widget in (self, *self.findChildren(QWidget)):
+            widget.setMouseTracking(True)
         self.setStyleSheet("""
             #fullscreenPlayer {background:#000}
-            #fullscreenPlayerControls {background:#16181c;color:#e9edf2}
-            #fullscreenPlayerControls QLabel {background:transparent;color:#e9edf2}
-            #fullscreenPlayerControls QToolButton {background:transparent;border:1px solid transparent;padding:0;min-height:0}
-            #fullscreenPlayerControls QToolButton:hover {background:#30353d;border-radius:4px}
-            #fullscreenPlayerControls QToolButton:focus {border-color:#8ac3df;border-radius:4px}
-            #fullscreenPlayerControls QSlider {min-height:22px}
-            #fullscreenPlayerControls QSlider::groove:horizontal {height:4px;background:#515763;border-radius:2px}
-            #fullscreenPlayerControls QSlider::sub-page:horizontal {background:#8ac3df;border-radius:2px}
-            #fullscreenPlayerControls QSlider::handle:horizontal {width:12px;margin:-4px 0;background:#f2f6fb;border-radius:6px}
+            #fullscreenTopControls {border:0;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+                stop:0 rgba(8,12,18,210),stop:1 rgba(8,12,18,0))}
+            #fullscreenBottomControls {border:0;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+                stop:0 rgba(8,12,18,0),stop:.6 rgba(8,12,18,190),stop:1 rgba(8,12,18,235))}
+            #fullscreenPlayer QLabel {background:transparent;color:#f2f6fb}
+            #fullscreenPlayer QToolButton {background:transparent;border:1px solid transparent;padding:0;min-height:0}
+            #fullscreenPlayer QToolButton:hover {background:rgba(242,246,251,35);border-radius:5px}
+            #fullscreenPlayer QToolButton:focus {border-color:#8ac3df;border-radius:5px}
+            #fullscreenPlayer QSlider {min-height:22px;background:transparent}
+            #fullscreenPlayer QSlider::groove:horizontal {height:4px;background:rgba(242,246,251,75);border-radius:2px}
+            #fullscreenPlayer QSlider::sub-page:horizontal {background:#8ac3df;border-radius:2px}
+            #fullscreenPlayer QSlider::handle:horizontal {width:12px;margin:-4px 0;background:#f2f6fb;border-radius:6px}
         """)
 
     def action_button(self, icon, label):
@@ -1142,6 +1310,73 @@ class FullscreenVideoDialog(QDialog):
         button.setFixedSize(36, 32)
         button.setIconSize(QSize(20, 20))
         return button
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QApplication.instance().installEventFilter(self)
+        self.keyboard_navigation = False
+        self.setFocus()
+        self.fade.stop()
+        self.set_control_opacity(1)
+        self.reveal_controls()
+
+    def hideEvent(self, event):
+        QApplication.instance().removeEventFilter(self)
+        self.idle.stop()
+        self.fade.stop()
+        super().hideEvent(event)
+
+    def eventFilter(self, widget, event):
+        if not isinstance(widget, QWidget) or (widget is not self and not self.isAncestorOf(widget)):
+            return False
+        kind = event.type()
+        if kind in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress):
+            self.keyboard_navigation = False
+            self.reveal_controls()
+        elif kind == QEvent.Type.KeyPress:
+            if event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+                self.keyboard_navigation = True
+            self.reveal_controls()
+        return False
+
+    def reveal_controls(self):
+        self.idle.start()
+        if self.bottom_controls.isHidden():
+            self.bottom_controls.show()
+            self.bottom_controls.raise_()
+        if self.top_controls.isHidden() and not self.cast.isHidden():
+            self.top_controls.show()
+            self.top_controls.raise_()
+        self.animate_controls(1, 140)
+
+    def fade_controls(self):
+        popup = QApplication.activePopupWidget()
+        if (self.seek.isSliderDown() or self.keyboard_navigation
+                or self.bottom_controls.underMouse() or self.cast.underMouse()
+                or (popup is not None and self.isAncestorOf(popup))):
+            self.idle.start()
+            return
+        self.animate_controls(0, 240)
+
+    def animate_controls(self, opacity, duration):
+        if self.fade.state() == QVariantAnimation.State.Running and self.fade.endValue() == opacity:
+            return
+        current = self.control_opacity[0].opacity()
+        self.fade.stop()
+        if current != opacity:
+            self.fade.setDuration(duration)
+            self.fade.setStartValue(current)
+            self.fade.setEndValue(float(opacity))
+            self.fade.start()
+
+    def set_control_opacity(self, opacity):
+        for effect in self.control_opacity:
+            effect.setOpacity(opacity)
+
+    def finish_control_fade(self):
+        if self.control_opacity[0].opacity() == 0:
+            for surface in self.control_surfaces:
+                surface.hide()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_K):
@@ -1185,6 +1420,10 @@ class FullscreenVideoDialog(QDialog):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.resize_still()
+        top = self.top_controls.sizeHint().height()
+        bottom = self.bottom_controls.sizeHint().height()
+        self.top_controls.setGeometry(0, 0, self.width(), top)
+        self.bottom_controls.setGeometry(0, self.height() - bottom, self.width(), bottom)
 
     def show_video(self):
         self.held_frame = QPixmap()
@@ -1744,7 +1983,7 @@ class ProjectPreviewPanel(QWidget):
         if self.fullscreen_window.isVisible():
             self.fullscreen_window.reject()
             return
-        self.player.setVideoOutput(self.fullscreen_window.video)
+        self.player.setVideoSink(self.fullscreen_window.video.videoSink())
         if self.empty.isVisible() and self._memory_preview:
             self.fullscreen_window.show_still(text=self.empty.text())
         elif self._static_latent_active and self.current_frame is not None:
@@ -3799,6 +4038,7 @@ class MiniMaxPromptPanel(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.setAcceptDrops(True)
         self.setWindowTitle(application_window_title())
         self.setWindowIcon(QIcon(str(files("ltx_prompt_director").joinpath("assets/icon.png"))))
         self.resize(1450, 900)
@@ -4052,10 +4292,12 @@ class MainWindow(QMainWindow):
                 action = QAction(toolbar_icon(icon_name), label, self)
                 action.triggered.connect(callback)
                 if label == "Save to Library":
-                    action.setShortcut("Shift+S");action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+                    action.setShortcuts([QKeySequence(QKeySequence.StandardKey.Save), QKeySequence("Shift+S")])
+                    self.addAction(action)
                     self.save_project_action=action
                 if label == "Save All":
-                    action.setShortcut("Shift+A");action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+                    action.setShortcuts([QKeySequence("Ctrl+Shift+S"), QKeySequence("Shift+A")])
+                    self.addAction(action)
                     self.save_all_action=action
                     action.setToolTip("Save All")
                 if label == "Export":
@@ -4283,6 +4525,7 @@ class MainWindow(QMainWindow):
         self.timeline.files_dropped.connect(self.add_media_paths)
         self.timeline.files_replaced.connect(self.replace_timeline_media)
         self.timeline.projects_dropped.connect(self.project_files_dropped)
+        self.timeline.project_groups_dropped.connect(self.append_project_groups)
         self.timeline.horizontalScrollBar().valueChanged.connect(self.ruler.set_offset)
         self.timeline_loading = TimelineLoadingOverlay(self.timeline.viewport())
         track_row.addWidget(self.timeline, 1)
@@ -4422,7 +4665,6 @@ class MainWindow(QMainWindow):
         self.sequence_options_scroll.setWidget(self.sequence_options)
         self.sequence_options_scroll.setMinimumWidth(0)
         self.sequence_options_scroll.horizontalScrollBar().rangeChanged.connect(self.fit_sequence_options)
-        outer.addWidget(self.sequence_options_scroll)
 
         director_panel = QFrame()
         self.director_panel = director_panel
@@ -6020,6 +6262,8 @@ class MainWindow(QMainWindow):
         from .dock_panels import panel_style
         from .scope_style import scope_style
         self.setStyleSheet(workspace_style(theme,scale)+chrome_style(scale)+panel_style(scale)+scope_style(scale)+STUDIO_STYLE)
+        self.render_queue_panel.list.ui_scale = scale
+        self.render_queue_panel.list.doItemsLayout()
         self.findChild(QToolBar,'mainToolbar').setIconSize(QSize(metric(24),metric(24)))
         if hasattr(self,'chrome'):self.chrome.update_metrics(scale)
         if hasattr(self,'panel_rails'):self.panel_rails.update_metrics(scale)
@@ -6354,6 +6598,67 @@ class MainWindow(QMainWindow):
             self.open_project(path=path)
         else:
             self.import_ltx(path=path)
+
+    def dragEnterEvent(self, event):
+        if TimelineListWidget._project_paths(event):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if TimelineListWidget._project_paths(event):
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        paths = TimelineListWidget._project_paths(event)
+        if paths:
+            self.project_files_dropped(paths)
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
+
+    def append_project_groups(self, paths, index):
+        scope = self.workspace_revision, self.current_project_id, self.project_type
+        before_id = self.segments[index].id if index < len(self.segments) else None
+        self.statusBar().showMessage('Reading project timeline…')
+
+        def ready(projects):
+            if scope != (self.workspace_revision, self.current_project_id, self.project_type):
+                return
+            self.store_render_group()
+            row = next((i for i, segment in enumerate(self.segments) if segment.id == before_id), len(self.segments))
+            first = row
+            group = max(self.render_groups()) + 1
+            audio = [clip.to_dict() for clip in self.audio_panel.clips]
+            for payload, segments, imported_audio in projects:
+                length = sum(segment.duration for segment in segments)
+                context = self.capture_render_group()
+                for name in ('globalPrompt', 'directorIntent', 'directionOptions', 'minimaxH3', 'magicBuild'):
+                    if name in payload:
+                        context[name] = copy.deepcopy(payload[name])
+                context['directionOptions']['requestedLength'] = length
+                self.render_group_options[str(group)] = dict(
+                    context=context, requestedLength=length, importedAuthoring=True, timelineLengthEdited=True)
+                source_id = payload.get('library', {}).get('id', '')
+                for segment in segments:
+                    segment.id = uuid4().hex
+                    segment.render_group = group
+                    segment.source_project_id = segment.source_project_id or source_id
+                self.segments[row:row] = segments
+                start = round(sum(self.grouped_sequence.display_durations()[:row]) * FPS)
+                for clip in imported_audio:
+                    audio.append({**clip, 'id': uuid4().hex, 'start_frame': start + int(clip.get('start_frame', 0))})
+                row += len(segments)
+                group += 1
+            self.audio_panel.set_project(audio, self.audio_panel.enabled.isChecked())
+            self.mark_dirty()
+            self.refresh_timeline(first)
+            self.statusBar().showMessage(f'Inserted {len(projects)} project group(s)', 6000)
+
+        self.start_disk_job(read_project_groups, (paths,), ready,
+                            lambda error: QMessageBox.warning(self, 'Insert project group', str(error)))
 
     def library_records(self) -> list[dict]:
         records = []
@@ -8076,7 +8381,7 @@ class MainWindow(QMainWindow):
         return float(requested or sum(s.duration for s in self.segments if s.render_group==group) or load_profile(self.settings)['video_duration'])
 
     def render_group_settings_changed(self,*_):
-        if self._loading or not self.workspace_engine.startswith('minimax'):
+        if self._loading or not (self.workspace_engine.startswith('minimax') or self.video_extensions):
             return
         group = self._active_render_group
         options = self.render_group_options.setdefault(str(group), {})
@@ -8089,6 +8394,8 @@ class MainWindow(QMainWindow):
                 maximum = available / FPS if available > 0 else clip.get('duration')
             else:
                 maximum = sequence_limit(self.render_group_definition(group))
+                if options.get('importedAuthoring') and maximum:
+                    maximum = max(maximum, sum(item.duration for item in items))
             minimum = MIN_DURATION * len(items)
             length = max(minimum, min(maximum, length) if maximum else length)
             length = round(length, self.requested_length.decimals())
@@ -8324,6 +8631,8 @@ class MainWindow(QMainWindow):
         self.timeline_context_tile.setVisible(self.workspace_engine=='minimax_references')
         self.extension_brackets.setVisible(bool(self.video_extensions))
         self.extension_brackets.update();self.position_extension_boxes()
+        if hasattr(self, 'grouped_sequence'):
+            self.grouped_sequence.warning()
 
     def add_text_segment(self) -> None:
         if self.prompt_only_workspace or not self.timeline_count_allowed(len(self.segments) + 1):
@@ -8403,7 +8712,9 @@ class MainWindow(QMainWindow):
             self.update_summary()
             return
         for group,items in self.render_groups().items():
-            if self.render_group_options.get(str(group),{}).get('attachedVideoOnly') and len(items)==1 and items[0].kind=='video':continue
+            options = self.render_group_options.get(str(group), {})
+            if options.get('importedAuthoring') or (options.get('attachedVideoOnly') and len(items)==1 and items[0].kind=='video'):
+                continue
             targets = fit_sequence([item.duration for item in items], sequence_limit(self.render_group_definition(group)))
             for item, duration in zip(items, targets): item.duration = duration
         self.video_extensions = max(0,len(self.render_groups())-1)
@@ -8431,6 +8742,7 @@ class MainWindow(QMainWindow):
             for index, segment in enumerate(self.segments):
                 item = QListWidgetItem()
                 item.setData(Qt.ItemDataRole.UserRole, segment.id)
+                item.setData(Qt.ItemDataRole.UserRole + 1, segment.render_group)
                 item.setSizeHint(QSize(widths[index], card_height))
                 self.timeline.addItem(item)
                 card = SegmentCard(segment, start_time, preview_height, self.pixels_per_second)
@@ -10209,6 +10521,7 @@ class MainWindow(QMainWindow):
         self.unified_panel.setVisible(not ltx)
         self.timeline_shell.setVisible(not prompt_only)
         self.sequence_bar.setVisible(not prompt_only)
+        self.sequence_options_scroll.setVisible(not prompt_only and self.workspace_engine != "shot_sequence")
         self.segment_meta.setVisible(not prompt_only)
         self.segment_panel.setVisible(ltx and not prompt_only)
         self.director_panel.setVisible(not prompt_only)
@@ -12672,59 +12985,15 @@ class MainWindow(QMainWindow):
             self.reload_workspace_definitions()
         self._loading = True
         self.download_directory = str(payload.get("library", {}).get("downloadDirectory", payload.get("downloadDirectory", "")))
-        loaded = []
         cache_key = uuid4().hex[:10]
-        for index, original in enumerate(payload.get("frames", [])):
-            raw = dict(original)
-            is_text = raw.get("kind") == "text"
-            preview_path = APP_CACHE / f"project-{cache_key}-{index}.jpg"
-            if raw.get("_recoveredMediaPath"):
-                media_path = Path(raw["_recoveredMediaPath"])
-                preview_path = Path(raw["_archivePreviewPath"])
-            elif raw.get("_archivePath"):
-                preview_path = Path(raw["_archivePreviewPath"])
-                media_path = Path(raw["_archiveMediaPath"])
-            else:
-                if raw.get("previewData"):
-                    write_data_url(raw["previewData"], preview_path)
-                media_path = "" if is_text else preview_path
-            if not raw.get("_archivePath") and raw.get("sourceData"):
-                original_suffix = Path(raw.get("name", "")).suffix.lower()
-                header = base64.b64decode(raw["sourceData"].split(",", 1)[1][:5464])
-                suffix = MEDIA_SUFFIXES.get(media_mime_from_header(header, original_suffix),
-                                            ".webm" if raw.get("kind") == "video" else ".png")
-                media_path = APP_CACHE / f"project-source-{cache_key}-{index}{suffix}"
-                write_data_url(raw["sourceData"], media_path)
-            if not raw.get("_archivePath") and not is_text and preview_path.is_file():
-                preview_path = Path(thumbnail_for_image(str(preview_path)))
-            raw.update({"preview_path": "" if is_text else str(preview_path), "media_path": str(media_path)})
-            if not is_text:
-                fallback = ".webm" if raw.get("kind") == "video" else ".png"
-                suffix = (raw.get("_archiveSourceSuffix", fallback) if raw.get("_archivePath") else
-                          media_suffix(media_path, fallback) if Path(media_path).is_file() else fallback)
-                raw["name"] = safe_media_filename(raw.get("name", ""), f"Segment_{index + 1:02d}", suffix=suffix)
-            for key in ("previewData", "sourceData"):
-                raw.pop(key, None)
-            segment = Segment.from_dict(raw)
-            if raw.get("_archivePath"):
-                segment._archive_source = (raw["_archivePath"], raw["archiveSource"])
-                segment._source_suffix = raw.get("_archiveSourceSuffix", "")
-                segment._media_digest = raw.get("mediaDigest", "")
-                segment._source_size = raw.get("sourceSize")
-            loaded.append(segment)
+        loaded = project_segments(payload, cache_key)
         prompt_only = self.workspace_definitions.get(payload.get("projectType"), {}).get("prompt_mode") == "prompt_only"
         sequence = self.workspace_definitions.get(payload.get("projectType"), {}).get("engine") == "shot_sequence"
         if not loaded and not prompt_only and not sequence and not payload.get('conditioningAudio', {}).get('clips') and not payload.get('library',{}).get('id'):
             raise ValueError("Project contains no supported main-track segments.")
         self.segments = loaded
         audio = payload.get('conditioningAudio', {})
-        audio_clips = copy.deepcopy(audio.get('clips', []))
-        for index, clip in enumerate(audio_clips):
-            if clip.get('sourceData'):
-                suffix = MEDIA_SUFFIXES.get(clip["sourceData"].split(";", 1)[0].removeprefix("data:"), Path(clip["name"]).suffix)
-                destination = APP_CACHE / f"audio-{cache_key}-{index}{suffix}"
-                write_data_url(clip.pop('sourceData'), destination)
-                clip['media_path'] = str(destination)
+        audio_clips = project_audio_clips(audio, cache_key)
         self.audio_panel.set_project(audio_clips, audio.get('enabled', True))
         self.global_prompt.setPlainText(payload.get("globalPrompt", ""))
         self.intent.setPlainText(payload.get("directorIntent", ""))

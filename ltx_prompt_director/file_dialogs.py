@@ -7,7 +7,9 @@ from PySide6.QtWidgets import QWidget, QFileDialog
 
 def choose_media_files(parent: QWidget, multiple: bool, initial: str) -> list[str]:
     """Prefer the desktop's actual file picker, then fall back to QFileDialog."""
-    media_filter = "Supported Media (*.png *.jpg *.jpeg *.webp *.gif *.webm *.mp4)"
+    from .media import TIMELINE_VIDEO_SUFFIXES
+    videos = " ".join("*" + suffix for suffix in sorted(TIMELINE_VIDEO_SUFFIXES))
+    media_filter = f"Supported Media (*.png *.jpg *.jpeg *.webp *.gif {videos})"
     return choose_files(parent, "Add images or video" if multiple else "Replace media", initial, media_filter, multiple)
 
 

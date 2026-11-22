@@ -12,9 +12,9 @@ Director uses one NLA editor in every timeline workspace. The workspace decides 
 | Shot Sequence | Video A/B, linked source audio A/B, conditioning audio | Continuous Shot Sequence preview |
 | Prompt Refinement | Prompt editor | No editing timeline |
 
-MiniMax Keyframes keeps the same group brackets, cue pills, time grid, and playhead as MiniMax References. Its audio limitation and the conditioning image guide are available in Timeline settings. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
+MiniMax Keyframes keeps the same group brackets, cue pills, time grid, and playhead as MiniMax References. Show its audio limitation in Segment Prompt when groups are present. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
 
-Changing Total Clip Length in a MiniMax workspace resizes the active group at the current zoom. Keep other groups at the same scale. Use Fit to see the whole sequence again.
+Change Total Clip Length in Segment Prompt or drag the right edge of a group bracket to resize the active group at the current zoom. The Segment Prompt header also contains selected clip length, HDR, SFX, dialogue, and voice options. Use Fit to see the whole sequence again.
 
 ## Timeline conventions
 
@@ -22,9 +22,10 @@ Changing Total Clip Length in a MiniMax workspace resizes the active group at th
 - Use one time ruler, horizontal scroll position, zoom scale, and gold playhead across the lane stack. Ctrl+wheel zooms around the pointer throughout the Timeline dock, including over clip cards and track controls. Middle-drag pans the NLA without moving the playhead. A lane added later uses the same time-to-pixel mapping.
 - Put dialogue, subtitle, and conditioning audio strips on the same lane grid. Use rounded pills, elide text at narrow widths, and retain accessible labels or tooltips for icon controls.
 - Start with 28 logical pixels for toolbar buttons, 32 for cue and audio lanes, and 56 for completed-shot thumbnail lanes at 100% scale. Prompt cards retain their inline editing controls within a fixed-height lane.
-- Top-align lanes, properties, and preview content. Open timeline settings and shot properties from the toolbar. Continue the time grid and playhead below the last lane to fill the usable dock height. Keep lane heights fixed at a given UI scale and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
+- Top-align lanes, properties, and preview content. Open the conditioning frame guide and shot properties from the toolbar. Continue the time grid and playhead below the last lane. Resize each track using the grip in its header. Store track and dock sizes by workspace.
 - Put conditioning audio controls in the toolbar’s Audio menu. Use one track filter and a monitor-volume menu. Open clip properties in a dialog for the selected strip.
-- Measure wrapped Timeline settings controls at the popup’s actual width. Scroll the popup when it exceeds the available height. Anchor Recent exports directly beneath the downloads button, within the window and screen.
+- Wrap the Segment Prompt controls to the dock width. Anchor Recent exports directly beneath the downloads button, within the window and screen.
+- Drop a Director project on the window frame to open it, or on a populated prompt timeline to insert it at a group boundary.
 - Keep a working action reachable after moving it. This includes import, replace, reorder, trim, split, source project, pending edit approval, mute, solo, track filters, and generation options.
 
 ## Playback and preview conventions
@@ -43,7 +44,7 @@ A playable cast uses receiver playback and time as the transport state. Live sam
 
 Place Add video, Export, Fullscreen, and Cast beside the Video Preview source title. Use the same 28 px icon buttons as the timeline toolbar. Put Verbose and Copy output at the top of the log pane and let the text fill the space below. Use the vertical divider to resize the preview and expanded log.
 
-Fullscreen presents the active video with an edge-to-edge seek bar above the transport. Place Play/Pause, Stop, and timecode on the left and Cast and Exit Fullscreen on the right. Fullscreen and the NLA use the same playback state. Space toggles playback, arrow keys seek five seconds, and Esc exits fullscreen.
+Fullscreen overlays a seek bar at the bottom of the video above Play/Pause, Stop, timecode, and Exit Fullscreen. Cast sits in the top-right overlay. Reveal the controls on pointer movement or keyboard input, and fade them after idle. Keep them visible while the pointer is over a control strip, the user is dragging the seek bar, or a menu is open. Fullscreen and the NLA use the same playback state. Space toggles playback, arrow keys seek five seconds, and Esc exits fullscreen.
 
 ## Review checklist
 

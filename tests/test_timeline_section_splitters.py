@@ -120,18 +120,16 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
 
         director.set_project_type('minimax_references')
         director.timeline_dock.show()
-        button = studio.timeline_options
+        director.segment_prompt_dock.show()
+        director.segment_prompt_dock.raise_()
         for scale in (100, 150):
             director.set_ui_text_scale(scale)
             QTest.qWait(20)
-            menu = button.menu()
-            menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
-            QTest.qWait(20)
             area = director.sequence_options_scroll.viewport()
+            assert director.segment_prompt_dock.isAncestorOf(area)
             controls = director.sequence_controls
             for index in range(controls.count()):
                 control = controls.itemAt(index).widget()
                 if control is not None and control.isVisible():
                     assert area.rect().contains(QRect(control.mapTo(area, QPoint()), control.size()))
             assert director.requested_length.isVisible()
-            menu.hide()

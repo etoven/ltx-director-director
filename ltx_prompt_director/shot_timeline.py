@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt, Signal, QRectF, QItemSelectionModel
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPainterPath, QIcon, QActionGroup
 from PySide6.QtWidgets import QScrollArea, QWidget, QListWidget, QAbstractItemView, QMenu
 from .media import TIMELINE_VIDEO_SUFFIXES
+from .studio_ui import paint_track_grip
 from .shot_sequence import shot_layout, settings, transitions, FPS, MODES
 
 
@@ -35,6 +36,7 @@ class ShotTimeline(QScrollArea):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.track_sections = None
         self.setObjectName('shotTimeline');self.setProperty('dropActive',False)
         self.items = QListWidget(self)
         self.items.hide()
@@ -171,17 +173,22 @@ class ShotTimeline(QScrollArea):
         self.set_playhead(position);self.seek_requested.emit(position)
 
     def lane_y(self,lane):
-        return self.TOP+min(lane,2)*self.TRACK+max(0,lane-2)*self.AUDIO_TRACK
+        return self.TOP + sum(self.lane_height(index) for index in range(lane))
+
+    def lane_height(self, lane):
+        if self.track_sections is not None:
+            return self.track_sections.track_height(f'shot{lane}', 56 if lane < 2 else 32)
+        return self.TRACK if lane < 2 else self.AUDIO_TRACK
 
     def clip_rect(self, index, audio=False):
         clip=self.clips[index]
         lane=index%2+(2 if audio else 0)
         return QRectF(self.LEFT+clip['start']*self.scale,self.lane_y(lane)+5,
-                      max(1,(clip['end']-clip['start'])*self.scale),(self.AUDIO_TRACK if audio else self.TRACK)-10)
+                      max(1,(clip['end']-clip['start'])*self.scale),self.lane_height(lane)-10)
 
     @property
     def source_lanes_height(self):
-        return self.TOP + 2 * self.TRACK + 2 * self.AUDIO_TRACK
+        return self.lane_y(4)
 
     def attach_audio(self, panel):
         if self.conditioning_audio is panel:
@@ -209,7 +216,7 @@ class ShotTimeline(QScrollArea):
         width = max(self.viewport().width(), round(self.LEFT + duration * self.scale + 28))
         height = self.source_lanes_height
         if panel is not None:
-            audio_height = max(panel.lane_count * panel.canvas.ROW, self.viewport().height() - height)
+            audio_height = max(panel.canvas.lane_y(panel.lane_count), self.viewport().height() - height)
             panel.canvas.setGeometry(0, height, width, audio_height)
             height += audio_height
         self.canvas.resize(width, max(self.viewport().height(), height))
@@ -347,10 +354,10 @@ class TimelineCanvas(QWidget):
     def paintEvent(self,event):
         t=self.timeline;p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(),QColor('#161c23'))
+        scroll = t.horizontalScrollBar().value()
         for lane,label in enumerate(('Video A','Video B','Audio A','Audio B')):
-            y=t.lane_y(lane);height=t.TRACK if lane<2 else t.AUDIO_TRACK
+            y=t.lane_y(lane);height=t.lane_height(lane)
             p.fillRect(0,y,self.width(),height,QColor('#202933' if lane%2==0 else '#1a232d'))
-            p.setPen(QColor('#8293a7'));p.drawText(QRectF(9,y,t.LEFT-16,height),Qt.AlignmentFlag.AlignVCenter,label)
         p.setPen(QColor('#8492a6'))
         # Ruler and vertical grid keep useful spacing at any zoom.
         step=next((v for v in (.25,.5,1,2,5,10,15,30,60,120,300,600) if v*t.scale>=65),1200)
@@ -430,6 +437,12 @@ class TimelineCanvas(QWidget):
         if target is not None:
             x=t.LEFT+(t.clips[target]['start'] if target<len(t.clips) else t.total)*t.scale
             p.setPen(QPen(QColor('#68b9ee'),4));p.drawLine(int(x),4,int(x),self.height()-4)
+        for lane,label in enumerate(('Video A','Video B','Audio A','Audio B')):
+            y=t.lane_y(lane);height=t.lane_height(lane)
+            p.fillRect(scroll,y,t.LEFT,height,QColor('#172129' if lane%2==0 else '#141e24'))
+            p.setPen(QColor('#8293a7'))
+            p.drawText(QRectF(scroll+9,y,t.LEFT-16,height),Qt.AlignmentFlag.AlignVCenter,label)
+            paint_track_grip(p, scroll + t.LEFT - 13, y + height)
         p.end()
 
     def contextMenuEvent(self,event):
@@ -442,6 +455,8 @@ class TimelineCanvas(QWidget):
         t=self.timeline;t.setFocus()
         if event.button()!=Qt.MouseButton.LeftButton:return
         point=event.position()
+        if point.y() >= t.TOP and point.x() - t.horizontalScrollBar().value() < t.LEFT:
+            return
         handle=self.trim_handle(point) if not event.modifiers()&Qt.KeyboardModifier.ControlModifier else None
         if handle is not None:
             index,edge=handle;t.setCurrentRow(index)

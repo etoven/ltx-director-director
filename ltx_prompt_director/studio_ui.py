@@ -5,7 +5,7 @@ import re
 from importlib.resources import files
 from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QObject, QTimer, QEvent, QLocale
 from PySide6.QtGui import QColor, QPainter, QPen, QIcon, QKeySequence, QShortcut, QDoubleValidator
-from PySide6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QSizePolicy, QStyle,
+from PySide6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QSizePolicy,
     QHBoxLayout, QVBoxLayout, QScrollArea, QDialog, QFormLayout,
     QDialogButtonBox, QPlainTextEdit, QLayout, QScrollBar, QMenu, QToolButton, QLineEdit, QComboBox, QWidgetAction)
 
@@ -127,13 +127,21 @@ class DialoguePanel(QFrame):
         super().__init__()
         self.owner = owner
         self.setObjectName('studioDialoguePanel')
+        self.setMouseTracking(True)
         self.update_metrics(owner.settings.value('ui_text_scale', 100, int) / 100)
         self.setToolTip('Double-click a dialogue or subtitle lane to edit its cue')
         self.owner.audio_panel.transport.position_changed.connect(lambda _: self.update())
 
     def update_metrics(self, scale):
         self.row_height = round(32 * max(.75, min(2, scale)))
-        self.setFixedHeight(2 * self.row_height)
+        self.setFixedHeight(self.lane_y(2))
+
+    def lane_height(self, lane):
+        sections = getattr(self.owner, 'timeline_sections', None)
+        return sections.track_height(f'cue{lane}', 32) if sections else self.row_height
+
+    def lane_y(self, lane):
+        return sum(self.lane_height(index) for index in range(lane))
 
     def refresh(self):
         self.update()
@@ -157,15 +165,15 @@ class DialoguePanel(QFrame):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         label_width = self.label_width()
         for index, title, color in ((0, 'Dialogue', '#c1a4f2'), (1, 'Subtitles', '#7ad8c7')):
-            y = index * self.row_height
-            painter.fillRect(0, y, self.width(), self.row_height - 1, QColor('#19262d'))
+            y, height = self.lane_y(index), self.lane_height(index)
+            painter.fillRect(0, y, self.width(), height - 1, QColor('#19262d'))
             painter.save()
-            painter.setClipRect(label_width, y, max(0, self.width()-label_width), self.row_height)
+            painter.setClipRect(label_width, y, max(0, self.width()-label_width), height)
             for segment, x, width in self.spans():
                 text = segment.subtitle if index else dialogue(segment.prompt)
                 if not text or x + width <= label_width or x >= self.width():
                     continue
-                rect = QRectF(x+2, y+4, max(2, width-4), self.row_height-8)
+                rect = QRectF(x+2, y+4, max(2, width-4), height-8)
                 fill = QColor(color)
                 fill.setAlpha(32)
                 painter.setBrush(fill)
@@ -175,7 +183,8 @@ class DialoguePanel(QFrame):
                 painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignVCenter, label)
             painter.restore()
             painter.setPen(QColor(color))
-            painter.drawText(QRectF(7, y, label_width-7, self.row_height), Qt.AlignmentFlag.AlignVCenter, title)
+            painter.drawText(QRectF(7, y, label_width-7, height), Qt.AlignmentFlag.AlignVCenter, title)
+            paint_track_grip(painter, label_width - 13, y + height)
         ruler = self.owner.ruler
         x = round(label_width + (ruler.playhead or 0) * self.owner.pixels_per_second - self.owner.timeline.horizontalScrollBar().value())
         if label_width <= x < self.width():
@@ -186,7 +195,7 @@ class DialoguePanel(QFrame):
         if event.position().x() >= self.label_width():
             for segment, x, width in self.spans():
                 if x <= event.position().x() < x + width:
-                    self.edit(segment.id, subtitle=event.position().y() >= self.row_height)
+                    self.edit(segment.id, subtitle=event.position().y() >= self.lane_y(1))
                     return
         super().mouseDoubleClickEvent(event)
 
@@ -294,6 +303,7 @@ class StudioController(QObject):
         dismiss.clicked.connect(dismiss_warning);warning_row.addWidget(dismiss)
         owner.keyframes_audio_warning = warning
         warning.hide()
+        owner.segment_prompt_dock.widget().layout().insertWidget(1, warning)
         # One bottom scrollbar owns horizontal navigation for all lanes.
         owner.timeline_cache_coverage=CacheCoverage(root);outer.addWidget(owner.timeline_cache_coverage)
         owner.timeline_bottom_scroll=QScrollBar(Qt.Orientation.Horizontal,root);outer.addWidget(owner.timeline_bottom_scroll)
@@ -337,8 +347,6 @@ class StudioController(QObject):
         self.audio_options = self.options_button(bar, icon('audio'), 'Conditioning audio controls', owner.audio_panel)
         settings = QWidget()
         settings_layout = QVBoxLayout(settings)
-        settings_layout.addWidget(warning)
-        settings_layout.addWidget(owner.sequence_options_scroll)
         settings_layout.addWidget(owner.conditioning_guide)
         self.timeline_settings_scroll = QScrollArea()
         self.timeline_settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -346,7 +354,7 @@ class StudioController(QObject):
         self.timeline_settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.timeline_settings_scroll.setWidget(settings)
         settings_icon = icon('settings', 'toolbar')
-        self.timeline_options = self.options_button(bar, settings_icon, 'Timeline and generation settings', self.timeline_settings_scroll)
+        self.timeline_options = self.options_button(bar, settings_icon, 'Conditioning frames', self.timeline_settings_scroll)
         self.timeline_options.menu().aboutToShow.connect(self.fit_timeline_settings)
         self.shot_options = self.options_button(bar, settings_icon, 'Shot properties', owner.shot_sequence_panel.inspector)
         shot_actions = owner.shot_sequence_panel.actions_menu
@@ -399,14 +407,7 @@ class StudioController(QObject):
         available = self.timeline_options.screen().availableGeometry()
         width = max(1, min(round(460 * self.scale), available.width() - 16))
         max_height = max(1, available.height() - 16)
-        margins = content.layout().contentsMargins()
-        controls_width = width - margins.left() - margins.right()
-        self.owner.fit_sequence_options(width=controls_width)
         height = content.sizeHint().height()
-        if height > max_height:
-            extent = scroll.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, scroll)
-            self.owner.fit_sequence_options(width=controls_width - extent)
-            height = content.sizeHint().height()
         scroll.setFixedSize(width, min(max_height, height))
 
     def update_metrics(self, scale):
@@ -428,7 +429,11 @@ class StudioController(QObject):
         kind = event.type()
         if widget is self.transport and kind == QEvent.Type.Resize:
             self.fit_toolbar()
+        if kind == QEvent.Type.Resize and widget is self.owner.sequence_options_scroll.viewport():
+            self.owner.fit_sequence_options()
         if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease):
+            if self.owner.timeline_sections.resize_track(widget, event):
+                return True
             return self.pan_timeline(widget, event)
         if kind != QEvent.Type.Wheel or not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             return False
@@ -693,6 +698,12 @@ STUDIO_STYLE += '''
 '''
 
 
+def paint_track_grip(painter, x, bottom):
+    painter.setPen(QColor('#6d8997'))
+    for delta in (5, 3):
+        painter.drawLine(x - 5, bottom - delta, x + 5, bottom - delta)
+
+
 def paint_timeline_grid(painter, bounds, origin, scale):
     if bounds.isEmpty() or scale <= 0:
         return
@@ -713,7 +724,7 @@ def paint_audio(canvas, event):
     colors=('#2dd4bf','#c084fc','#fbbf24');lanes=panel.lane_count
     p.fillRect(QRectF(visible,0,right-visible,canvas.TOP),QColor('#111b20'))
     for lane in range(lanes):
-        p.fillRect(QRectF(visible,canvas.TOP+lane*canvas.ROW,right-visible,canvas.ROW),QColor('#19262d' if lane%2==0 else '#142027'))
+        p.fillRect(QRectF(visible,canvas.lane_y(lane),right-visible,canvas.lane_height(lane)),QColor('#19262d' if lane%2==0 else '#142027'))
     paint_timeline_grid(p, QRectF(visible + left, canvas.TOP, right - visible - left,
                                   canvas.height() - canvas.TOP), left, scale)
 
@@ -758,11 +769,15 @@ def paint_audio(canvas, event):
     p.restore()
     p.fillRect(QRectF(visible, 0, left, canvas.height()), QColor('#142027'))
     for lane in range(lanes):
-        y=canvas.TOP+lane*canvas.ROW;color=QColor(colors[lane%3]);p.setPen(color);p.drawText(visible+5,y+20,f'A{lane+1}')
-        for x,label,key in ((30,'M','muted'),(51,'S','solo')):
+        y=canvas.lane_y(lane);height=canvas.lane_height(lane)
+        color=QColor(colors[lane%3]);p.setPen(color)
+        p.drawText(QRectF(visible+5,y,left-5,height),Qt.AlignmentFlag.AlignVCenter,f'A{lane+1}')
+        for area,label,key in zip(canvas.header_buttons(lane),('M','S'),('muted','solo')):
+            area.translate(visible, 0)
             active=any(getattr(c,key,False) for c in panel.clips if c.lane==lane)
-            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor('#155e59' if active else '#2b303c'));p.drawRoundedRect(QRectF(visible+x,y+7,17,18),3,3)
-            p.setPen(QColor('#a5dcd6' if active else '#94a3b8'));p.drawText(QRectF(visible+x,y+7,17,18),Qt.AlignmentFlag.AlignCenter,label)
+            p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor('#155e59' if active else '#2b303c'));p.drawRoundedRect(area,3,3)
+            p.setPen(QColor('#a5dcd6' if active else '#94a3b8'));p.drawText(area,Qt.AlignmentFlag.AlignCenter,label)
+        paint_track_grip(p, visible + left - 13, y + height)
 
 
 def style_audio(panel, header, row):

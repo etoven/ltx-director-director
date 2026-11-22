@@ -32,6 +32,7 @@ class ExtensionBrackets(QWidget):
         self.owner=owner
         self.setFixedHeight(42)
         self.setMouseTracking(True)
+        self.group_resize = None
         self.setToolTip('Each bracket is one render block. Select a segment to edit that group using the timeline settings below. Joins blend without adding time.')
 
     def spans(self):
@@ -48,12 +49,21 @@ class ExtensionBrackets(QWidget):
         return result
 
     def mouseMoveEvent(self, event):
+        if self.group_resize is not None:
+            origin, duration, scale = self.group_resize
+            delta = (event.globalPosition().x() - origin) / scale
+            self.owner.requested_length.setValue(max(.01, duration + delta))
+            event.accept()
+            return
         groups = list(self.owner.render_groups())
         for group, left, right in self.spans():
             if left <= event.position().x() <= right:
-                self.setToolTip(f'Group {groups.index(group)+1} · {self.owner.render_group_duration(group):g} s')
+                resize = right - event.position().x() < 10 and not self.owner.ai_busy
+                self.setCursor(Qt.CursorShape.SizeHorCursor if resize else Qt.CursorShape.ArrowCursor)
+                self.setToolTip('Drag to resize the group' if resize else f'Group {groups.index(group)+1} · {self.owner.render_group_duration(group):g} s')
                 break
         else:
+            self.unsetCursor()
             self.setToolTip('Select a render group')
         super().mouseMoveEvent(event)
 
@@ -62,13 +72,27 @@ class ExtensionBrackets(QWidget):
             for group,left,right in self.spans():
                 if left<=event.position().x()<=right:
                     row=next(i for i,s in enumerate(self.owner.segments) if s.render_group==group)
-                    self.owner.timeline.setCurrentRow(row);event.accept();return
+                    self.owner.timeline.setCurrentRow(row)
+                    if right - event.position().x() < 10 and not self.owner.ai_busy:
+                        self.group_resize = (event.globalPosition().x(), self.owner.render_group_duration(group),
+                                             max(.1, self.owner.pixels_per_second))
+                        self.grabMouse()
+                    event.accept();return
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.group_resize is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.group_resize = None
+            self.releaseMouse()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
 
     def paintEvent(self,event):
         painter=QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(),QColor('#171f24'))
+        painter.scale(1, self.height() / 42)
         selected=self.owner.current_segment()
         for group,left,right in self.spans():
             if right<0 or left>self.width():continue
@@ -77,6 +101,8 @@ class ExtensionBrackets(QWidget):
             painter.setPen(QPen(color,2 if active else 1))
             left+=3;right-=3
             painter.drawLine(left,25,left,9);painter.drawLine(left,9,right,9);painter.drawLine(right,9,right,25)
+            if right - left > 16:
+                painter.drawLine(right-3,13,right-3,22)
             length=self.owner.render_group_duration(group)
             group_label = f'Group {list(self.owner.render_groups()).index(group)+1}'
             title = f'{group_label} · {length:g} s'

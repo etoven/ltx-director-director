@@ -76,6 +76,7 @@ class DockPromptSurface(PromptSurface):
                        'unified': owner.minimax_panel.ai_marquee}[scope]
             layout.addWidget(marquee)
             if scope == 'segment':
+                layout.addWidget(owner.sequence_options_scroll)
                 editor_row=QHBoxLayout();self.segment_add=QPushButton('+');self.segment_add.setFixedWidth(30)
                 self.segment_add.setToolTip('Add a blank timeline entry');self.segment_add.clicked.connect(self.structured.add_segment)
                 editor_row.addWidget(self.segment_add,0,Qt.AlignmentFlag.AlignTop);editor_row.addWidget(widget,1);layout.addLayout(editor_row,1)
