@@ -1448,6 +1448,7 @@ class ProjectPreviewPanel(QWidget):
         self.setProperty("dropActive", False)
         self.setAcceptDrops(True)
         self.duration = 0
+        self.media_position = 0
         self.pending_preview_path = ""
         self._rendering = False
         self._source_generation = 0
@@ -1514,23 +1515,25 @@ class ProjectPreviewPanel(QWidget):
         header.addWidget(self.title, 1)
         layout.addWidget(self.preview_header)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        layout.addWidget(self.video_surface, 1)
-        seek_row = QHBoxLayout()
+        self.preview_display = QWidget()
+        display_layout = QVBoxLayout(self.preview_display)
+        display_layout.setContentsMargins(0, 0, 0, 0)
+        display_layout.setSpacing(4)
+        display_layout.addWidget(self.video_surface, 1)
+        layout.addWidget(self.preview_display, 1)
+        self.embedded_transport = QWidget()
+        seek_row = QHBoxLayout(self.embedded_transport)
+        seek_row.setContentsMargins(0, 0, 0, 0)
+        seek_row.setSpacing(4)
         self.position = QLabel("00:00 / 00:00")
         self.seek = SeekSlider(Qt.Orientation.Horizontal)
         self.seek.setRange(0, 0)
         self.seek.seek_requested.connect(self.seek_to)
-        seek_row.addWidget(self.seek, 1)
-        seek_row.addWidget(self.position)
-        layout.addLayout(seek_row)
-        controls = ControlRow()
-        self.transport_row = controls
         self.transport_in_timeline = False
-        self.play = QPushButton("▶ Play")
+        self.play = QToolButton()
         self.play.clicked.connect(self.toggle_playback)
-        self.stop = QPushButton("■")
+        self.stop = QToolButton()
         self.stop.setIcon(studio_icon('stop'))
-        self.stop.setText('')
         self.stop.setFixedWidth(28)
         self.stop.setToolTip("Stop")
         self.stop.setAccessibleName("Stop playback")
@@ -1543,9 +1546,11 @@ class ProjectPreviewPanel(QWidget):
         self.export.clicked.connect(self.export_requested)
         self.fullscreen = self.add_preview_action("fullscreen", "Fullscreen")
         self.fullscreen.clicked.connect(self.open_fullscreen)
-        controls.addWidget(self.play)
-        controls.addWidget(self.stop)
-        layout.addLayout(controls)
+        seek_row.addWidget(self.play)
+        seek_row.addWidget(self.stop)
+        seek_row.addWidget(self.seek, 1)
+        seek_row.addWidget(self.position)
+        display_layout.addWidget(self.embedded_transport)
         self.player.positionChanged.connect(self.position_changed)
         self.player.durationChanged.connect(self.duration_changed)
         self.player.playbackStateChanged.connect(self.playback_changed)
@@ -1557,9 +1562,11 @@ class ProjectPreviewPanel(QWidget):
         self.fullscreen_window.stop.clicked.connect(self.stop_playback)
         self.fullscreen_window.seek.seek_requested.connect(self.seek_fullscreen)
         self.clear_project()
+        self.set_playing_controls(False)
 
     def show_conditioning_text(self,name,text):
         self.release_memory_video();self._source_generation+=1
+        self._memory_preview = False
         self._initial_media_pending=False;self._static_latent_active=True
         self.player.stop();self.player.setSource(QUrl());self.pending_preview_path=''
         self.current_frame=None;self.title.setText('Conditioning text · '+name)
@@ -1575,6 +1582,7 @@ class ProjectPreviewPanel(QWidget):
         self.condition_text.setPlainText('\n'.join(paragraphs));self.condition_text.show()
         self.play.setEnabled(False);self.export.setEnabled(False);self.fullscreen.setEnabled(False)
         self.seek.setRange(0,0)
+        self.update_embedded_transport_visibility()
 
     def show_static_image(self,name,image):
         self.release_memory_video();self._source_generation+=1
@@ -1586,6 +1594,7 @@ class ProjectPreviewPanel(QWidget):
         self.export.setEnabled(False);self.fullscreen.setEnabled(False)
         self.play.setEnabled(self.transport_in_timeline and self._rendering)
         self.current_frame=image.copy()
+        self.update_embedded_transport_visibility()
 
     def fit_latent_image(self):
         if (self._static_latent_active or self.latent_player.active) and self._latent_pixmap is not None:
@@ -1597,17 +1606,27 @@ class ProjectPreviewPanel(QWidget):
 
     def use_timeline_transport(self):
         self.transport_in_timeline = True
-        for control in (self.seek, self.position):
-            control.hide()
+        self.embedded_play = QToolButton(self.embedded_transport)
+        self.embedded_stop = QToolButton(self.embedded_transport)
+        self.embedded_play.clicked.connect(self.play.click)
+        self.embedded_stop.clicked.connect(self.stop.click)
+        self.embedded_stop.setIcon(self.stop.icon())
+        self.embedded_stop.setToolTip(self.stop.toolTip())
+        self.embedded_stop.setAccessibleName(self.stop.accessibleName())
+        row = self.embedded_transport.layout()
+        row.replaceWidget(self.play, self.embedded_play)
+        row.replaceWidget(self.stop, self.embedded_stop)
+        self.update_embedded_transport_visibility()
         self.set_playing_controls(False)
 
-    def add_preview_action(self, icon_name, label):
+    def add_preview_action(self, icon_name, label, *, first=False):
         button = QToolButton(self.preview_header)
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         button.setIcon(toolbar_icon(icon_name))
         button.setToolTip(label)
         button.setAccessibleName(label)
-        self.preview_header.layout().addWidget(button)
+        header = self.preview_header.layout()
+        header.insertWidget(0 if first else header.count(), button)
         return button
 
     def set_export_bake(self, bake):
@@ -1621,13 +1640,17 @@ class ProjectPreviewPanel(QWidget):
             control.setVisible(self.transport_in_timeline or not rendering)
         for control in (self.choose, self.export, self.fullscreen):
             control.setVisible(not rendering)
-        for control in (self.seek, self.position):
-            control.setVisible(not rendering and not self.transport_in_timeline)
+        self.update_embedded_transport_visibility()
         self.sampling_changed.emit(bool(rendering))
-        cast = getattr(self, 'cast_controller', None)
-        if cast:
-            cast.button.setVisible(not rendering)
         if rendering and self.fullscreen_window.isVisible():self.fullscreen_window.reject()
+
+    def update_embedded_transport_visibility(self):
+        has_video = self.latent_player.active or (self.duration > 0 and (
+            self._memory_preview or bool(self.pending_preview_path and self.player.source().isLocalFile())))
+        visible = not self._rendering and has_video
+        self.seek.setVisible(visible)
+        self.position.setVisible(visible)
+        self.embedded_transport.setVisible(visible)
 
     @Slot(QVideoFrame)
     def capture_frame(self, frame) -> None:
@@ -1881,6 +1904,7 @@ class ProjectPreviewPanel(QWidget):
         self.fullscreen.setEnabled(False)
         self.seek.setRange(0, 0)
         self.position.setText("00:00 / 00:00")
+        self.update_embedded_transport_visibility()
 
     def toggle_playback(self) -> None:
         if getattr(self,"_rendering",False):return
@@ -1926,7 +1950,7 @@ class ProjectPreviewPanel(QWidget):
 
     def duration_changed(self, duration: int) -> None:
         self.duration = max(0, duration)
-        self.seek.setRange(0, self.duration)
+        self.update_embedded_transport_visibility()
         self.position_changed(self.player.position())
 
     def media_status_changed(self, status) -> None:
@@ -1938,6 +1962,7 @@ class ProjectPreviewPanel(QWidget):
                 self.latent_image.show()
                 self.latent_image.raise_()
             self.fullscreen.setEnabled(True)
+            self.update_embedded_transport_visibility()
             if not getattr(self, "_initial_media_pending", False):return
             self._initial_media_pending = False
             if getattr(self, "_memory_preview", False) or getattr(self,'_generation_preview_active',False):
@@ -1949,12 +1974,18 @@ class ProjectPreviewPanel(QWidget):
                 self.player.pause()
 
     def position_changed(self, position: int) -> None:
-        if not self.seek.isSliderDown():
-            self.seek.setValue(position)
-        self.position.setText(f"{self.time_text(position)} / {self.time_text(self.duration)}")
+        self.media_position = position
         if not self.transport_in_timeline:
+            self.update_embedded_position(position, self.duration)
             self.fullscreen_window.update_position(position, self.duration)
         self.transport_position_changed.emit(position, self.duration)
+
+    def update_embedded_position(self, position, duration):
+        if self.seek.maximum() != duration:
+            self.seek.setRange(0, duration)
+        if not self.seek.isSliderDown():
+            self.seek.setValue(position)
+        self.position.setText(f"{self.time_text(position)} / {self.time_text(duration)}")
 
     def playback_changed(self, state) -> None:
         if hasattr(self, 'latent_player') and self.latent_player.active:return
@@ -1962,17 +1993,14 @@ class ProjectPreviewPanel(QWidget):
 
     def set_playing_controls(self, playing):
         label = "Pause" if playing else "Play"
-        symbol = "❚❚" if playing else "▶"
+        icon = studio_icon('pause' if playing else 'play')
+        buttons = [self.play, self.fullscreen_window.play]
         if self.transport_in_timeline:
-            self.play.setIcon(studio_icon('pause' if playing else 'play'))
-            self.play.setText('')
-        else:
-            self.play.setText(f"{symbol} {label}")
-        self.play.setToolTip(label + " (Space in Timeline)")
-        self.play.setAccessibleName(label)
-        self.fullscreen_window.play.setIcon(studio_icon('pause' if playing else 'play'))
-        self.fullscreen_window.play.setToolTip(label)
-        self.fullscreen_window.play.setAccessibleName(label)
+            buttons.append(self.embedded_play)
+        for button in buttons:
+            button.setIcon(icon)
+            button.setToolTip(label)
+            button.setAccessibleName(label)
 
     def fullscreen_changed(self, fullscreen: bool) -> None:
         self.fullscreen.setToolTip("Exit Fullscreen" if fullscreen else "Fullscreen")
@@ -1991,7 +2019,7 @@ class ProjectPreviewPanel(QWidget):
         else:
             self.fullscreen_window.show_video()
         self.fullscreen_window.showFullScreen()
-        self.transport_position_changed.emit(self.seek.value(), self.duration)
+        self.transport_position_changed.emit(self.media_position, self.duration)
         self.fullscreen_changed(True)
 
     def restore_embedded_video(self, *_args) -> None:
@@ -5139,9 +5167,9 @@ class MainWindow(QMainWindow):
             'QSplitter#previewLogSplit::handle{background:#2d3642;border-top:1px solid #627287;border-bottom:1px solid #141a22}'
             'QSplitter#previewLogSplit::handle:hover{background:#526780}')
         preview_layout = panel.layout()
-        video_index = preview_layout.indexOf(panel.video_surface)
-        preview_layout.removeWidget(panel.video_surface)
-        self.preview_log_split.addWidget(panel.video_surface)
+        video_index = preview_layout.indexOf(panel.preview_display)
+        preview_layout.removeWidget(panel.preview_display)
+        self.preview_log_split.addWidget(panel.preview_display)
         self.preview_log_split.addWidget(log)
         self.preview_log_split.setStretchFactor(0, 4)
         self.preview_log_split.setStretchFactor(1, 1)
@@ -5698,6 +5726,7 @@ class MainWindow(QMainWindow):
         if signature == getattr(self, '_queue_preview_signature', None):
             return
         self._queue_preview_signature = signature
+        self._queue_video_job = job
         if job and job.kind == 'Video' and job.state == 'Complete' and Path(job.output_path).is_file():
             panel.set_rendering(False)
             panel.set_project(job.title, job.output_path)
@@ -6332,9 +6361,13 @@ class MainWindow(QMainWindow):
             surface.layout().setContentsMargins(*([metric(6)] * 4))
             surface.layout().setSpacing(metric(5))
         panel.preview_header.layout().setSpacing(metric(4))
+        panel.preview_display.layout().setSpacing(metric(4))
+        panel.embedded_transport.layout().setSpacing(metric(4))
+        panel.embedded_transport.setStyleSheet('QToolButton{padding:0;min-height:0}')
         for action in (panel.play, panel.stop, self.local_video_log.copy_button):
             action.setFixedHeight(metric(28))
-        for action in (panel.choose, panel.export, panel.fullscreen, self.cast_preview.button):
+        for action in (panel.choose, panel.export, panel.fullscreen, self.cast_preview.button,
+                       panel.embedded_play, panel.embedded_stop):
             action.setFixedSize(metric(28), metric(28))
             action.setIconSize(QSize(metric(17), metric(17)))
         if not self.local_video_log.toggle.isChecked():
@@ -6939,6 +6972,32 @@ class MainWindow(QMainWindow):
             return position + (getattr(self.timeline_preview, 'media_offset', None) or 0)
         return position
 
+    def completed_preview_timeline_span(self):
+        """Map a completed group video only when its timeline association is known."""
+        panel = self.project_preview_panel
+        path = panel.pending_preview_path
+        if not path or panel._rendering or getattr(self, '_editing_preview', False):
+            return None
+        group = next((str(group) for group, options in self.render_group_options.items()
+                      if options.get('clip', {}).get('path') == path), None)
+        job = getattr(self, '_queue_video_job', None)
+        if (group is None and getattr(self, '_queue_preview', False) and job
+                and job.state == 'Complete' and job.output_path == path
+                and job.workspace_key and self.resolve_video_key(job.workspace_key) == self.video_preview_key()):
+            group = str(job.render_group)
+        if group is None:
+            return None
+        lengths = self.grouped_sequence.display_durations()
+        cursor = 0.0
+        matched = []
+        for segment, duration in zip(self.segments, lengths):
+            if str(segment.render_group) == group:
+                matched.append((cursor, cursor + duration))
+            cursor += duration
+        if matched:
+            start = round(matched[0][0] * 1000)
+            return start, max(start, min(start + panel.duration, round(matched[-1][1] * 1000)))
+
     def sync_cast_playhead(self, position):
         if self.shot_sequence_panel.owns_preview:
             self.shot_sequence_panel.shots.set_playhead(position, follow=True)
@@ -6997,6 +7056,8 @@ class MainWindow(QMainWindow):
         cast = getattr(self, 'cast_preview', None)
         if cast and cast.command('stop'):
             return
+        self.timeline_preview.scrubber.cancel()
+        self.shot_sequence_panel._audio_scrub.cancel()
         panel = self.project_preview_panel
         if panel.latent_player.active:
             panel.latent_player.set_playing(False)

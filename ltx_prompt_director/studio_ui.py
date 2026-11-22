@@ -303,7 +303,6 @@ class StudioController(QObject):
         dismiss.clicked.connect(dismiss_warning);warning_row.addWidget(dismiss)
         owner.keyframes_audio_warning = warning
         warning.hide()
-        owner.segment_prompt_dock.widget().layout().insertWidget(1, warning)
         # One bottom scrollbar owns horizontal navigation for all lanes.
         owner.timeline_cache_coverage=CacheCoverage(root);outer.addWidget(owner.timeline_cache_coverage)
         owner.timeline_bottom_scroll=QScrollBar(Qt.Orientation.Horizontal,root);outer.addWidget(owner.timeline_bottom_scroll)
@@ -370,7 +369,8 @@ class StudioController(QObject):
         owner.main_track_label.setText('Prompts')
         owner.timeline_navigation.setFixedWidth(138)
         for button in (owner.add_tile,owner.add_text_tile,owner.sync_timeline_button,owner.retime_all_button,owner.add_extension_tile):button.setObjectName('studioActionButton')
-        outer.insertWidget(2,workspace,1);outer.setContentsMargins(0,0,0,0);outer.setSpacing(0)
+        outer.insertWidget(2, warning)
+        outer.insertWidget(3,workspace,1);outer.setContentsMargins(0,0,0,0);outer.setSpacing(0)
         self.playhead = QFrame(owner.timeline.viewport())
         self.playhead.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.playhead.setStyleSheet('background:#f2c96b;border:0')
@@ -423,8 +423,12 @@ class StudioController(QObject):
         for button in (*self.frame_buttons, self.preview.play, self.preview.stop, self.add, self.tools,
                        self.audio_options, self.shot_options,
                        self.owner.studio_snap, self.owner.timeline_fit_button, *shots.navigation_buttons):
+            button.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
             button.setFixedSize(size, size)
             button.setIconSize(QSize(round(17 * scale), round(17 * scale)))
+        self.owner.keyframes_audio_warning.layout().setContentsMargins(round(7 * scale), 1, round(7 * scale), 1)
+        dismiss = self.owner.keyframes_audio_warning.findChild(QPushButton)
+        dismiss.setFixedSize(size, size)
         self.time.setFixedSize(round(79 * scale), size)
         self.fit_toolbar()
 
@@ -524,12 +528,24 @@ class StudioController(QObject):
     def update_editing_time(self, position):
         if self.in_editing_preview():
             self.set_time(position)
+            self.preview.update_embedded_position(position, self.owner.audio_panel.transport.duration)
         if self.preview.fullscreen_window.isVisible() and self.owner.shot_sequence_panel.owns_preview:
             self.update_fullscreen_sequence(position)
 
     def update_preview_time(self, position, duration):
         if not self.in_editing_preview():
-            self.set_time(position)
+            span = self.owner.completed_preview_timeline_span()
+            if span is not None:
+                mapped = min(span[0] + position, span[1])
+                self.owner.audio_panel.transport.position = mapped
+                self.owner.audio_panel.transport.position_changed.emit(mapped)
+                self.set_time(mapped)
+            else:
+                self.set_time(position)
+            self.preview.update_embedded_position(position, duration)
+        else:
+            audio = self.owner.audio_panel.transport
+            self.preview.update_embedded_position(audio.position, audio.duration)
         if self.preview.fullscreen_window.isVisible():
             if self.owner.shot_sequence_panel.owns_preview:
                 self.update_fullscreen_sequence(self.owner.audio_panel.transport.position)
@@ -570,6 +586,10 @@ class StudioController(QObject):
         owner = self.owner
         if self.preview._rendering:
             owner.audio_panel.seek(position)
+            return
+        span = owner.completed_preview_timeline_span()
+        if span is not None and not self.in_editing_preview():
+            owner.timeline_preview.seek_player(max(0, min(position, span[1]) - span[0]))
             return
         cast = getattr(owner, 'cast_preview', None)
         cast_position = position - owner.cast_display_position(0)

@@ -50,9 +50,10 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
             assert studio.transport.isAncestorOf(preview.play)
             assert studio.transport.isAncestorOf(preview.stop)
             assert preview.seek.isHidden()
-            actions = (preview.choose, preview.export, preview.fullscreen, director.cast_preview.button)
+            actions = (preview.choose, preview.export, preview.fullscreen)
             assert all(preview.preview_header.isAncestorOf(action) and not action.icon().isNull()
                        for action in actions)
+            assert preview.preview_header.layout().itemAt(0).widget() is director.cast_preview.button
             timeline_actions = (studio.add, *studio.frame_buttons, preview.play, preview.stop,
                                 director.studio_snap, director.timeline_fit_button, studio.tools,
                                 studio.audio_options, studio.shot_options,
@@ -116,6 +117,7 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
         for rendering in (True, False):
             preview.set_rendering(rendering)
             assert all(action.isHidden() == rendering for action in actions)
+            assert not director.cast_preview.button.isHidden()
             assert not preview.play.isHidden()
 
         director.set_project_type('minimax_references')

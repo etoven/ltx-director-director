@@ -1,6 +1,6 @@
 """Native tabbed panel groups with Adobe-inspired chrome and collapsible icon rails."""
 import json
-from PySide6.QtCore import Qt, QObject, QTimer, QSize
+from PySide6.QtCore import Qt, QObject, QTimer, QSize, QEvent
 from PySide6.QtGui import QColor, QIcon, QPainter
 from PySide6.QtWidgets import (QDockWidget, QFrame, QHBoxLayout, QLabel, QMenu,
     QMainWindow, QScrollArea, QSizePolicy, QTabBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget)
@@ -117,20 +117,21 @@ class DockHeader(QWidget):
 class IconRail(QToolBar):
     def __init__(self,manager,side):
         super().__init__(manager.owner)
+        self.scale = 1
         self.setObjectName('fixedPanelIconRail'+side)
         self.setMovable(False)
         self.setFloatable(False)
         self.setAllowedAreas(Qt.ToolBarArea.LeftToolBarArea if side=='left' else Qt.ToolBarArea.RightToolBarArea)
         self.toggleViewAction().setVisible(False)
         self.rail=QFrame();self.rail.setObjectName('panelIconRail')
-        self.rail.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Expanding)
+        self.rail.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(self.rail)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.chevron=QToolButton();self.chevron.setObjectName('railChevron');self.chevron.setText('»' if side=='left' else '«');self.chevron.setToolTip('Expand panels')
         self.chevron.clicked.connect(lambda:manager.toggle_column(side))
         layout.addWidget(self.chevron, 0, Qt.AlignmentFlag.AlignHCenter)
-        scroll = QScrollArea()
+        self.scroll = scroll = QScrollArea()
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -140,8 +141,26 @@ class IconRail(QToolBar):
         self.icons = QVBoxLayout(self.icon_container)
         self.icons.addStretch()
         scroll.setWidget(self.icon_container)
+        scroll.viewport().installEventFilter(self)
         layout.addWidget(scroll, 1)
         self.addWidget(self.rail)
+
+    def eventFilter(self, widget, event):
+        scroll = getattr(self, 'scroll', None)
+        if scroll is not None and widget is scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self.fit_buttons()
+        return super().eventFilter(widget, event)
+
+    def fit_buttons(self):
+        viewport_width = self.scroll.viewport().width()
+        inset = max(1, round(3 * self.scale))
+        width = max(1, min(round(32 * self.scale), viewport_width - 2 * inset))
+        self.icons.setContentsMargins(inset, round(2 * self.scale), inset, 0)
+        self.chevron.setFixedWidth(max(1, min(width, self.rail.width())))
+        for button in self.icon_container.findChildren(QToolButton):
+            button.setFixedSize(width, round(32 * self.scale))
+            length = max(1, min(width - 4, round(19 * self.scale)))
+            button.setIconSize(QSize(length, length))
 
 
 class PanelRails(QObject):
@@ -348,6 +367,7 @@ class PanelRails(QObject):
                 header=self.headers[dock];header.collapse.setText('«' if side=='left' else '»')
                 header.collapse.setVisible(not dock.isFloating())
                 header.close.setVisible(bool(dock.features() & QDockWidget.DockWidgetFeature.DockWidgetClosable))
+            rail.fit_buttons()
             rail.show()
         self.refresh_tabs()
 
@@ -378,6 +398,7 @@ class PanelRails(QObject):
         self.scale=scale
         s=lambda n:max(1,round(n*scale))
         for rail in self.rails.values():
+            rail.scale = scale
             rail.setFixedWidth(s(32) + 2 * s(3))
             rail.icons.setContentsMargins(s(3), s(2), s(3), 0)
             rail.icons.setSpacing(s(3))
@@ -391,6 +412,8 @@ class PanelRails(QObject):
                 painter=QPainter(pixmap);painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
                 painter.fillRect(pixmap.rect(),QColor(color));painter.end();icon.addPixmap(pixmap,mode)
             button.setIcon(icon)
+        for rail in self.rails.values():
+            rail.fit_buttons()
         for header in self.headers.values():
             header.setFixedHeight(s(28))
             header.layout().setContentsMargins(s(7), 0, s(4), 0)

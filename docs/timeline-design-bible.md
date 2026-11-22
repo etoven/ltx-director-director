@@ -12,7 +12,7 @@ Director uses one NLA editor in every timeline workspace. The workspace decides 
 | Shot Sequence | Video A/B, linked source audio A/B, conditioning audio | Continuous Shot Sequence preview |
 | Prompt Refinement | Prompt editor | No editing timeline |
 
-MiniMax Keyframes keeps the same group brackets, cue pills, time grid, and playhead as MiniMax References. Show its audio limitation in Segment Prompt when groups are present. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
+MiniMax Keyframes keeps the same group brackets, cue pills, time grid, and playhead as MiniMax References. Show its audio limitation below the ruler and above the group brackets when groups are present. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
 
 Change Total Clip Length in Segment Prompt or drag the right edge of a group bracket to resize the active group at the current zoom. The Segment Prompt header also contains selected clip length, HDR, SFX, dialogue, and voice options. Use Fit to see the whole sequence again.
 
@@ -32,17 +32,17 @@ Change Total Clip Length in Segment Prompt or drag the right edge of a group bra
 
 | Source | NLA toolbar | Video Preview |
 | --- | --- | --- |
-| Timeline or Shot Sequence | Play/Pause, Stop, frame step, editable playhead position, and ruler seek | Source-specific Export, Fullscreen, and Cast |
-| Completed render | Play/Pause, Stop, frame step, and editable video position | Export, Fullscreen, and Cast |
-| Sampling | Ruler and transport remain visible. Play and scrubbing start timeline playback | Latest available frame and render status |
+| Timeline or Shot Sequence | Play/Pause, Stop, frame step, editable playhead position, and ruler seek | Shared transport when video is playable. Source-specific Export, Fullscreen, and Cast |
+| Completed render | Play/Pause, Stop, frame step, and editable position | Shared Play/Pause, Stop, seek bar, timecode, Export, Fullscreen, and Cast |
+| Sampling | Ruler and transport remain visible. Play and scrubbing start timeline playback | Latest available frame, render status, and Cast |
 
-Keep the only playback transport in the NLA toolbar. The ruler and editable time field operate the same editing position. Click a Render Queue tile to show that render, including when the tile is already selected. Scrubbing the NLA during sampling starts editing playback at the scrub position. Only a render with a known time mapping drives the NLA playhead. Use the source's export action, including Bake WebM for Shot Sequence.
+Video Preview and NLA controls use the same playback state. Click a Render Queue tile to show that render, including when the tile is already selected. A render with a known timeline span drives the NLA playhead, and seeking inside that span seeks the render. Seeking outside the span or during sampling returns to the editing timeline. Use the source's export action, including Bake WebM for Shot Sequence.
 
 While the Shot Sequence cache builds, show a placeholder when the playhead requests an unavailable frame and keep playback and scrubbing responsive. Keep a ready frame visible while refreshing the cached video. Resume video at the current playhead when the requested frame becomes available.
 
 A playable cast uses receiver playback and time as the transport state. Live sampling uses the existing cast canvas. Keep the local monitoring audio silent during receiver playback.
 
-Place Add video, Export, Fullscreen, and Cast beside the Video Preview source title. Use the same 28 px icon buttons as the timeline toolbar. Put Verbose and Copy output at the top of the log pane and let the text fill the space below. Use the vertical divider to resize the preview and expanded log.
+Place Cast at the top left of Video Preview, including during inference. Place Add video, Export, and Fullscreen to the right of the source title. Use the same 28 px icon buttons as the timeline toolbar. Put Verbose and Copy output at the top of the log pane and let the text fill the space below. Use the vertical divider to resize the preview and expanded log.
 
 Fullscreen overlays a seek bar at the bottom of the video above Play/Pause, Stop, timecode, and Exit Fullscreen. Cast sits in the top-right overlay. Reveal the controls on pointer movement or keyboard input, and fade them after idle. Keep them visible while the pointer is over a control strip, the user is dragging the seek bar, or a menu is open. Fullscreen and the NLA use the same playback state. Space toggles playback, arrow keys seek five seconds, and Esc exits fullscreen.
 

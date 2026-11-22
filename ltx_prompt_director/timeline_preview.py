@@ -97,7 +97,7 @@ class TimelinePreviewController(QObject):
         slider.seek_requested.disconnect(self.panel.seek_to)
         slider.seek_requested.connect(self.seek_player)
         slider.scrub_started.connect(self.begin_player)
-        slider.scrub_finished.connect(self.scrubber.end)
+        slider.scrub_finished.connect(self.end_player)
 
     def scope(self):
         return self.owner.workspace_revision,self.owner.current_project_id,self.owner.project_type,self.owner._edit_serial
@@ -120,7 +120,15 @@ class TimelinePreviewController(QObject):
         if self.owner.ruler._scrubbing:self.owner.ruler._scrubbing=False;self.owner.ruler.releaseMouse()
 
     def begin_player(self):
-        if not self.panel._rendering and self.panel.duration>0 and self.panel.player.source().isLocalFile():self.scrubber.begin()
+        sequence = self.owner.shot_sequence_panel
+        if sequence.owns_preview:
+            sequence.begin_sequence_scrub()
+        elif not self.panel._rendering and self.panel.duration > 0 and self.panel.player.source().isLocalFile():
+            self.scrubber.begin()
+
+    def end_player(self):
+        self.owner.shot_sequence_panel._audio_scrub.end()
+        self.scrubber.end()
 
     def seek_player(self,position):
         cast = getattr(self.owner, 'cast_preview', None)
@@ -174,6 +182,12 @@ class TimelinePreviewController(QObject):
 
     def seek(self,seconds,from_audio=False, *, clock_tick=False):
         if self.owner.workspace_engine == 'shot_sequence':return
+        if not from_audio:
+            span = self.owner.completed_preview_timeline_span()
+            position = round(seconds * 1000)
+            if span is not None and span[0] <= position <= span[1]:
+                self.seek_player(position - span[0])
+                return
         was_sampling = self.panel._rendering
         self.owner.activate_editing_preview()
         if was_sampling:

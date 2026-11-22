@@ -124,7 +124,7 @@ class CastPreviewController(QObject):
         self.source='video';self.signature=None;self.busy=False;self.generation=0;self.closed=threading.Event()
         self.snapshot=None;self.snapshot_key=None;self.retry_after=0
         preview = owner.project_preview_panel
-        self.button = preview.add_preview_action('cast', 'Cast')
+        self.button = preview.add_preview_action('cast', 'Cast', first=True)
         self.button.setObjectName('castPreview')
         self.fullscreen_button = preview.fullscreen_window.cast
         self.fullscreen_button.show()
