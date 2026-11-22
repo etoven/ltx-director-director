@@ -42,9 +42,9 @@ While the Shot Sequence cache builds, show a placeholder when the playhead reque
 
 A playable cast uses receiver playback and time as the transport state. Live sampling uses the existing cast canvas. Keep the local monitoring audio silent during receiver playback.
 
-Overlay Cast at the top right of the video, including during inference. Place Add video, Export, and Fullscreen to the right of the source title. Use the same 28 px icon buttons as the timeline toolbar. Put Verbose and Copy output at the top of the log pane and let the text fill the space below. Use the vertical divider to resize the preview and expanded log.
+Overlay Cast at the top right of the video, including during inference. Place Add video and Export to the right of the source title. Use the same 28 px icon buttons as the timeline toolbar. Put Verbose and Copy output at the top of the log pane and let the text fill the space below. Use the vertical divider to resize the preview and expanded log.
 
-Dock playback overlays a seek bar above centered Play/Pause, Stop, Copy Frame, and timecode pills. Keep a small inset around the overlay and show time remaining on hover over the timecode. Sampling keeps only the Cast overlay.
+Dock playback overlays a seek bar above centered Play/Pause, Stop, Copy Frame, and timecode pills, with Fullscreen after the timecode. Keep a small inset around the overlay and show time remaining on hover over the timecode. Sampling keeps only the Cast overlay.
 
 Fullscreen overlays a seek bar at the bottom of the video above Play/Pause, Stop, timecode, and Exit Fullscreen. Cast sits in the top-right overlay. In both views, reveal controls on pointer movement or keyboard input and fade them after idle. Keep them visible while the pointer is over a control strip, the user is dragging the seek bar, or a menu is open. Fullscreen and the NLA use the same playback state. Space toggles playback, arrow keys seek five seconds, and Esc exits fullscreen.
 

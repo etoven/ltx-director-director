@@ -1425,9 +1425,11 @@ class ProjectPreviewPanel(QWidget):
         self.stop.clicked.connect(self.stop_playback)
         self.embedded_copy = self.preview_action(self.embedded_transport, "copy-frame", "Copy current frame")
         self.embedded_copy.clicked.connect(self.copy_current_frame)
+        self.fullscreen = self.preview_action(self.embedded_transport, "fullscreen", "Fullscreen")
+        self.fullscreen.clicked.connect(self.open_fullscreen)
         self.embedded_buttons = QHBoxLayout()
         self.embedded_buttons.addStretch()
-        for control in (self.play, self.stop, self.embedded_copy, self.position):
+        for control in (self.play, self.stop, self.embedded_copy, self.position, self.fullscreen):
             self.embedded_buttons.addWidget(control)
         self.embedded_buttons.addStretch()
         transport.addLayout(self.embedded_buttons)
@@ -1445,8 +1447,6 @@ class ProjectPreviewPanel(QWidget):
         self.export = self.add_preview_action("export-project", "Export video")
         self.export.setToolTip("Export the video shown in Video Preview")
         self.export.clicked.connect(self.export_requested)
-        self.fullscreen = self.add_preview_action("fullscreen", "Fullscreen")
-        self.fullscreen.clicked.connect(self.open_fullscreen)
         self.player.positionChanged.connect(self.position_changed)
         self.player.durationChanged.connect(self.duration_changed)
         self.player.playbackStateChanged.connect(self.playback_changed)

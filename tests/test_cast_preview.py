@@ -6,7 +6,7 @@ import time
 import urllib.request
 import av
 import numpy as np
-from PySide6.QtCore import QSettings,QTimer
+from PySide6.QtCore import QSettings,QTimer,Qt
 from PySide6.QtGui import QImage,QColor
 from PySide6.QtWidgets import QApplication,QMenu
 from PySide6.QtTest import QTest
@@ -51,7 +51,9 @@ def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
             wait_for(panel.fullscreen.isEnabled)
             assert cast.button is panel.embedded_cast and cast.button.parentWidget() is panel.embedded_cast_strip
             assert cast.button.isVisible() and panel.embedded_play.isVisible()
-            panel.fullscreen.click()
+            assert panel.fullscreen.parentWidget() is panel.embedded_transport
+            assert panel.fullscreen.isVisible()
+            QTest.mouseClick(panel.fullscreen, Qt.MouseButton.LeftButton)
             fullscreen = panel.fullscreen_window
             assert fullscreen.isVisible() and fullscreen.seek.isVisible()
             # Click the actual fullscreen Cast button and choose its Video Preview action.
@@ -81,7 +83,7 @@ def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
             job=RenderJob('Live MiniMax','', 'network','MiniMax H3','Video',state='Rendering',percent=37,eta_seconds=125)
             w.render_queue.jobs.append(job);panel.set_rendering(True);cast.update()
             assert fullscreen.isHidden()
-            assert cast.button.isVisible() and panel.embedded_transport.isHidden()
+            assert cast.button.isVisible() and panel.embedded_transport.isHidden() and panel.fullscreen.isHidden()
             wait_for(lambda:len(canvases)==1)
             page=canvases[0]
             with urllib.request.urlopen(page,timeout=3) as response:
