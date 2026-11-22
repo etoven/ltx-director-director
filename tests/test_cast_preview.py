@@ -43,6 +43,9 @@ def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
                     frame=av.VideoFrame.from_ndarray(np.full((96,128,3),(30,160,80),np.uint8),format='rgb24')
                     for packet in stream.encode(frame):output.mux(packet)
                 for packet in stream.encode():output.mux(packet)
+            w.project_preview_dock.show()
+            w.project_preview_dock.raise_()
+            APP.processEvents()
             panel=w.project_preview_panel;panel.set_project('Fixture clip',str(video))
             image=QImage(128,96,QImage.Format.Format_RGB888);image.fill(QColor('#20a050'));panel.current_frame=image
             wait_for(panel.fullscreen.isEnabled)
