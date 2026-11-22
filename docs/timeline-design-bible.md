@@ -24,6 +24,7 @@ Changing Total Clip Length in a MiniMax workspace resizes the active group at th
 - Start with 28 logical pixels for toolbar buttons, 32 for cue and audio lanes, and 56 for completed-shot thumbnail lanes at 100% scale. Prompt cards retain their inline editing controls within a fixed-height lane.
 - Top-align lanes, properties, and preview content. Open timeline settings and shot properties from the toolbar. Continue the time grid and playhead below the last lane to fill the usable dock height. Keep lane heights fixed at a given UI scale and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
 - Put conditioning audio controls in the toolbar’s Audio menu. Use one track filter and a monitor-volume menu. Open clip properties in a dialog for the selected strip.
+- Measure wrapped Timeline settings controls at the popup’s actual width. Scroll the popup when it exceeds the available height. Anchor Recent exports directly beneath the downloads button, within the window and screen.
 - Keep a working action reachable after moving it. This includes import, replace, reorder, trim, split, source project, pending edit approval, mute, solo, track filters, and generation options.
 
 ## Playback and preview conventions

@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QEvent, QMimeData, QUrl, QSize, QThreadPool, QPoint, QTimer
+from PySide6.QtCore import Qt, QEvent, QMimeData, QUrl, QRect, QSize, QThreadPool, QPoint, QTimer
 from PySide6.QtGui import QDesktopServices, QDrag, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QFrame, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                               QApplication, QWidget, QListWidget, QListWidgetItem, QAbstractItemView, QMenu)
@@ -48,14 +48,14 @@ class DownloadList(QListWidget):
 
 class DownloadTray(QFrame):
     def __init__(self, settings, parent=None):
-        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        super().__init__(parent)
         self.settings = settings
         self.previews, self.pending = {}, set()
         self.anchor_timer = QTimer(self)
         self.anchor_timer.setSingleShot(True)
         self.anchor_timer.timeout.connect(self.anchor_to_button)
         self.setObjectName("downloadTray")
-        self.setFixedSize(430, 470)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setStyleSheet("#downloadTray {background:#20272b; border:1px solid #52636d; border-radius:10px;} QListWidget {border:0; background:transparent;} QListWidget::item {padding:12px; border-radius:6px;} QListWidget::item:selected {background:#354954;}")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 12, 16, 12)
@@ -89,12 +89,14 @@ class DownloadTray(QFrame):
         except (TypeError, ValueError):
             self.history = []
         self.refresh()
+        self.hide()
 
     def showEvent(self, event):
         super().showEvent(event)
         QApplication.instance().installEventFilter(self)
         self.refresh()
         self.anchor_to_button()
+        self.setFocus(Qt.FocusReason.PopupFocusReason)
         self.anchor_timer.start(0)
 
     def hideEvent(self, event):
@@ -129,7 +131,20 @@ class DownloadTray(QFrame):
         if not button.isVisible():
             self.hide()
             return
-        self.move(button.mapToGlobal(QPoint(button.width() - self.width(), button.height() + 6)))
+        edge = button.mapTo(owner, QPoint(button.width(), button.height() + 6))
+        screen = button.screen().availableGeometry()
+        bounds = owner.rect().intersected(QRect(owner.mapFromGlobal(screen.topLeft()), screen.size()))
+        top = max(bounds.top(), edge.y())
+        width = min(430, bounds.width())
+        height = min(470, bounds.bottom() - top + 1)
+        if width <= 0 or height <= 0:
+            self.hide()
+            return
+        left = max(bounds.left(), min(edge.x() - width, bounds.right() - width + 1))
+        geometry = QRect(left, top, width, height)
+        if self.geometry() != geometry:
+            self.setGeometry(geometry)
+        self.raise_()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:

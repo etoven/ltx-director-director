@@ -4112,7 +4112,6 @@ class MainWindow(QMainWindow):
         self.timeline_scale.valueChanged.connect(self.set_timeline_scale)
         self.timeline_fit_button = QToolButton()
         self.timeline_fit_button.setObjectName("timelineFitButton")
-        self.timeline_fit_button.setAutoRaise(True)
         self.timeline_fit_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.timeline_fit_button.setIcon(QIcon(str(files("ltx_prompt_director").joinpath("assets/timeline-fit.svg"))))
         self.timeline_fit_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -4144,7 +4143,7 @@ class MainWindow(QMainWindow):
         ruler_row.addWidget(self.ruler, 1)
         self.timeline_navigation = QWidget()
         navigation_layout = QHBoxLayout(self.timeline_navigation)
-        navigation_layout.setContentsMargins(8, 1, 0, 1)
+        navigation_layout.setContentsMargins(0, 0, 0, 0)
         navigation_layout.setSpacing(7)
         navigation_layout.addWidget(QLabel("Zoom"))
         navigation_layout.addWidget(self.timeline_scale)
@@ -5876,9 +5875,6 @@ class MainWindow(QMainWindow):
         # Compact controls: retain visible checked/hover states without
         # consuming another line of writing space for padded buttons.
         theme += """
-        #timelineFitButton{background:transparent;border:0;border-radius:4px;
-                           color:#e1f3fc;padding:0;min-height:0}
-        #timelineFitButton:hover{background:rgba(255,255,255,20)}
         #voiceOptions{background:transparent;border:1px solid #455057;border-radius:4px;
                       color:#bfccd2;padding:0;min-height:0}
         #voiceOptions:hover{background:#2b3940;border-color:#7195a8;color:#f0f8fb}
@@ -5927,8 +5923,6 @@ class MainWindow(QMainWindow):
         self.minimax_panel.cache_state.setMinimumWidth(metric(90))
         for target in self.minimax_panel.reference_targets:target.preview.setFixedSize(metric(116),metric(112))
         self.timeline_scale.setFixedWidth(metric(98))
-        self.timeline_fit_button.setIconSize(QSize(metric(18), metric(18)))
-        self.timeline_fit_button.setFixedSize(metric(32), metric(32))
         self.output_width.setFixedWidth(metric(75))
         self.output_height.setFixedWidth(metric(75))
         self.ui_scale_spin.setFixedWidth(metric(82))
@@ -7611,13 +7605,13 @@ class MainWindow(QMainWindow):
                 self.set_director_intent_expanded(self.settings.value('director_intent_expanded',True,bool),persist=False)
         finally:self._fitting_panels=False
 
-    def fit_sequence_options(self, *_):
+    def fit_sequence_options(self, *_, width=None):
         if not hasattr(self, 'sequence_options_scroll'):
             return
         scroll = self.sequence_options_scroll
-        width = max(1, scroll.viewport().width())
+        width = max(1, scroll.viewport().width() if width is None else width)
         height = self.sequence_controls.heightForWidth(width) + 2
-        if scroll.height() != height:
+        if scroll.maximumHeight() != height:
             scroll.setFixedHeight(height)
 
     def mark_dirty(self, *_args) -> None:

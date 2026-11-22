@@ -1,5 +1,6 @@
-from PySide6.QtCore import QPoint, QPointF, QEvent, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QEvent, Qt
 from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QSplitter
 
 from ltx_prompt_director.models import Segment
@@ -56,8 +57,11 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
                                 director.studio_snap, director.timeline_fit_button, studio.tools,
                                 studio.audio_options, studio.timeline_options, studio.shot_options,
                                 *director.shot_sequence_panel.navigation_buttons)
-            assert all(button.size() == preview.play.size() and not button.icon().isNull()
-                       for button in timeline_actions)
+            for button in timeline_actions:
+                assert button.size() == preview.play.size() and not button.icon().isNull(), (
+                    mode, button.accessibleName(), button.toolTip(), button.size(), preview.play.size(),
+                    button.icon().isNull(),
+                )
             if mode == 'shot_sequence':
                 assert audio.canvas.parentWidget() is shots.canvas
                 assert audio.canvas.y() == shots.source_lanes_height
@@ -113,3 +117,21 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
             preview.set_rendering(rendering)
             assert all(action.isHidden() == rendering for action in actions)
             assert not preview.play.isHidden()
+
+        director.set_project_type('minimax_references')
+        director.timeline_dock.show()
+        button = studio.timeline_options
+        for scale in (100, 150):
+            director.set_ui_text_scale(scale)
+            QTest.qWait(20)
+            menu = button.menu()
+            menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
+            QTest.qWait(20)
+            area = director.sequence_options_scroll.viewport()
+            controls = director.sequence_controls
+            for index in range(controls.count()):
+                control = controls.itemAt(index).widget()
+                if control is not None and control.isVisible():
+                    assert area.rect().contains(QRect(control.mapTo(area, QPoint()), control.size()))
+            assert director.requested_length.isVisible()
+            menu.hide()

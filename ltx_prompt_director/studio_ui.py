@@ -5,7 +5,7 @@ import re
 from importlib.resources import files
 from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QObject, QTimer, QEvent, QLocale
 from PySide6.QtGui import QColor, QPainter, QPen, QIcon, QKeySequence, QShortcut, QDoubleValidator
-from PySide6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QSizePolicy, QStyle,
     QHBoxLayout, QVBoxLayout, QScrollArea, QDialog, QFormLayout,
     QDialogButtonBox, QPlainTextEdit, QLayout, QScrollBar, QMenu, QToolButton, QLineEdit, QComboBox, QWidgetAction)
 
@@ -335,13 +335,18 @@ class StudioController(QObject):
         bar.addWidget(owner.shot_sequence_panel.navigation)
         self.audio_options = self.options_button(bar, icon('audio'), 'Conditioning audio controls', owner.audio_panel)
         settings = QWidget()
-        settings.setMinimumWidth(460)
         settings_layout = QVBoxLayout(settings)
         settings_layout.addWidget(warning)
         settings_layout.addWidget(owner.sequence_options_scroll)
         settings_layout.addWidget(owner.conditioning_guide)
+        self.timeline_settings_scroll = QScrollArea()
+        self.timeline_settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.timeline_settings_scroll.setWidgetResizable(True)
+        self.timeline_settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.timeline_settings_scroll.setWidget(settings)
         settings_icon = icon('settings', 'toolbar')
-        self.timeline_options = self.options_button(bar, settings_icon, 'Timeline and generation settings', settings)
+        self.timeline_options = self.options_button(bar, settings_icon, 'Timeline and generation settings', self.timeline_settings_scroll)
+        self.timeline_options.menu().aboutToShow.connect(self.fit_timeline_settings)
         self.shot_options = self.options_button(bar, settings_icon, 'Shot properties', owner.shot_sequence_panel.inspector)
         shot_actions = owner.shot_sequence_panel.actions_menu
         self.shot_frame_actions = (
@@ -385,6 +390,23 @@ class StudioController(QObject):
 
     def supports_conditioning_audio(self):
         return self.owner.workspace_engine != 'minimax_frames' and not self.owner.prompt_only_workspace
+
+    def fit_timeline_settings(self):
+        scroll = self.timeline_settings_scroll
+        content = scroll.widget()
+        content.ensurePolished()
+        available = self.timeline_options.screen().availableGeometry()
+        width = max(1, min(round(460 * self.scale), available.width() - 16))
+        max_height = max(1, available.height() - 16)
+        margins = content.layout().contentsMargins()
+        controls_width = width - margins.left() - margins.right()
+        self.owner.fit_sequence_options(width=controls_width)
+        height = content.sizeHint().height()
+        if height > max_height:
+            extent = scroll.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, scroll)
+            self.owner.fit_sequence_options(width=controls_width - extent)
+            height = content.sizeHint().height()
+        scroll.setFixedSize(width, min(max_height, height))
 
     def update_metrics(self, scale):
         self.scale = scale
@@ -480,7 +502,7 @@ class StudioController(QObject):
         owner.timeline_scale.setVisible(not compact)
         for label in owner.timeline_navigation.findChildren(QLabel):
             label.setVisible(not compact)
-        owner.timeline_navigation.setFixedWidth(round((32 if compact else 138) * self.scale))
+        owner.timeline_navigation.setFixedWidth(round((28 if compact else 178) * self.scale))
         self.set_sampling(self.preview._rendering)
 
     def set_sampling(self, sampling):

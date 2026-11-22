@@ -12,19 +12,22 @@ def test_download_tray_remains_below_and_right_aligned_when_window_moves(tmp_pat
     layout = QHBoxLayout(owner); layout.setAlignment(Qt.AlignmentFlag.AlignTop)
     layout.addStretch(); owner.downloads_button = QPushButton('Downloads', owner); layout.addWidget(owner.downloads_button)
     tray = DownloadTray(QSettings(str(tmp_path / 'anchor.ini'), QSettings.Format.IniFormat), owner)
-    owner.show(); tray.show()
+    owner.show()
+    assert tray.isHidden()
+    tray.show()
     try:
         for x,y,width in ((20,30,650),(90,70,650),(90,70,740),(-100,60,600)):
             owner.move(x,y); owner.resize(width,250)
             QTest.qWait(30); app.processEvents()
             edge = owner.downloads_button.mapToGlobal(QPoint(owner.downloads_button.width(), owner.downloads_button.height()))
-            assert tray.x() + tray.width() == edge.x()
-            assert tray.y() == edge.y() + 6
+            edge.setX(min(edge.x(), owner.screen().availableGeometry().right() + 1))
+            assert tray.mapToGlobal(QPoint(tray.width(), 0)) == edge + QPoint(0, 6)
+            assert owner.rect().contains(tray.geometry())
             assert tray.isVisible()
         tray.hide(); owner.move(50,50); tray.move(0,0); tray.show()
         QTest.qWait(30)
         edge = owner.downloads_button.mapToGlobal(QPoint(owner.downloads_button.width(), owner.downloads_button.height()))
-        assert tray.x() + tray.width() == edge.x() and tray.y() == edge.y() + 6
+        assert tray.mapToGlobal(QPoint(tray.width(), 0)) == edge + QPoint(0, 6)
     finally:
         tray.close(); owner.close()
 
