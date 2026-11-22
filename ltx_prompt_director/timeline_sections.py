@@ -11,7 +11,6 @@ class TimelineGrid(QWidget):
         super().__init__(parent)
         self.owner = owner
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        self.installEventFilter(owner.studio)
 
     def paintEvent(self, event):
         owner = self.owner

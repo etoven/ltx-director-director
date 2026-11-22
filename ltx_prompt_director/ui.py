@@ -79,7 +79,7 @@ from .prompt_timecodes import retime_prompt
 from .prompt_sections import document_sections
 from .segment_prompt_review import SegmentPromptReview
 from .audio_timeline import AudioTimelinePanel
-from .studio_ui import StudioController, style_card, STUDIO_STYLE, snap as studio_snap_time
+from .studio_ui import StudioController, style_card, STUDIO_STYLE, icon as studio_icon, snap as studio_snap_time
 from .audio_tracks import audio_export_records
 
 FPS = 24
@@ -1194,7 +1194,14 @@ class ProjectPreviewPanel(QWidget):
         self.condition_text.setMinimumSize(0,0)
         self.condition_text.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
         self.condition_text.hide();video_stack.addWidget(self.condition_text)
-        layout.addWidget(self.title)
+        self.preview_header = QWidget()
+        self.preview_header.setObjectName("previewActionHeader")
+        self.preview_header.setStyleSheet("#previewActionHeader QToolButton{padding:0;min-height:0}")
+        header = QHBoxLayout(self.preview_header)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(4)
+        header.addWidget(self.title, 1)
+        layout.addWidget(self.preview_header)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         layout.addWidget(self.video_surface, 1)
         seek_row = QHBoxLayout()
@@ -1211,27 +1218,22 @@ class ProjectPreviewPanel(QWidget):
         self.play = QPushButton("▶ Play")
         self.play.clicked.connect(self.toggle_playback)
         self.stop = QPushButton("■")
+        self.stop.setIcon(studio_icon('stop'))
+        self.stop.setText('')
         self.stop.setFixedWidth(28)
         self.stop.setToolTip("Stop")
         self.stop.setAccessibleName("Stop playback")
         self.stop.clicked.connect(self.stop_requested)
-        self.choose = QPushButton("＋")
+        self.choose = self.add_preview_action("new", "Add video preview")
         self.choose.setToolTip("Attach a video as this project’s preview")
-        self.choose.setAccessibleName("Add video preview")
         self.choose.clicked.connect(self.choose_requested)
-        self.export = QPushButton("Export")
+        self.export = self.add_preview_action("export-project", "Export video")
         self.export.setToolTip("Export the video shown in Video Preview")
         self.export.clicked.connect(self.export_requested)
-        self.fullscreen = QPushButton("⛶")
-        self.fullscreen.setToolTip("Fullscreen")
-        self.fullscreen.setAccessibleName("Fullscreen")
-        self.fullscreen.setFixedWidth(28)
+        self.fullscreen = self.add_preview_action("fullscreen", "Fullscreen")
         self.fullscreen.clicked.connect(self.open_fullscreen)
         controls.addWidget(self.play)
         controls.addWidget(self.stop)
-        controls.addWidget(self.choose)
-        controls.addWidget(self.export)
-        controls.addWidget(self.fullscreen)
         layout.addLayout(controls)
         self.player.positionChanged.connect(self.position_changed)
         self.player.durationChanged.connect(self.duration_changed)
@@ -1287,6 +1289,20 @@ class ProjectPreviewPanel(QWidget):
                         self.fullscreen_window.seek, self.fullscreen_window.position):
             control.hide()
         self.set_playing_controls(False)
+
+    def add_preview_action(self, icon_name, label):
+        button = QToolButton(self.preview_header)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        button.setIcon(toolbar_icon(icon_name))
+        button.setToolTip(label)
+        button.setAccessibleName(label)
+        self.preview_header.layout().addWidget(button)
+        return button
+
+    def set_export_bake(self, bake):
+        label = "Bake WebM" if bake else "Export video"
+        self.export.setToolTip(label)
+        self.export.setAccessibleName(label)
 
     def set_rendering(self,rendering):
         self._rendering=bool(rendering)
@@ -1615,7 +1631,11 @@ class ProjectPreviewPanel(QWidget):
     def set_playing_controls(self, playing):
         label = "Pause" if playing else "Play"
         symbol = "❚❚" if playing else "▶"
-        self.play.setText(symbol if self.transport_in_timeline else f"{symbol} {label}")
+        if self.transport_in_timeline:
+            self.play.setIcon(studio_icon('pause' if playing else 'play'))
+            self.play.setText('')
+        else:
+            self.play.setText(f"{symbol} {label}")
         self.play.setToolTip(label + " (Space in Timeline)")
         self.play.setAccessibleName(label)
         self.fullscreen_window.play.setText(f"{symbol} {label}")
@@ -4409,11 +4429,12 @@ class MainWindow(QMainWindow):
         self.requested_length.setDecimals(2)
         self.requested_length.setSuffix(" s")
         self.requested_length.setSpecialValueText("Auto")
+        self.requested_length.setKeyboardTracking(False)
         self.requested_length.setToolTip(
             "Target sequence length in seconds. Re-time all fits this duration; Auto keeps the current total for retiming.")
         self.requested_length.setAccessibleName("Total sequence length")
-        self.requested_length.valueChanged.connect(self.mark_dirty)
         self.requested_length.valueChanged.connect(self.render_group_settings_changed)
+        self.requested_length.valueChanged.connect(self.mark_dirty)
         language_label = QLabel("LANGUAGE")
         language_label.setObjectName("groupLabel")
         self.speaker_language = QComboBox()
@@ -4766,12 +4787,10 @@ class MainWindow(QMainWindow):
         log.output.setMaximumHeight(16777215)
         log.output.setMinimumHeight(48)
         log.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        for action in (panel.choose, panel.export, panel.fullscreen):
-            log.add_header_action(action)
+        log.layout().setStretch(1, 1)
         self.preview_log_split = QSplitter(Qt.Orientation.Vertical)
         self.preview_log_split.setObjectName('previewLogSplit')
         self.preview_log_split.setChildrenCollapsible(False)
-        self.preview_log_split.setHandleWidth(7)
         self.preview_log_split.setStyleSheet(
             'QSplitter#previewLogSplit::handle{background:#2d3642;border-top:1px solid #627287;border-bottom:1px solid #141a22}'
             'QSplitter#previewLogSplit::handle:hover{background:#526780}')
@@ -4794,8 +4813,10 @@ class MainWindow(QMainWindow):
 
     def update_preview_log_split(self, expanded):
         handle = self.preview_log_split.handle(1)
-        handle.setVisible(expanded)
+        self.preview_log_split.setHandleWidth(7 if expanded else 0)
+        handle.setEnabled(expanded)
         if expanded:
+            self.local_video_log.setMaximumHeight(16777215)
             saved = self.settings.value('window/previewLogSplit/' + self.project_type)
             if isinstance(saved, list) and len(saved) == 2:
                 sizes = [int(size) for size in saved]
@@ -4804,7 +4825,9 @@ class MainWindow(QMainWindow):
                 sizes = [max(90, height-160), 160]
             self.preview_log_split.setSizes(sizes)
         else:
-            self.preview_log_split.setSizes([self.preview_log_split.height(), self.local_video_log.minimumSizeHint().height()])
+            header_height = self.local_video_log.minimumSizeHint().height()
+            self.local_video_log.setMaximumHeight(header_height)
+            self.preview_log_split.setSizes([self.preview_log_split.height(), header_height])
 
     def save_preview_log_split(self, *_):
         if self.local_video_log.toggle.isChecked():
@@ -5296,7 +5319,7 @@ class MainWindow(QMainWindow):
         if self.render_queue_dock.isHidden():
             return
         self._queue_preview = True
-        self.project_preview_panel.export.setText("Export")
+        self.project_preview_panel.set_export_bake(False)
         self._editing_preview = False
         self._queue_preview_signature = None
         self.timeline_preview.cancel()
@@ -5940,10 +5963,13 @@ class MainWindow(QMainWindow):
             self.studio.dialogue.update_metrics(scale)
             self.audio_panel.canvas.ROW = metric(32)
         panel = self.project_preview_panel
-        for action in (panel.play, panel.stop, panel.fullscreen, panel.choose, panel.export, self.cast_preview.button, self.local_video_log.copy_button):
+        for action in (panel.play, panel.stop, self.local_video_log.copy_button):
             action.setFixedHeight(metric(28))
-        for action in (panel.fullscreen, panel.choose):
-            action.setFixedWidth(metric(28))
+        for action in (panel.choose, panel.export, panel.fullscreen, self.cast_preview.button):
+            action.setFixedSize(metric(28), metric(28))
+            action.setIconSize(QSize(metric(17), metric(17)))
+        if not self.local_video_log.toggle.isChecked():
+            self.update_preview_log_split(False)
         self.timeline_height_handle.set_scale(scale)
         self.conditioning_height_handle.set_scale(scale)
         self.project_list.setSpacing(metric(4))
@@ -6378,6 +6404,7 @@ class MainWindow(QMainWindow):
                             existing.duration=clip_length;existing.trim_start=0;existing.media_duration_frames=shot.media_duration_frames;existing.shot_trimmed=True
                     self.refresh_timeline(self.timeline.currentRow())
                 if manual:
+                    latest.pop('timelineLengthEdited', None)
                     if active and self.workspace_engine!='shot_sequence':
                         items=[item for item in self.segments if item.render_group==group]
                         length=sum(item.duration for item in items)
@@ -6507,11 +6534,10 @@ class MainWindow(QMainWindow):
         self._queue_preview_signature = None
         self._editing_preview = True
         self.project_preview_panel.set_rendering(False)
-        if self.workspace_engine == 'shot_sequence':
+        sequence = self.workspace_engine == 'shot_sequence'
+        if sequence:
             self.project_preview_panel.choose.hide()
-            self.project_preview_panel.export.setText('Bake WebM')
-        else:
-            self.project_preview_panel.export.setText('Export')
+        self.project_preview_panel.set_export_bake(sequence)
 
     def play_editing_after_sampling(self):
         if not getattr(self, '_editing_preview', False):
@@ -7728,7 +7754,11 @@ class MainWindow(QMainWindow):
 
     def preserve_timeline_scale_for_growth(self, target_total: float) -> None:
         """Keep expanded AI/manual segments visibly wider instead of squeezing Auto fit."""
-        if not self.timeline_fit_mode or target_total <= self.total_duration() + .005:
+        if target_total > self.total_duration() + .005:
+            self.keep_timeline_scale()
+
+    def keep_timeline_scale(self) -> None:
+        if not self.timeline_fit_mode:
             return
         self.timeline_fit_mode = False
         scale = max(1, round(self.pixels_per_second))
@@ -7949,20 +7979,40 @@ class MainWindow(QMainWindow):
         return float(requested or sum(s.duration for s in self.segments if s.render_group==group) or load_profile(self.settings)['video_duration'])
 
     def render_group_settings_changed(self,*_):
-        if self._loading or not (self.workspace_engine.startswith('minimax') or self.video_extensions):return
-        length=self.requested_length.value()
-        if self.video_extensions and length>15:
-            self.requested_length.blockSignals(True);self.requested_length.setValue(15);self.requested_length.blockSignals(False)
-            length=15
-        self.render_group_options.setdefault(str(self._active_render_group),{}).update(requestedLength=length)
-        if self.video_extensions and length>0:
-            items=[s for s in self.segments if s.render_group==self._active_render_group]
-            total=sum(s.duration for s in items)
-            if total:
-                for item in items:item.duration=round(item.duration*length/total,6)
-                items[-1].duration+=length-sum(s.duration for s in items)
-                self.update_timeline_layout()
-        if hasattr(self,'extension_brackets'):self.extension_brackets.update()
+        if self._loading or not self.workspace_engine.startswith('minimax'):
+            return
+        group = self._active_render_group
+        options = self.render_group_options.setdefault(str(group), {})
+        items = self.active_group_segments()
+        length = self.requested_length.value()
+        if length and items:
+            if options.get('attachedVideoOnly'):
+                clip = options.get('clip', {})
+                available = (clip.get('media_duration_frames', 0) or 0) - (clip.get('trim_start', 0) or 0)
+                maximum = available / FPS if available > 0 else clip.get('duration')
+            else:
+                maximum = sequence_limit(self.render_group_definition(group))
+            minimum = MIN_DURATION * len(items)
+            length = max(minimum, min(maximum, length) if maximum else length)
+            length = round(length, self.requested_length.decimals())
+            if length != self.requested_length.value():
+                previous = self.requested_length.blockSignals(True)
+                self.requested_length.setValue(length)
+                self.requested_length.blockSignals(previous)
+            total = sum(item.duration for item in items)
+            if abs(length - total) > 1e-6:
+                self.keep_timeline_scale()
+                available = total - minimum
+                remaining = length - minimum
+                for item in items:
+                    share = (item.duration - MIN_DURATION) / available if available > 0 else 1 / len(items)
+                    item.duration = MIN_DURATION + share * remaining
+            elif abs(length - float(options.get('clip', {}).get('duration') or length)) > 1e-6:
+                self.keep_timeline_scale()
+            options['timelineLengthEdited'] = True
+        options['requestedLength'] = length
+        self.update_timeline_layout()
+        self.sync_selected_duration_control()
 
     def capture_render_group(self):
         self.store_minimax_draft()

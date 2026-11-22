@@ -23,6 +23,7 @@ from .shot_timeline import ShotTimeline
 from .shot_preview_cache import PreviewCache, make_plan, source_identity
 from .audio_scrub import AudioScrubber
 from .responsive_layout import ControlRow
+from .studio_ui import icon as timeline_icon
 
 
 def render_shots(shots,options,output=None,preview=False,cancel=None,progress=None):
@@ -146,13 +147,16 @@ class ShotSequencePanel(QWidget):
         buttons.setSpacing(4)
         buttons.setContentsMargins(0, 0, 0, 0)
         overflow = QToolButton()
-        overflow.setText('⋯')
+        overflow.setIcon(timeline_icon('more'))
         overflow.setFixedSize(28, 28)
         overflow.setToolTip('Shot actions')
+        overflow.setAccessibleName('Shot actions')
         overflow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(overflow)
+        self.actions_menu = menu
         overflow.setMenu(menu)
         self.timeline_buttons=[]
+        self.zoom_menu_actions = []
         actions=[('Add shots…','add',self.choose,'Import completed movie files'),
                  ('Collection previews…','collection',self.add_collection_movies,'Add saved rendered previews from other projects in this collection'),
                  ('Source project…','collection',owner.open_combined_source,'Open this shot’s original prompts, workflow and reference images'),
@@ -173,12 +177,15 @@ class ShotSequencePanel(QWidget):
                 button.setText('')
                 button.setFixedWidth(28)
                 buttons.addWidget(button)
+                if icon != 'fit':
+                    self.zoom_menu_actions.append((button, menu.addAction(button.icon(), hint, action)))
             else:
                 button.setParent(left)
                 button.hide()
                 if icon not in {'add'} and title != 'Collection previews…':
                     menu.addAction(button.icon(), title, button.click)
         buttons.addWidget(overflow)
+        self.navigation_buttons = [buttons.itemAt(index).widget() for index in range(buttons.count())]
         self.navigation = QWidget(self)
         self.navigation.setLayout(buttons)
         self.navigation.setFixedHeight(28)
@@ -744,7 +751,7 @@ class ShotSequencePanel(QWidget):
                                       min(self._pending_position,max(0,round(frames/24*1000)-1)),
                                       autoplay=self._desired_playing)
         self.playback_panel.export.setEnabled(not self._baking)
-        self.playback_panel.export.setText("Bake WebM" if self.owner.workspace_engine == "shot_sequence" else "Export")
+        self.playback_panel.set_export_bake(self.owner.workspace_engine == "shot_sequence")
 
     def restore_full_clips(self):
         if not self.sequence_shots:return

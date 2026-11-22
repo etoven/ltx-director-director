@@ -68,7 +68,8 @@ class GroupedSequence(QObject):
             clip=copy.deepcopy(options.get('clip') or o.video_render_cache.get(str(group),{}).get('result',{}))
             path=clip.get('path','')
             if clip and 'clip' not in options:options['clip']=clip
-            duration=float(clip.get('duration') or o.render_group_duration(group))
+            authored = sum(segment.duration for segment in segments)
+            duration = authored if options.get('timelineLengthEdited') else float(clip.get('duration') or o.render_group_duration(group))
             shot=Segment(f'Group {list(o.render_groups()).index(group)+1}',path,clip.get('preview_path',''),
                 'video' if path else 'text','start','',duration,
                 media_duration_frames=clip.get('media_duration_frames') or max(1,round((clip.get('source_duration') or duration)*24)),
@@ -146,6 +147,7 @@ class GroupedSequence(QObject):
                 for raw in rows:raw['duration']=float(raw['duration'])*shot.duration/total
                 rows[-1]['duration']+=shot.duration-sum(raw['duration'] for raw in rows)
             options['requestedLength']=shot.duration
+            options.pop('timelineLengthEdited', None)
             options.get('context',{}).setdefault('directionOptions',{})['requestedLength']=shot.duration
             rebuilt.extend(rows);previous=shot
         self.data['authoring']=rebuilt
@@ -158,7 +160,8 @@ class GroupedSequence(QObject):
         for index,group in enumerate(groups):
             positions=[i for i,s in enumerate(o.segments) if s.render_group==group]
             total=sum(values[i] for i in positions)
-            length=float(o.render_group_options.get(str(group),{}).get('clip',{}).get('duration') or total)
+            options = o.render_group_options.get(str(group), {})
+            length = total if options.get('timelineLengthEdited') else float(options.get('clip', {}).get('duration') or total)
             if total:
                 for i in positions:values[i]*=length/total
             amount=o.extension_transition(groups[index+1])['overlap'] if index+1<len(groups) else 0

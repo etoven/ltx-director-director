@@ -5,12 +5,12 @@ import re
 from importlib.resources import files
 from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QObject, QTimer, QEvent, QLocale
 from PySide6.QtGui import QColor, QPainter, QPen, QIcon, QKeySequence, QShortcut, QDoubleValidator
-from PySide6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QSizePolicy,
     QHBoxLayout, QVBoxLayout, QScrollArea, QDialog, QFormLayout,
     QDialogButtonBox, QPlainTextEdit, QLayout, QScrollBar, QMenu, QToolButton, QLineEdit, QComboBox, QWidgetAction)
 
-def icon(name):
-    return QIcon(str(files('ltx_prompt_director').joinpath(f'assets/studio-{name}.svg')))
+def icon(name, family='studio'):
+    return QIcon(str(files('ltx_prompt_director').joinpath(f'assets/{family}-{name}.svg')))
 
 
 def dialogue_span(prompt):
@@ -54,13 +54,14 @@ QMainWindow,#directorWorkspace{background:#131517;color:#d7dce8}
 #studioScroll{background:#131517;border:0}
 #studioTransport{background:#1c1d25;border-bottom:1px solid #30313d}
 #studioTransport QLabel{background:transparent;color:#8190ad}
-#studioTransport QPushButton{min-height:22px}
+#studioTransport QToolButton,#studioTransport QPushButton{padding:0;min-height:0}
+#studioTransport QToolButton::menu-indicator{image:none}
 #studioTransport QSlider::groove:horizontal{height:3px;background:#d1d5db;border:0;border-radius:1px}
 #studioTransport QSlider::sub-page:horizontal{background:#6366f1;border:0;border-radius:1px}
 #studioTransport QSlider::handle:horizontal{width:12px;margin:-5px 0;background:#6366f1;border:0;border-radius:6px}
 #studioPlay{background:#5546e8;color:white;border:0;border-radius:14px;min-width:26px;min-height:26px;padding:0}
 #studioTransportButton{background:transparent;border:0;color:#96a8c4;min-width:20px;padding:0}
-#studioSnap{background:#181a20;border:1px solid #343544;color:#a5b4fc;padding:2px 8px}
+#studioSnap{background:#181a20;border:1px solid #343544;color:#a5b4fc}
 #studioSnap:checked{background:#24233e;color:#b8c2ff;border-color:#635bf2}
 #studioActionRail{background:#1c1e26;border-left:1px solid #303444}
 #studioActionButton{background:#102a3b;border:1px solid #0ea5e9;color:#7dd3fc;border-radius:5px;padding:0;font-weight:bold}
@@ -247,7 +248,8 @@ class StudioController(QObject):
         shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(self.preview.play.click)
         bar.addStretch()
-        owner.studio_snap=QPushButton('Snap: On');owner.studio_snap.setObjectName('studioSnap');owner.studio_snap.setIcon(icon('snap'));owner.studio_snap.setCheckable(True)
+        owner.studio_snap=QToolButton();owner.studio_snap.setObjectName('studioSnap');owner.studio_snap.setIcon(icon('snap'));owner.studio_snap.setCheckable(True)
+        owner.studio_snap.setAccessibleName('Timeline snapping')
         owner.studio_snap.setChecked(owner.settings.value('timeline_snap',True,bool));owner.studio_snap.toggled.connect(self.set_snap);self.set_snap(owner.studio_snap.isChecked());bar.addWidget(owner.studio_snap)
         owner.ruler.snapper=lambda value:snap(owner,value)
         # Move the existing, tested zoom and fit controls into the transport row.
@@ -261,7 +263,9 @@ class StudioController(QObject):
         timeline_layout.insertWidget(0,header);header.hide()
         self.dialogue=DialoguePanel(owner)
         self.add = QToolButton()
-        self.add.setText('＋ Add')
+        self.add.setIcon(icon('add', 'shot'))
+        self.add.setAccessibleName('Add to timeline')
+        self.add.setToolTip('Add to timeline')
         self.add.setFixedHeight(28)
         self.add.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.add_menu = QMenu(self.add)
@@ -319,24 +323,31 @@ class StudioController(QObject):
         track_row.removeWidget(owner.add_tile_wrap)
         owner.add_tile_wrap.hide()
         self.tools = QToolButton()
-        self.tools.setText('⋯')
+        self.tools.setIcon(icon('more'))
         self.tools.setFixedSize(28, 28)
         self.tools.setToolTip('More timeline actions')
+        self.tools.setAccessibleName('More timeline actions')
         self.tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.tools_menu = QMenu(self.tools)
         self.tools_menu.aboutToShow.connect(self.populate_tools_menu)
         self.tools.setMenu(self.tools_menu)
         bar.addWidget(self.tools)
         bar.addWidget(owner.shot_sequence_panel.navigation)
-        self.audio_options = self.options_button(bar, 'Audio', 'Conditioning audio controls', owner.audio_panel)
+        self.audio_options = self.options_button(bar, icon('audio'), 'Conditioning audio controls', owner.audio_panel)
         settings = QWidget()
         settings.setMinimumWidth(460)
         settings_layout = QVBoxLayout(settings)
         settings_layout.addWidget(warning)
         settings_layout.addWidget(owner.sequence_options_scroll)
         settings_layout.addWidget(owner.conditioning_guide)
-        self.timeline_options = self.options_button(bar, '⚙', 'Timeline and generation settings', settings)
-        self.shot_options = self.options_button(bar, '⚙', 'Shot properties', owner.shot_sequence_panel.inspector)
+        settings_icon = icon('settings', 'toolbar')
+        self.timeline_options = self.options_button(bar, settings_icon, 'Timeline and generation settings', settings)
+        self.shot_options = self.options_button(bar, settings_icon, 'Shot properties', owner.shot_sequence_panel.inspector)
+        shot_actions = owner.shot_sequence_panel.actions_menu
+        self.shot_frame_actions = (
+            shot_actions.addAction(icon('previous'), 'Previous frame', lambda: self.step_frame(-1)),
+            shot_actions.addAction(icon('next'), 'Next frame', lambda: self.step_frame(1)),
+        )
         owner.main_track_label.setFixedWidth(80)
         owner.main_track_label.setMinimumWidth(80)
         owner.main_track_label.setMaximumWidth(80)
@@ -353,17 +364,14 @@ class StudioController(QObject):
         from .timeline_sections import TimelineSections
         owner.timeline_sections=TimelineSections(owner,outer,workspace,stack,stack_layout)
         self.transport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.transport.installEventFilter(self)
-        shots = owner.shot_sequence_panel.shots
-        for surface in (owner.timeline.viewport(), owner.ruler, owner.extension_brackets, self.dialogue,
-                        owner.audio_panel.canvas, shots.viewport(), shots.canvas):
-            surface.installEventFilter(self)
+        self.pan_start = None
+        QApplication.instance().installEventFilter(self)
         self.update_metrics(owner.settings.value('ui_text_scale', 100, int) / 100)
         self.refresh()
 
-    def options_button(self, toolbar, label, description, content):
+    def options_button(self, toolbar, action_icon, description, content):
         button = QToolButton()
-        button.setText(label)
+        button.setIcon(action_icon)
         button.setAccessibleName(description)
         button.setToolTip(description)
         button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -382,36 +390,72 @@ class StudioController(QObject):
         self.scale = scale
         size = round(28 * scale)
         self.transport.setFixedHeight(round(38 * scale))
-        for button in (*self.frame_buttons, self.preview.play, self.preview.stop, self.tools):
+        shots = self.owner.shot_sequence_panel
+        shots.navigation.setFixedHeight(size)
+        shots.navigation.layout().setSpacing(round(4 * scale))
+        for button in (*self.frame_buttons, self.preview.play, self.preview.stop, self.add, self.tools,
+                       self.audio_options, self.timeline_options, self.shot_options,
+                       self.owner.studio_snap, self.owner.timeline_fit_button, *shots.navigation_buttons):
             button.setFixedSize(size, size)
-            button.setIconSize(QSize(round(14 * scale), round(14 * scale)))
-        self.add.setFixedHeight(size)
-        for button in (self.audio_options, self.timeline_options, self.shot_options):
-            button.setFixedHeight(size)
-        for button in (self.timeline_options, self.shot_options):
-            button.setFixedWidth(size)
-        self.owner.studio_snap.setFixedHeight(size)
+            button.setIconSize(QSize(round(17 * scale), round(17 * scale)))
         self.time.setFixedSize(round(79 * scale), size)
-        self.owner.timeline_fit_button.setFixedSize(size, size)
         self.fit_toolbar()
 
     def eventFilter(self, widget, event):
-        if widget is self.transport and event.type() == QEvent.Type.Resize:
+        kind = event.type()
+        if widget is self.transport and kind == QEvent.Type.Resize:
             self.fit_toolbar()
-        if event.type() == QEvent.Type.Wheel and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            delta = event.angleDelta().y() or event.pixelDelta().y()
-            if delta:
-                self.zoom_at(widget.mapToGlobal(event.position().toPoint()), 1.25 ** (delta / 120))
-                event.accept()
-                return True
+        if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease):
+            return self.pan_timeline(widget, event)
+        if kind != QEvent.Type.Wheel or not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return False
+        dock = self.owner.timeline_dock
+        if not isinstance(widget, QWidget) or (widget is not dock and not dock.isAncestorOf(widget)):
+            return False
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if delta:
+            self.zoom_at(event.globalPosition().toPoint(), 1.25 ** (delta / 120))
+            event.accept()
+            return True
         return False
+
+    def pan_timeline(self, widget, event):
+        kind = event.type()
+        middle = Qt.MouseButton.MiddleButton
+        if self.pan_start is not None:
+            if kind == QEvent.Type.MouseButtonRelease and event.button() == middle:
+                self.pan_start = None
+                return True
+            if kind == QEvent.Type.MouseMove:
+                if not event.buttons() & middle:
+                    self.pan_start = None
+                    return False
+                origin, horizontal, vertical, left, top = self.pan_start
+                delta = event.globalPosition().toPoint() - origin
+                horizontal.setValue(left - delta.x())
+                vertical.setValue(top - delta.y())
+                return True
+        if kind != QEvent.Type.MouseButtonPress or event.button() != middle or not isinstance(widget, QWidget):
+            return False
+        owner = self.owner
+        if owner.workspace_engine == 'shot_sequence':
+            timeline = lanes = owner.shot_sequence_panel.shots
+        else:
+            timeline, lanes = owner.timeline, owner.timeline_sections.viewport
+        if widget not in (owner.ruler, lanes) and not lanes.isAncestorOf(widget):
+            return False
+        horizontal, vertical = timeline.horizontalScrollBar(), lanes.verticalScrollBar()
+        self.pan_start = (event.globalPosition().toPoint(), horizontal, vertical,
+                          horizontal.value(), vertical.value())
+        return True
 
     def zoom_at(self, pointer, factor):
         o = self.owner
         sequence = o.workspace_engine == 'shot_sequence'
         timeline = o.shot_sequence_panel.shots if sequence else o.timeline
         viewport = timeline.viewport()
-        x = viewport.mapFromGlobal(pointer).x() - (timeline.LEFT if sequence else 0)
+        gutter = timeline.LEFT if sequence else 0
+        x = max(0, min(viewport.width() - gutter, viewport.mapFromGlobal(pointer).x() - gutter))
         bar = timeline.horizontalScrollBar()
         scale = timeline.scale if sequence else o.pixels_per_second
         time = max(0, (bar.value() + x) / max(.1, scale))
@@ -422,12 +466,21 @@ class StudioController(QObject):
     def fit_toolbar(self):
         compact = self.transport.width() < round(550 * self.scale)
         owner = self.owner
-        owner.studio_snap.setText('' if compact else ('Snap: On' if owner.studio_snap.isChecked() else 'Snap: Off'))
+        narrow = self.transport.width() < round(430 * self.scale)
+        self.transport.layout().setSpacing(round((3 if narrow else 6) * self.scale))
+        self.time.setFixedWidth(round((57 if narrow else 79) * self.scale))
+        for button in self.frame_buttons:
+            button.setVisible(not narrow)
+        for action in self.shot_frame_actions:
+            action.setVisible(narrow)
+        for button, action in owner.shot_sequence_panel.zoom_menu_actions:
+            button.setVisible(not narrow)
+            action.setVisible(narrow)
         owner.studio_snap.setToolTip('Timeline snapping · ' + ('On' if owner.studio_snap.isChecked() else 'Off'))
         owner.timeline_scale.setVisible(not compact)
         for label in owner.timeline_navigation.findChildren(QLabel):
             label.setVisible(not compact)
-        owner.timeline_navigation.setFixedWidth(round((38 if compact else 138) * self.scale))
+        owner.timeline_navigation.setFixedWidth(round((32 if compact else 138) * self.scale))
         self.set_sampling(self.preview._rendering)
 
     def set_sampling(self, sampling):

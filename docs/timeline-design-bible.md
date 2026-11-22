@@ -14,10 +14,12 @@ Director uses one NLA editor in every timeline workspace. The workspace decides 
 
 MiniMax Keyframes keeps the same group brackets, cue pills, time grid, and playhead as MiniMax References. Its audio limitation and the conditioning image guide are available in Timeline settings. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
 
+Changing Total Clip Length in a MiniMax workspace resizes the active group at the current zoom. Keep other groups at the same scale. Use Fit to see the whole sequence again.
+
 ## Timeline conventions
 
-- Put Add at the left of the toolbar. Group Snap, zoom, Fit, and overflow on the right. Use overflow or a strip context menu for less frequent commands.
-- Use one time ruler, horizontal scroll position, zoom scale, and gold playhead across the lane stack. Ctrl+wheel zooms around the pointer in timeline workspaces. A lane added later uses the same time-to-pixel mapping. Scroll the lane area when it cannot fit.
+- Put Add at the left of the toolbar. Group Snap, zoom, Fit, and overflow on the right. Use 28 px square icon buttons with tooltips. On narrow docks, put frame stepping and zoom actions in overflow.
+- Use one time ruler, horizontal scroll position, zoom scale, and gold playhead across the lane stack. Ctrl+wheel zooms around the pointer throughout the Timeline dock, including over clip cards and track controls. Middle-drag pans the NLA without moving the playhead. A lane added later uses the same time-to-pixel mapping.
 - Put dialogue, subtitle, and conditioning audio strips on the same lane grid. Use rounded pills, elide text at narrow widths, and retain accessible labels or tooltips for icon controls.
 - Start with 28 logical pixels for toolbar buttons, 32 for cue and audio lanes, and 56 for completed-shot thumbnail lanes at 100% scale. Prompt cards retain their inline editing controls within a fixed-height lane.
 - Top-align lanes, properties, and preview content. Open timeline settings and shot properties from the toolbar. Continue the time grid and playhead below the last lane to fill the usable dock height. Keep lane heights fixed at a given UI scale and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
@@ -38,7 +40,7 @@ While the Shot Sequence cache builds, show a placeholder when the playhead reque
 
 A playable cast uses receiver playback and time as the transport state. Live sampling uses the existing cast canvas. Keep the local monitoring audio silent during receiver playback.
 
-Place Video Preview actions on the Copy output row. Use the vertical divider to resize the preview and expanded verbose output. Keep this divider outside the NLA editor.
+Place Add video, Export, Fullscreen, and Cast beside the Video Preview source title. Use the same 28 px icon buttons as the timeline toolbar. Put Verbose and Copy output at the top of the log pane and let the text fill the space below. Use the vertical divider to resize the preview and expanded log.
 
 ## Review checklist
 

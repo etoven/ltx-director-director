@@ -1,9 +1,32 @@
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, QPointF, QEvent, Qt
+from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import QSplitter
 
 from ltx_prompt_director.models import Segment
 from ltx_prompt_director.workspaces import FACTORY_IDS
 from test_video_extension_ui import APP, window
+
+
+def ctrl_wheel(widget):
+    point = widget.rect().center()
+    event = QWheelEvent(QPointF(point), QPointF(widget.mapToGlobal(point)),
+                        QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    APP.sendEvent(widget, event)
+
+
+def middle_drag(widget):
+    start = widget.rect().center()
+    end = start - QPoint(100, 0)
+    middle = Qt.MouseButton.MiddleButton
+    for kind, point, button, buttons in (
+        (QEvent.Type.MouseButtonPress, start, middle, middle),
+        (QEvent.Type.MouseMove, end, Qt.MouseButton.NoButton, middle),
+        (QEvent.Type.MouseButtonRelease, end, middle, Qt.MouseButton.NoButton),
+    ):
+        event = QMouseEvent(kind, QPointF(point), QPointF(widget.mapToGlobal(point)),
+                            button, buttons, Qt.KeyboardModifier.NoModifier)
+        APP.sendEvent(widget, event)
 
 
 def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
@@ -16,7 +39,7 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
         shots = director.shot_sequence_panel.shots
         for mode in sorted(FACTORY_IDS):
             director.set_project_type(mode)
-            director.segments = [Segment('Opening', '', '', 'text', 'text', 'Hold at the ridge.', 4)]
+            director.segments = [Segment('Opening', '', '', 'text', 'text', 'Hold at the ridge.', 45)]
             director.refresh_timeline(0)
             APP.processEvents()
             assert not sections.frame.findChildren(QSplitter)
@@ -26,13 +49,23 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
             assert studio.transport.isAncestorOf(preview.play)
             assert studio.transport.isAncestorOf(preview.stop)
             assert preview.seek.isHidden()
-            assert preview.isAncestorOf(preview.export)
-            assert preview.isAncestorOf(preview.fullscreen)
+            actions = (preview.choose, preview.export, preview.fullscreen, director.cast_preview.button)
+            assert all(preview.preview_header.isAncestorOf(action) and not action.icon().isNull()
+                       for action in actions)
+            timeline_actions = (studio.add, *studio.frame_buttons, preview.play, preview.stop,
+                                director.studio_snap, director.timeline_fit_button, studio.tools,
+                                studio.audio_options, studio.timeline_options, studio.shot_options,
+                                *director.shot_sequence_panel.navigation_buttons)
+            assert all(button.size() == preview.play.size() and not button.icon().isNull()
+                       for button in timeline_actions)
             if mode == 'shot_sequence':
                 assert audio.canvas.parentWidget() is shots.canvas
                 assert audio.canvas.y() == shots.source_lanes_height
                 assert director.ruler.isHidden() and director.ruler_spacer.isHidden()
                 assert director.shot_sequence_panel.preview is director.project_preview_panel
+                scale = shots.scale
+                ctrl_wheel(shots.canvas)
+                assert shots.scale > scale
             elif director.prompt_only_workspace:
                 assert director.timeline_dock.isHidden()
             else:
@@ -40,8 +73,43 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
                 assert audio.scroll.parentWidget() is sections.tracks
                 assert studio.dialogue.y() == director.timeline_shell.height()
                 assert not director.ruler.isHidden()
+                director.timeline_scale.setValue(40)
+                card = director.timeline.itemWidget(director.timeline.item(0))
+                ctrl_wheel(card.preview)
+                assert director.pixels_per_second > 40
+                scale = director.pixels_per_second
+                ctrl_wheel(sections.viewport.viewport())
+                assert director.pixels_per_second > scale
+                scroll = director.timeline.horizontalScrollBar()
+                scroll.setValue(0)
+                playhead = director.ruler.playhead
+                middle_drag(card.preview)
+                assert scroll.value() == 100 and director.ruler.playhead == playhead
+                assert director.timeline_bottom_scroll.value() == scroll.value()
+                scale = director.pixels_per_second
+                ctrl_wheel(preview.title)
+                assert director.pixels_per_second == scale
                 if not audio.scroll.isHidden():
                     assert audio.scroll.y() == studio.dialogue.y() + studio.dialogue.height()
                     origin = director.timeline.viewport().mapTo(director.editor_root, QPoint()).x()
                     audio_origin = audio.scroll.viewport().mapTo(director.editor_root, QPoint()).x()
                     assert abs(origin - audio_origin - audio.left) <= 1
+
+        director.project_preview_dock.show()
+        director.project_preview_dock.raise_()
+        log = director.local_video_log
+        log.toggle.setChecked(True)
+        APP.processEvents()
+        assert director.preview_log_split.handle(1).isVisible()
+        assert log.toggle.y() < log.output.y()
+        assert log.output.geometry().bottom() == log.height() - 1
+        assert log.isAncestorOf(log.copy_button)
+        log.toggle.setChecked(False)
+        APP.processEvents()
+        assert not director.preview_log_split.handle(1).isEnabled()
+        assert director.preview_log_split.handleWidth() == 0
+        assert log.height() == log.minimumSizeHint().height()
+        for rendering in (True, False):
+            preview.set_rendering(rendering)
+            assert all(action.isHidden() == rendering for action in actions)
+            assert not preview.play.isHidden()

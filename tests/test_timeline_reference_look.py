@@ -57,3 +57,49 @@ def test_reference_look_preserves_current_timeline_controls(tmp_path):
             w.timeline_dock.widget().grab().save(str(tmp_path/'reference-keyframes.png'))
         finally:
             w.grouped_sequence.timer.stop();w.shot_sequence_panel.deactivate();w.render_queue.shutdown();w.close()
+
+
+def test_group_length_resizes_authoring_cards_at_fixed_zoom(tmp_path):
+    settings = QSettings(str(tmp_path/'group-length.ini'), QSettings.Format.IniFormat)
+    with (patch('ltx_prompt_director.ui.QSettings', return_value=settings),
+          patch.object(MainWindow, 'restore_startup_workspace'), patch.object(GroupedSequence, 'changed')):
+        w = MainWindow()
+        w._close_saves_queued = True
+        try:
+            w.resize(1250, 800)
+            w.show()
+            for mode in ('minimax_references', 'minimax_frames'):
+                w.set_project_type(mode)
+                w.requested_length.setValue(0)
+                w._active_render_group = 0
+                w.render_group_options = {}
+                w.segments = [Segment('First', '', '', 'text', 'text', 'First group.', 4, subtitle='Keep this cue.')]
+                w.refresh_timeline()
+                w.requested_length.setValue(6)
+                assert w.segments[0].duration == 6
+                w.add_video_extension()
+                assert len(w.segments) == 2
+                original_clip = {'path': 'existing-render.mp4', 'duration': 6, 'trim_start': 0}
+                w.render_group_options['1']['clip'] = original_clip.copy()
+                w.autofit_timeline()
+                APP.processEvents()
+                scale = w.pixels_per_second
+                spans_before = w.extension_brackets.spans()
+                w.requested_length.setValue(11)
+                spans_after = w.extension_brackets.spans()
+                assert w.pixels_per_second == scale
+                assert not w.timeline_fit_mode
+                assert spans_after[0] == spans_before[0]
+                assert spans_after[1][2] > spans_before[1][2]
+                assert w.segments[0].subtitle == 'Keep this cue.'
+                assert w.segments[1].duration == 11
+                assert w.render_group_options['1']['clip'] == original_clip
+                assert w.grouped_sequence.project_shots()[1].duration == 11
+                w.requested_length.setValue(8)
+                assert w.extension_brackets.spans()[1][2] < spans_after[1][2]
+                assert w.project_payload(False)['renderGroupOptions']['1']['requestedLength'] == 8
+        finally:
+            w.grouped_sequence.timer.stop()
+            w.shot_sequence_panel.deactivate()
+            w.render_queue.shutdown()
+            w.close()
