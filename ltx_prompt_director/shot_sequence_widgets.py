@@ -630,6 +630,8 @@ class ShotSequencePanel(QWidget):
         self.preview.condition_text.hide()
         self.preview.empty.setText('Caching preview…')
         self.preview.empty.show()
+        if self.preview.fullscreen_window.isVisible():
+            self.preview.fullscreen_window.show_still(text=self.preview.empty.text())
         audio = self.owner.audio_panel.transport
         if self._desired_playing and not audio.timer.isActive():
             audio.position = self._pending_position

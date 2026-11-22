@@ -43,6 +43,8 @@ A playable cast uses receiver playback and time as the transport state. Live sam
 
 Place Add video, Export, Fullscreen, and Cast beside the Video Preview source title. Use the same 28 px icon buttons as the timeline toolbar. Put Verbose and Copy output at the top of the log pane and let the text fill the space below. Use the vertical divider to resize the preview and expanded log.
 
+Fullscreen presents the active video with an edge-to-edge seek bar above the transport. Place Play/Pause, Stop, and timecode on the left and Cast and Exit Fullscreen on the right. Fullscreen and the NLA use the same playback state. Space toggles playback, arrow keys seek five seconds, and Esc exits fullscreen.
+
 ## Review checklist
 
 Open each stock workspace with representative content. Check lane order, horizontal alignment and scrolling, action placement, hidden controls, and top alignment at normal and narrow sizes. Switch between workspaces while maximized, then reopen with the same settings and verify saved dock sizes. Open a completed render, switch to a sampling preview, and seek the timeline to return. Capture the running app for review.

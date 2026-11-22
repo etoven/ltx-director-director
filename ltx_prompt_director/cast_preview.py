@@ -126,6 +126,8 @@ class CastPreviewController(QObject):
         preview = owner.project_preview_panel
         self.button = preview.add_preview_action('cast', 'Cast')
         self.button.setObjectName('castPreview')
+        self.fullscreen_button = preview.fullscreen_window.cast
+        self.fullscreen_button.show()
         self.cast_icon = self.button.icon()
         self.connected_icon = QIcon(str(files('ltx_prompt_director').joinpath('assets/toolbar-cast-connected.svg')))
         self.update_cast_button()
@@ -133,7 +135,9 @@ class CastPreviewController(QObject):
         self.restore_mute = None
         self.media_url = None
         self.commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix='director-cast')
-        self.button.clicked.connect(self.menu);self.device_found.connect(self.found)
+        self.button.clicked.connect(lambda: self.menu(self.button))
+        self.fullscreen_button.clicked.connect(lambda: self.menu(self.fullscreen_button))
+        self.device_found.connect(self.found)
         self.status.connect(lambda message:owner.statusBar().showMessage(message,8000))
         self.timer=QTimer(self);self.timer.setInterval(1000//24);self.timer.timeout.connect(self.update)
         self.server_ready.connect(self._accept_server);self.connection_done.connect(self._connection_done)
@@ -158,23 +162,24 @@ class CastPreviewController(QObject):
     def update_cast_button(self):
         if self.device:
             label = 'Casting to ' + self.device.name
-            self.button.setIcon(self.connected_icon)
-            self.button.setToolTip(label)
-            self.button.setAccessibleName(label)
+            icon, tooltip = self.connected_icon, label
         else:
-            self.button.setIcon(self.cast_icon)
-            self.button.setToolTip(f'Cast video or Flux previews · {len(self.devices)} device(s) available')
-            self.button.setAccessibleName('Cast')
+            label, icon = 'Cast', self.cast_icon
+            tooltip = f'Cast video or Flux previews · {len(self.devices)} device(s) available'
+        for button in (self.button, self.fullscreen_button):
+            button.setIcon(icon)
+            button.setToolTip(tooltip)
+            button.setAccessibleName(label)
 
-    def menu(self):
-        menu=QMenu(self.button)
+    def menu(self, anchor):
+        menu=QMenu(anchor)
         if not self.devices:menu.addAction('Searching for Chromecast devices…').setEnabled(False)
         for key,device in sorted(self.devices.items(),key=lambda pair:pair[1].name):
             target=menu.addMenu(device.name)
             target.addAction('Watch Video Preview',lambda checked=False,k=key:self.start(k,'video'))
             target.addAction('Watch Flux image preview',lambda checked=False,k=key:self.start(k,'image'))
         if self.device:menu.addAction('Stop casting',self.stop)
-        menu.exec(self.button.mapToGlobal(self.button.rect().bottomLeft()))
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
 
     def start(self,key,source='video'):
         continuous = self.device is self.devices[key] and self.signature == ('live',)
@@ -223,7 +228,7 @@ class CastPreviewController(QObject):
             panel.duration_changed(duration)
         position = round(max(0, status.adjusted_current_time) * 1000)
         playing = status.player_state == 'PLAYING'
-        panel.position_changed(self.owner.cast_display_position(position))
+        panel.position_changed(position)
         panel.playback_changed(QMediaPlayer.PlaybackState.PlayingState if playing else QMediaPlayer.PlaybackState.PausedState)
         self.owner.sync_cast_playhead(position)
 

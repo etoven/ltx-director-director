@@ -45,11 +45,15 @@ def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
                 for packet in stream.encode():output.mux(packet)
             panel=w.project_preview_panel;panel.set_project('Fixture clip',str(video))
             image=QImage(128,96,QImage.Format.Format_RGB888);image.fill(QColor('#20a050'));panel.current_frame=image
-            # Click the actual Cast button and choose its Video Preview action.
+            wait_for(panel.fullscreen.isEnabled)
+            panel.fullscreen.click()
+            fullscreen = panel.fullscreen_window
+            assert fullscreen.isVisible() and fullscreen.seek.isVisible()
+            # Click the actual fullscreen Cast button and choose its Video Preview action.
             def choose():
                 popup=APP.activePopupWidget();assert isinstance(popup,QMenu)
                 action=popup.actions()[0].menu().actions()[0];action.trigger();popup.close()
-            QTimer.singleShot(60,choose);cast.button.click()
+            QTimer.singleShot(60,choose);fullscreen.cast.click()
             wait_for(lambda:len(calls)==1)
             url,mime=calls[0][0];assert mime=='video/mp4' and calls[0][1]['stream_type']=='BUFFERED'
             request=urllib.request.Request(url,headers={'Range':'bytes=0-63'})
@@ -61,14 +65,17 @@ def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
             assert panel.audio.isMuted()
             cast.sync_receiver(panel)
             assert panel.seek.value() == 400
-            assert cast.command('toggle')
-            assert cast.command('seek', .6)
-            assert cast.command('stop')
+            assert fullscreen.seek.value() == 400
+            assert fullscreen.cast.accessibleName() == 'Casting to Living Room TV'
+            fullscreen.play.click()
+            fullscreen.seek.seek_requested.emit(600)
+            fullscreen.stop.click()
             wait_for(lambda:len(commands)==5)
             assert commands == ['play', ('seek', .6), 'pause', ('seek', 0), 'pause']
             # Live sampling switches the same receiver to a streaming endpoint.
             job=RenderJob('Live MiniMax','', 'network','MiniMax H3','Video',state='Rendering',percent=37,eta_seconds=125)
             w.render_queue.jobs.append(job);panel.set_rendering(True);cast.update()
+            assert fullscreen.isHidden()
             wait_for(lambda:len(canvases)==1)
             page=canvases[0]
             with urllib.request.urlopen(page,timeout=3) as response:

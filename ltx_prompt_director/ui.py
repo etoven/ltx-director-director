@@ -27,7 +27,7 @@ from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QCursor, QIcon,
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QAbstractItemView, QAbstractSlider, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QColorDialog, QDateTimeEdit, QDockWidget, QGraphicsOpacityEffect, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
     QListWidget, QListWidgetItem, QSplitter, QStackedLayout, QStackedWidget, QTabBar, QTabWidget, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QProgressBar, QPlainTextEdit, QStatusBar, QStyle, QStyledItemDelegate, QStyleOptionSlider, QStyleOptionViewItem, QTextEdit, QToolBar, QToolButton, QToolTip, QVBoxLayout, QWidget, QWidgetAction,
@@ -1077,9 +1077,9 @@ class ProjectFilesPanel(QWidget):
 
 
 class FullscreenVideoDialog(QDialog):
-    def __init__(self, player: QMediaPlayer, parent=None):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.player = player
+        self.setObjectName("fullscreenPlayer")
         self.setWindowTitle("Project Video Preview")
         self.setModal(False)
         layout = QVBoxLayout(self)
@@ -1087,45 +1087,117 @@ class FullscreenVideoDialog(QDialog):
         layout.setSpacing(0)
         self.video = ProjectVideoWidget(self)
         layout.addWidget(self.video, 1)
-        controls = QFrame()
+        self.still = QLabel()
+        self.still.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.still.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.still.setStyleSheet('background:black;color:#e7eaf0')
+        self.still.hide()
+        self.held_frame = QPixmap()
+        layout.addWidget(self.still, 1)
+        controls = QWidget()
         controls.setObjectName("fullscreenPlayerControls")
-        controls_layout = QHBoxLayout(controls)
-        controls_layout.setContentsMargins(12, 8, 12, 8)
-        self.play = QPushButton("▶ Play")
-        self.play.clicked.connect(self.toggle_playback)
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(16, 5, 16, 8)
+        controls_layout.setSpacing(2)
         self.seek = SeekSlider(Qt.Orientation.Horizontal)
-        self.seek.seek_requested.connect(self.seek_to)
-        self.position = QLabel("00:00 / 00:00")
-        exit_button = QPushButton("✕ Exit Fullscreen")
+        self.seek.setAccessibleName("Seek video")
+        self.seek.setSingleStep(5000)
+        self.seek.setRange(0, 0)
+        self.seek.actionTriggered.connect(self.seek_key_action)
+        controls_layout.addWidget(self.seek)
+        buttons = QHBoxLayout()
+        self.play = self.action_button(studio_icon('play'), "Play")
+        self.stop = self.action_button(studio_icon('stop'), "Stop")
+        self.cast = self.action_button(toolbar_icon('cast'), "Cast")
+        self.cast.hide()
+        exit_button = self.action_button(toolbar_icon('fullscreen-exit'), "Exit fullscreen (Esc)")
         exit_button.clicked.connect(self.reject)
-        controls_layout.addWidget(self.play)
-        controls_layout.addWidget(self.seek, 1)
-        controls_layout.addWidget(self.position)
-        controls_layout.addWidget(exit_button)
+        self.position = QLabel("00:00 / 00:00")
+        buttons.addWidget(self.play)
+        buttons.addWidget(self.stop)
+        buttons.addWidget(self.position)
+        buttons.addStretch()
+        buttons.addWidget(self.cast)
+        buttons.addWidget(exit_button)
+        controls_layout.addLayout(buttons)
         layout.addWidget(controls)
+        self.setStyleSheet("""
+            #fullscreenPlayer {background:#000}
+            #fullscreenPlayerControls {background:#16181c;color:#e9edf2}
+            #fullscreenPlayerControls QLabel {background:transparent;color:#e9edf2}
+            #fullscreenPlayerControls QToolButton {background:transparent;border:1px solid transparent;padding:0;min-height:0}
+            #fullscreenPlayerControls QToolButton:hover {background:#30353d;border-radius:4px}
+            #fullscreenPlayerControls QToolButton:focus {border-color:#8ac3df;border-radius:4px}
+            #fullscreenPlayerControls QSlider {min-height:22px}
+            #fullscreenPlayerControls QSlider::groove:horizontal {height:4px;background:#515763;border-radius:2px}
+            #fullscreenPlayerControls QSlider::sub-page:horizontal {background:#8ac3df;border-radius:2px}
+            #fullscreenPlayerControls QSlider::handle:horizontal {width:12px;margin:-4px 0;background:#f2f6fb;border-radius:6px}
+        """)
 
-    def toggle_playback(self) -> None:
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self.player.pause()
+    def action_button(self, icon, label):
+        button = QToolButton()
+        button.setIcon(icon)
+        button.setAccessibleName(label)
+        button.setToolTip(label)
+        button.setFixedSize(36, 32)
+        button.setIconSize(QSize(20, 20))
+        return button
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_K):
+            self.play.click()
+        elif event.key() == Qt.Key.Key_F:
+            self.reject()
+        elif event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            action = (QAbstractSlider.SliderAction.SliderSingleStepSub if event.key() == Qt.Key.Key_Left
+                      else QAbstractSlider.SliderAction.SliderSingleStepAdd)
+            self.seek.triggerAction(action)
         else:
-            self.player.play()
-
-    def seek_to(self, position: int) -> None:
-        if self.parent().latent_player.active:
-            self.parent().seek_to(position)
+            super().keyPressEvent(event)
             return
-        self.player.setPosition(max(0, min(position, self.player.duration())))
+        event.accept()
+
+    def seek_key_action(self, action):
+        if action != QAbstractSlider.SliderAction.SliderMove.value:
+            self.seek.seek_requested.emit(self.seek.sliderPosition())
 
     def update_position(self, position: int, duration: int) -> None:
+        if self.seek.maximum() != duration:
+            self.seek.setRange(0, duration)
         if not self.seek.isSliderDown():
+            previously_blocked = self.seek.blockSignals(True)
             self.seek.setValue(position)
+            self.seek.blockSignals(previously_blocked)
         self.position.setText(f"{ProjectPreviewPanel.time_text(position)} / {ProjectPreviewPanel.time_text(duration)}")
+
+    def show_still(self, image=None, text=""):
+        self.held_frame = QPixmap.fromImage(image) if image is not None else QPixmap()
+        self.still.setText(text)
+        self.video.hide()
+        self.still.show()
+        self.resize_still()
+
+    def resize_still(self):
+        if not self.held_frame.isNull():
+            self.still.setPixmap(self.held_frame.scaled(
+                self.still.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.resize_still()
+
+    def show_video(self):
+        self.held_frame = QPixmap()
+        self.still.clear()
+        self.still.hide()
+        self.video.show()
 
 
 class ProjectPreviewPanel(QWidget):
     stop_requested = Signal()
     transport_position_changed = Signal(int, int)
     sampling_changed = Signal(bool)
+    fullscreen_seek_requested = Signal(int)
     video_dropped = Signal(str)
     choose_requested = Signal()
     export_requested = Signal()
@@ -1148,7 +1220,7 @@ class ProjectPreviewPanel(QWidget):
         self.audio.setVolume(1.0)
         self.player.setAudioOutput(self.audio)
         self.video = ProjectVideoWidget(self)
-        self.fullscreen_window = FullscreenVideoDialog(self.player, self)
+        self.fullscreen_window = FullscreenVideoDialog(self)
         self.fullscreen_window.finished.connect(self.restore_embedded_video)
         self.player.setVideoOutput(self.video)
         self.video.video_dropped.connect(self.video_dropped)
@@ -1223,7 +1295,7 @@ class ProjectPreviewPanel(QWidget):
         self.stop.setFixedWidth(28)
         self.stop.setToolTip("Stop")
         self.stop.setAccessibleName("Stop playback")
-        self.stop.clicked.connect(self.stop_requested)
+        self.stop.clicked.connect(self.stop_playback)
         self.choose = self.add_preview_action("new", "Add video preview")
         self.choose.setToolTip("Attach a video as this project’s preview")
         self.choose.clicked.connect(self.choose_requested)
@@ -1242,8 +1314,9 @@ class ProjectPreviewPanel(QWidget):
         self.player.errorOccurred.connect(self.media_error)
         from .local_latent_player import LatentFramePlayer
         self.latent_player = LatentFramePlayer(self)
-        self.fullscreen_window.play.clicked.disconnect()
         self.fullscreen_window.play.clicked.connect(self.toggle_playback)
+        self.fullscreen_window.stop.clicked.connect(self.stop_playback)
+        self.fullscreen_window.seek.seek_requested.connect(self.seek_fullscreen)
         self.clear_project()
 
     def show_conditioning_text(self,name,text):
@@ -1285,8 +1358,7 @@ class ProjectPreviewPanel(QWidget):
 
     def use_timeline_transport(self):
         self.transport_in_timeline = True
-        for control in (self.seek, self.position, self.fullscreen_window.play,
-                        self.fullscreen_window.seek, self.fullscreen_window.position):
+        for control in (self.seek, self.position):
             control.hide()
         self.set_playing_controls(False)
 
@@ -1337,6 +1409,8 @@ class ProjectPreviewPanel(QWidget):
                 self.latent_image.hide()
                 self.empty.hide()
                 self.video.show()
+            if self.fullscreen_window.isVisible() and not self.fullscreen_window.still.isHidden():
+                self.fullscreen_window.show_video()
 
     def hold_render_frame(self):
         if self.current_frame is not None and not self.current_frame.isNull():
@@ -1347,6 +1421,8 @@ class ProjectPreviewPanel(QWidget):
             self.latent_image.show()
             self.latent_image.raise_()
             self.fit_latent_image()
+            if self.fullscreen_window.isVisible() and self.current_frame is not None:
+                self.fullscreen_window.show_still(self.current_frame)
 
     def frame_available(self) -> bool:
         if self.current_frame is not None and not self.current_frame.isNull():
@@ -1592,10 +1668,26 @@ class ProjectPreviewPanel(QWidget):
         if self.duration > 0:
             self.player.setPosition(max(0, min(position, self.duration)))
 
+    def seek_fullscreen(self, position):
+        if self.transport_in_timeline:
+            self.fullscreen_seek_requested.emit(position)
+        else:
+            self.seek_to(position)
+
+    def stop_playback(self):
+        if self.transport_in_timeline:
+            self.stop_requested.emit()
+        else:
+            self._initial_media_pending = False
+            if self.latent_player.active:
+                self.latent_player.set_playing(False)
+            else:
+                self.player.pause()
+            self.seek_to(0)
+
     def duration_changed(self, duration: int) -> None:
         self.duration = max(0, duration)
         self.seek.setRange(0, self.duration)
-        self.fullscreen_window.seek.setRange(0, self.duration)
         self.position_changed(self.player.position())
 
     def media_status_changed(self, status) -> None:
@@ -1621,7 +1713,8 @@ class ProjectPreviewPanel(QWidget):
         if not self.seek.isSliderDown():
             self.seek.setValue(position)
         self.position.setText(f"{self.time_text(position)} / {self.time_text(self.duration)}")
-        self.fullscreen_window.update_position(position, self.duration)
+        if not self.transport_in_timeline:
+            self.fullscreen_window.update_position(position, self.duration)
         self.transport_position_changed.emit(position, self.duration)
 
     def playback_changed(self, state) -> None:
@@ -1638,18 +1731,28 @@ class ProjectPreviewPanel(QWidget):
             self.play.setText(f"{symbol} {label}")
         self.play.setToolTip(label + " (Space in Timeline)")
         self.play.setAccessibleName(label)
-        self.fullscreen_window.play.setText(f"{symbol} {label}")
+        self.fullscreen_window.play.setIcon(studio_icon('pause' if playing else 'play'))
+        self.fullscreen_window.play.setToolTip(label)
+        self.fullscreen_window.play.setAccessibleName(label)
 
     def fullscreen_changed(self, fullscreen: bool) -> None:
         self.fullscreen.setToolTip("Exit Fullscreen" if fullscreen else "Fullscreen")
 
     def open_fullscreen(self) -> None:
-        if getattr(self,"_rendering",False):return
+        if self._rendering or not self.fullscreen.isEnabled():
+            return
         if self.fullscreen_window.isVisible():
             self.fullscreen_window.reject()
             return
         self.player.setVideoOutput(self.fullscreen_window.video)
+        if self.empty.isVisible() and self._memory_preview:
+            self.fullscreen_window.show_still(text=self.empty.text())
+        elif self._static_latent_active and self.current_frame is not None:
+            self.fullscreen_window.show_still(self.current_frame)
+        else:
+            self.fullscreen_window.show_video()
         self.fullscreen_window.showFullScreen()
+        self.transport_position_changed.emit(self.seek.value(), self.duration)
         self.fullscreen_changed(True)
 
     def restore_embedded_video(self, *_args) -> None:

@@ -243,6 +243,7 @@ class StudioController(QObject):
             bar.addWidget(control)
         owner.audio_panel.transport.position_changed.connect(self.update_editing_time)
         self.preview.transport_position_changed.connect(self.update_preview_time)
+        self.preview.fullscreen_seek_requested.connect(self.seek_fullscreen)
         self.preview.sampling_changed.connect(self.set_sampling)
         shortcut = QShortcut(QKeySequence('Space'), root)
         shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -515,10 +516,32 @@ class StudioController(QObject):
     def update_editing_time(self, position):
         if self.in_editing_preview():
             self.set_time(position)
+        if self.preview.fullscreen_window.isVisible() and self.owner.shot_sequence_panel.owns_preview:
+            self.update_fullscreen_sequence(position)
 
     def update_preview_time(self, position, duration):
         if not self.in_editing_preview():
             self.set_time(position)
+        if self.preview.fullscreen_window.isVisible():
+            if self.owner.shot_sequence_panel.owns_preview:
+                self.update_fullscreen_sequence(self.owner.audio_panel.transport.position)
+            else:
+                self.preview.fullscreen_window.update_position(position, duration)
+
+    def update_fullscreen_sequence(self, position):
+        sequence = self.owner.shot_sequence_panel
+        duration = sequence._plan.count / 24 if sequence._plan else sequence.shots.total
+        self.preview.fullscreen_window.update_position(position, round(duration * 1000))
+
+    def seek_fullscreen(self, position):
+        owner = self.owner
+        cast = getattr(owner, 'cast_preview', None)
+        if cast and cast.command('seek', position / 1000):
+            return
+        if self.in_editing_preview():
+            owner.audio_panel.seek(owner.cast_display_position(position))
+        else:
+            self.preview.seek_to(position)
 
     def set_time(self, milliseconds):
         self.display_position = milliseconds

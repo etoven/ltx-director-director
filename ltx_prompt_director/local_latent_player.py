@@ -95,5 +95,7 @@ class LatentFramePlayer(QObject):
         self.panel.current_frame = image.copy()
         self.panel._latent_pixmap = QPixmap.fromImage(image)
         self.panel.fit_latent_image()
+        if self.panel.fullscreen_window.isVisible():
+            self.panel.fullscreen_window.show_still(image)
         self.panel.position_changed(self.position)
         self.frame_presented.emit(image)
