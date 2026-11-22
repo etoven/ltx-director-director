@@ -309,6 +309,8 @@ def _write_library_archive(path: str, payload: dict, segments: list[Segment], me
     if int(latest.get('nameRevision') or 0)>int(meta.get('nameRevision') or 0):
         meta.update({key:latest[key] for key in ('name','nameOrigin','nameRevision') if key in latest})
         payload['library']=copy.deepcopy(meta)
+    from .project_archive import ensure_project_reference_images
+    ensure_project_reference_images(payload, metadata_path.parent / "media" / str(meta["id"]) / "references")
     save_project_archive(path, payload, segments)
     metadata_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
@@ -452,6 +454,7 @@ def _persist_library_archive(meta: dict, metadata_path: Path) -> None:
 def _export_ltx_snapshot(segments: list[Segment], global_prompt: str, output_width: int, output_height: int,
                          media_directory: Path, path: str, conditioning_audio=None) -> None:
     """Prepare full-resolution ComfyUI media and JSON away from the GUI thread."""
+    from .missing_media import placeholder, segment_source
     media_directory.mkdir(parents=True, exist_ok=True)
     cursor = 0
     timeline = []
@@ -462,10 +465,10 @@ def _export_ltx_snapshot(segments: list[Segment], global_prompt: str, output_wid
         length = max(1, round(segment.duration * FPS))
         record = {"id": segment.id, "type": segment.kind, "start": start, "length": length, "prompt": segment.prompt, "isEndFrame": False if segment.kind == "text" else segment.role == "end"}
         if segment.kind != "text":
-            source = Path(materialize_source(segment))
+            source = segment_source(segment)
             record.update({"imageFile": str(source), "fileName": segment.name,
                            "fileSize": source.stat().st_size if source.exists() else 0,
-                           "imageB64": data_url(segment.preview_path) if segment.preview_path else ""})
+                           "imageB64": data_url(segment.preview_path if Path(segment.preview_path).is_file() else str(placeholder("preview")))})
             if segment.kind == "image" and source.exists():
                 image_path = copy_media_for_export(str(source), segment.name, media_directory, used_media_names, "image")
                 image_file, image_preview = comfy_input_references(image_path.name)
@@ -1233,7 +1236,7 @@ class ProjectPreviewPanel(QWidget):
         self.player.positionChanged.connect(self.position_changed)
         self.player.durationChanged.connect(self.duration_changed)
         self.player.playbackStateChanged.connect(self.playback_changed)
-        self.player.mediaStatusChanged.connect(self.media_status_changed)
+        self.player.mediaStatusChanged.connect(self.media_status_changed, Qt.ConnectionType.QueuedConnection)
         self.player.errorOccurred.connect(self.media_error)
         from .local_latent_player import LatentFramePlayer
         self.latent_player = LatentFramePlayer(self)
@@ -1403,8 +1406,6 @@ class ProjectPreviewPanel(QWidget):
             self._memory_buffer = None
 
     def set_memory_video(self, name: str, data: bytes, position: int = 0, autoplay: bool = True) -> None:
-        if self.fullscreen_window.isVisible():self.fullscreen_window.reject()
-        self.player.setVideoOutput(self.video)
         self.clear_project()
         self.title.setText(name)
         self._memory_preview = True
@@ -1526,9 +1527,11 @@ class ProjectPreviewPanel(QWidget):
         self._memory_preview = False
         self._initial_media_pending = False
         self._source_generation += 1
-        self.player.stop()
+        if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
+            self.player.stop()
         self.current_frame = None
-        self.player.setSource(QUrl())
+        if not self.player.source().isEmpty():
+            self.player.setSource(QUrl())
         self.title.setText("No saved project selected")
         self.video.hide()
         self.empty.setText("Save or open a project, then drop a rendered video here")
@@ -1571,7 +1574,7 @@ class ProjectPreviewPanel(QWidget):
         self.position_changed(self.player.position())
 
     def media_status_changed(self, status) -> None:
-        if self.latent_player.active:return
+        if self.latent_player.active or status != self.player.mediaStatus():return
         if status in {QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia}:
             self.empty.hide()
             self.video.show()
@@ -6489,6 +6492,8 @@ class MainWindow(QMainWindow):
         return getattr(self, '_editing_preview', False) or getattr(self, '_queue_preview', False)
 
     def activate_editing_preview(self):
+        if getattr(self, '_editing_preview', False) and not self.project_preview_panel._rendering:
+            return
         self._queue_preview = False
         self._queue_preview_signature = None
         self._editing_preview = True
@@ -9363,11 +9368,37 @@ class MainWindow(QMainWindow):
             kind_token = WORKSPACE_OPERATION.set(instruction_kind)
             token = WORKSPACE_INSTRUCTIONS.set(instructions)
             shot_token = SHOT_COUNT_LIMIT.set(maximum_shots)
-            stream_token = STREAM_SINK.set(worker.signals.stream.emit)
+            from time import monotonic
+            buffered = []
+            buffered_kind = None
+            flushed_at = monotonic()
+
+            def flush():
+                nonlocal flushed_at
+                if buffered:
+                    worker.signals.stream.emit(buffered_kind, ''.join(buffered))
+                    buffered.clear()
+                    flushed_at = monotonic()
+
+            def stream(kind, text):
+                nonlocal buffered_kind
+                if kind not in {'output', 'reasoning'}:
+                    flush()
+                    worker.signals.stream.emit(kind, text)
+                    return
+                if kind != buffered_kind:
+                    flush()
+                    buffered_kind = kind
+                buffered.append(text)
+                if monotonic() - flushed_at >= .045:
+                    flush()
+
+            stream_token = STREAM_SINK.set(stream)
             try:
                 result=operation(*values)
                 return NamedResult(result,naming) if naming is not None else result
             finally:
+                flush()
                 ACTIVE_NAME.reset(naming_token)
                 STREAM_SINK.reset(stream_token)
                 SHOT_COUNT_LIMIT.reset(shot_token)
@@ -11042,6 +11073,11 @@ class MainWindow(QMainWindow):
         self.update_refine_prompt_enabled()
         self.mark_dirty()
 
+    def project_reference_directory(self):
+        if self.current_project_id:
+            return project_library_path() / 'media' / str(self.current_project_id) / 'references'
+        return None
+
     def active_reference_images(self) -> list:
         options = self.workspace_definition.get("references", {})
         if not self.supports_untimed_references:
@@ -12401,13 +12437,15 @@ class MainWindow(QMainWindow):
             value = segment.to_dict()
             if include_media:
                 value["previewData"] = data_url(segment.preview_path) if segment.kind != "text" and segment.preview_path and Path(segment.preview_path).exists() else None
-                source = Path(materialize_source(segment)) if segment.kind != "text" and segment.media_path else None
+                from .missing_media import segment_source
+                source = segment_source(segment) if segment.kind != "text" else None
                 value["sourceData"] = data_url(str(source)) if source and source.exists() else None
             frames.append(value)
         audio_clips = self.audio_panel.records()
         if include_media:
             for clip in audio_clips:
-                clip['sourceData'] = data_url(clip['media_path'])
+                from .missing_media import audio_source
+                clip['sourceData'] = data_url(str(audio_source(clip.get('media_path'), clip.get('source_duration'))))
         return {
             "app": "ltx-director-director",
             "projectVersion": 11,
@@ -12484,7 +12522,10 @@ class MainWindow(QMainWindow):
             raw = dict(original)
             is_text = raw.get("kind") == "text"
             preview_path = APP_CACHE / f"project-{cache_key}-{index}.jpg"
-            if raw.get("_archivePath"):
+            if raw.get("_recoveredMediaPath"):
+                media_path = Path(raw["_recoveredMediaPath"])
+                preview_path = Path(raw["_archivePreviewPath"])
+            elif raw.get("_archivePath"):
                 preview_path = Path(raw["_archivePreviewPath"])
                 media_path = Path(raw["_archiveMediaPath"])
             else:
@@ -12524,7 +12565,8 @@ class MainWindow(QMainWindow):
         audio_clips = copy.deepcopy(audio.get('clips', []))
         for index, clip in enumerate(audio_clips):
             if clip.get('sourceData'):
-                destination = APP_CACHE / f'audio-{cache_key}-{index}{Path(clip["name"]).suffix}'
+                suffix = MEDIA_SUFFIXES.get(clip["sourceData"].split(";", 1)[0].removeprefix("data:"), Path(clip["name"]).suffix)
+                destination = APP_CACHE / f"audio-{cache_key}-{index}{suffix}"
                 write_data_url(clip.pop('sourceData'), destination)
                 clip['media_path'] = str(destination)
         self.audio_panel.set_project(audio_clips, audio.get('enabled', True))

@@ -17,7 +17,7 @@ MiniMax Keyframes retains its existing conditioning-audio restriction. The condi
 ## Timeline conventions
 
 - Put Add at the left of the toolbar. Group Snap, zoom, Fit, and overflow on the right. Use overflow or a strip context menu for less frequent commands.
-- Use one time ruler, horizontal scroll position, zoom scale, and gold playhead across the lane stack. A lane added later uses the same time-to-pixel mapping. Scroll the lane area when it cannot fit.
+- Use one time ruler, horizontal scroll position, zoom scale, and gold playhead across the lane stack. Ctrl+wheel zooms around the pointer in timeline workspaces. A lane added later uses the same time-to-pixel mapping. Scroll the lane area when it cannot fit.
 - Put dialogue, subtitle, and conditioning audio strips on the same lane grid. Use rounded pills, elide text at narrow widths, and retain accessible labels or tooltips for icon controls.
 - Start with 28 logical pixels for toolbar buttons, 32 for cue and audio lanes, and 56 for completed-shot thumbnail lanes at 100% scale. Prompt cards retain their inline editing controls within a fixed-height lane.
 - Top-align lanes, properties, and preview content. Open timeline settings and shot properties from the toolbar. Let the lane canvas fill the usable dock height. Keep the lane heights consistent and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
@@ -33,6 +33,8 @@ MiniMax Keyframes retains its existing conditioning-audio restriction. The condi
 | Sampling | Ruler and transport remain visible. Play and scrubbing start timeline playback | Latest available frame and render status |
 
 Keep the only playback transport in the NLA toolbar. The ruler and editable time field operate the same editing position. Click a Render Queue tile to show that render, including when the tile is already selected. Scrubbing the NLA during sampling starts editing playback at the scrub position. Only a render with a known time mapping drives the NLA playhead. Use the source's export action, including Bake WebM for Shot Sequence.
+
+While the Shot Sequence cache builds, show a placeholder for unavailable frames and keep playback and scrubbing responsive. Resume video at the current playhead when the requested frame becomes available.
 
 A playable cast uses receiver playback and time as the transport state. Live sampling uses the existing cast canvas. Keep the local monitoring audio silent during receiver playback.
 

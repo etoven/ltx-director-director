@@ -4,10 +4,10 @@ import copy
 from pathlib import Path
 from functools import lru_cache
 import av
-from PySide6.QtCore import QObject,QTimer
+from PySide6.QtCore import QObject,QTimer,Qt
 from PySide6.QtGui import QImageReader
 from .audio_scrub import AudioScrubber
-from .project_archive import materialize_source
+from .missing_media import segment_source
 
 
 def segment_at(segments,seconds):
@@ -64,7 +64,7 @@ def resolve_preview(segments,seconds,final_path='',block_cache=None,provenance=N
     if segment.kind=='text':return dict(kind='text',text=segment.prompt or segment.name,name=segment.name)
     if segment.kind=='image':
         path=segment.preview_path
-        if not path or not Path(path).is_file():path=materialize_source(segment)
+        if not path or not Path(path).is_file():path=str(segment_source(segment))
         reader=QImageReader(str(path));size=reader.size()
         if size.isValid() and max(size.width(),size.height())>1280:
             from PySide6.QtCore import Qt
@@ -73,8 +73,7 @@ def resolve_preview(segments,seconds,final_path='',block_cache=None,provenance=N
         if image.isNull():raise ValueError('Conditioning image is unavailable: '+segment.name)
         stat=Path(path).stat()
         return dict(kind='image',image=image,name=segment.name,identity=(str(path),stat.st_size,stat.st_mtime_ns))
-    path=materialize_source(segment)
-    if not Path(path).is_file():raise ValueError('Conditioning video is unavailable: '+segment.name)
+    path=str(segment_source(segment))
     return dict(kind='video',path=path,position=round(((segment.trim_start or 0)/24+local)*1000),name=segment.name)
 
 
@@ -84,12 +83,13 @@ class TimelinePreviewController(QObject):
         self.scrubber=AudioScrubber(self.panel.player,self)
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(40)
         self.timer.timeout.connect(self._resolve)
-        self.serial=0;self.epoch=0;self.worker=False;self.latest=0.;self.last_scope=None
+        self.serial=0;self.epoch=0;self.worker=False;self.latest=0.
+        self.resolved_segment = None
         self.pending_seek=None;self.dragging=False;self.queued=False
         self.static_key=None;self.from_audio=False;self.audio_seek_audible=True;self.follow_playback=False;self.audio_muted_before=None;self.syncing_audio=False
         owner.audio_panel.transport.playing_changed.connect(self.audio_play_state)
         owner.audio_panel.transport.position_changed.connect(self.audio_position)
-        self.panel.player.mediaStatusChanged.connect(self._media_ready)
+        self.panel.player.mediaStatusChanged.connect(self._media_ready, Qt.ConnectionType.QueuedConnection)
         owner.ruler.scrub_started.connect(self.begin)
         owner.ruler.scrub_requested.connect(self.seek)
         owner.ruler.scrub_finished.connect(self.end)
@@ -106,7 +106,7 @@ class TimelinePreviewController(QObject):
     def begin(self):
         if self.owner.workspace_engine=='shot_sequence':return
         self.dragging=True
-        if not self.panel._rendering:
+        if not self.panel._rendering and not self.owner.audio_panel.transport.playing:
             self.scrubber.begin()
 
     def end(self):
@@ -115,6 +115,7 @@ class TimelinePreviewController(QObject):
     def cancel(self):
         self.serial+=1;self.epoch+=1;self.timer.stop();self.pending_seek=None;self.dragging=False;self.queued=False;self.scrubber.cancel()
         self.static_key=None;self.follow_playback=False;self.media_offset=None
+        self.resolved_segment = None
         if self.audio_muted_before is not None:
             self.panel.audio.setMuted(self.audio_muted_before);self.audio_muted_before=None
         if self.owner.ruler._scrubbing:self.owner.ruler._scrubbing=False;self.owner.ruler.releaseMouse()
@@ -147,14 +148,17 @@ class TimelinePreviewController(QObject):
             self.panel.playback_changed(state)
         grouped=getattr(self.owner,'grouped_sequence',None)
         if grouped and grouped.enabled and self.owner.workspace_engine!='shot_sequence':
-            if playing:grouped.activate_timeline(self.owner.audio_panel.transport.position/1000,True)
-            elif grouped.timeline_active:self.panel.player.pause()
+            if playing and not grouped.timeline_active:
+                grouped.activate_timeline(self.owner.audio_panel.transport.position/1000, True)
+            elif not playing and grouped.timeline_active:
+                self.panel.player.pause()
             return
         if self.owner.workspace_engine=='shot_sequence':return
         if playing:
             if self.audio_muted_before is None:self.audio_muted_before=self.panel.audio.isMuted()
             self.seek(self.owner.audio_panel.transport.position/1000,from_audio=True)
         else:
+            self.resolved_segment = None
             if self.follow_playback:self.panel.player.pause()
             self.follow_playback=False
             if self.audio_muted_before is not None:
@@ -163,20 +167,20 @@ class TimelinePreviewController(QObject):
     def audio_position(self,position):
         grouped=getattr(self.owner,'grouped_sequence',None)
         if grouped and grouped.timeline_active:return
-        if self.owner.audio_panel.transport.playing and not self.syncing_audio:self.seek(position/1000,from_audio=True)
+        if self.owner.audio_panel.transport.playing and not self.syncing_audio:self.seek(position/1000,from_audio=True,clock_tick=True)
 
     def seek_audio(self,position,audible):
         self.audio_seek_audible=audible
         self.seek(position/1000,from_audio=True)
 
-    def seek(self,seconds,from_audio=False):
+    def seek(self,seconds,from_audio=False, *, clock_tick=False):
         if self.owner.workspace_engine == 'shot_sequence':return
         was_sampling = self.panel._rendering
         self.owner.activate_editing_preview()
         if was_sampling:
             QTimer.singleShot(0, self.owner.play_editing_after_sampling)
         cast = getattr(self.owner, 'cast_preview', None)
-        if cast and getattr(self, 'media_offset', None) is not None:
+        if cast and not clock_tick and getattr(self, 'media_offset', None) is not None:
             target = seconds - self.media_offset / 1000
             if 0 <= target <= self.panel.player.duration() / 1000 and cast.command('seek', target):
                 return
@@ -193,7 +197,22 @@ class TimelinePreviewController(QObject):
             self.syncing_audio=True
             try:self.owner.audio_panel.transport.seek(round(self.latest*1000),audible=True)
             finally:self.syncing_audio=False
-        self.serial+=1;self.queued=True;self.owner.ruler.playhead=self.latest;self.owner.ruler.update()
+        self.owner.ruler.playhead = self.latest
+        self.owner.ruler.update()
+        if clock_tick:
+            segment = segment_at(self.owner.segments, self.latest)[0]
+            key = (self.scope(), segment.id) if segment else None
+            if key is not None and key == self.resolved_segment:
+                # The local decoder is already running. Only correct appreciable drift.
+                if self.follow_playback and self.media_offset is not None and self.pending_seek is None:
+                    position = round(self.latest * 1000) - self.media_offset
+                    if abs(self.panel.player.position() - position) > 300 and 0 <= position < self.panel.player.duration():
+                        self.panel.player.setPosition(position)
+                return
+        else:
+            self.resolved_segment = None
+        self.serial += 1
+        self.queued = True
         if not self.worker and not self.timer.isActive():self.timer.start()
 
     def _resolve(self):
@@ -215,12 +234,16 @@ class TimelinePreviewController(QObject):
             before=segment_at(args[0],seconds)[0];now=segment_at(self.owner.segments,self.latest)[0]
             same=before is not None and now is not None and before.id==now.id
             if current and (serial==self.serial or same and abs(seconds-self.latest)<.2):
-                if result:self.show(result)
+                if result:
+                    self.show(result, seconds)
+                    if self.owner.audio_panel.transport.playing and now is not None:
+                        self.resolved_segment = (scope, now.id)
+                        self.queued = False
                 elif error:self.owner.statusBar().showMessage(str(error),5000)
             if self.queued and not self.panel._rendering:self.timer.start()
         self.owner.start_disk_job(resolve_preview,args,lambda value:finish(value),lambda error:finish(error=error),allow_close_on_error=True)
 
-    def show(self,result):
+    def show(self,result, resolved_seconds=None):
         kind=result['kind']
         if kind=='empty':return
         self.owner.project_preview_dock.show()
@@ -246,7 +269,7 @@ class TimelinePreviewController(QObject):
             self.refresh_transport();return
         self.static_key=None
         rendered=kind=='rendered'
-        self.follow_playback=self.from_audio and self.owner.audio_panel.transport.playing
+        self.follow_playback=self.owner.audio_panel.transport.playing
         conditioning_audio=self.owner.audio_panel.transport.enabled and any(not clip.muted for clip in self.owner.audio_panel.clips)
         audible=rendered and (not self.from_audio or (self.audio_seek_audible or self.follow_playback) and not conditioning_audio)
         if self.follow_playback:
@@ -254,7 +277,7 @@ class TimelinePreviewController(QObject):
             self.panel.audio.setMuted(not rendered or conditioning_audio or bool(self.audio_muted_before))
         name=result['name'] if rendered else 'Conditioning video · '+result['name']
         position=result['position'];path=result['path']
-        self.media_offset = round(self.latest * 1000) - position
+        self.media_offset = round((self.latest if resolved_seconds is None else resolved_seconds) * 1000) - position
         current=self.panel.pending_preview_path==path and self.panel.player.source().toLocalFile()==path
         self.pending_seek=(path,position,audible)
         if not current:self.panel.set_project(name,path)

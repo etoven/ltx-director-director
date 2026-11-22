@@ -88,23 +88,25 @@ class AudioTransport(QObject):
         player = self.players[clip.id][0]
         frame = self.position * FPS / 1000
         active = not getattr(self, "suppressed", False) and self.enabled and not clip.muted and (not any(c.solo for c in self.clips) or clip.solo) and clip.start_frame <= frame < clip.end_frame
+        playing = hasattr(player, 'playbackState') and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         if active:
             target = round((clip.trim_start + frame - clip.start_frame) * 1000 / FPS)
             ready=not hasattr(player,'mediaStatus') or player.mediaStatus() in (QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia,QMediaPlayer.MediaStatus.BufferingMedia)
             if not ready:
                 self.pending_seek.add(clip.id)
-                if audible:player.play()
+                if audible and not playing:player.play()
                 return
             pending=clip.id in self.pending_seek;self.pending_seek.discard(clip.id)
             if force or pending or abs(player.position() - target) > 110:
                 player.setPosition(target)
             if audible:
-                player.play()
-            elif not hasattr(player, 'playbackState') or player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                if not playing:
+                    player.play()
+            elif not hasattr(player, 'playbackState') or playing:
                 player.pause()
         else:
             self.pending_seek.discard(clip.id)
-            if not hasattr(player, 'playbackState') or player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            if not hasattr(player, 'playbackState') or playing:
                 player.pause()
 
     def sync(self, audible=False, force=False):
@@ -603,9 +605,11 @@ class AudioTimelinePanel(QFrame):
         self.transport.seek(position, audible); self.seek_requested.emit(self.transport.position, audible)
 
     def show_position(self, position):
-        minutes, seconds = divmod(position / 1000, 60)
-        self.time.setText(f'{int(minutes):02d}:{seconds:06.3f}')
-        self.canvas.update()
+        old = getattr(self, '_painted_position', position)
+        self._painted_position = position
+        for milliseconds in (old, position):
+            x = round(self.left + milliseconds/1000 * self.scale)
+            self.canvas.update(x-2, 0, 5, self.canvas.height())
 
 
 def prepare_ltx_audio(paths, records, fps):

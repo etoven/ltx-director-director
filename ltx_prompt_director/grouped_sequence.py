@@ -201,10 +201,10 @@ class GroupedSequence(QObject):
         panel._active=True;panel._pending_position=round(seconds*1000);panel._desired_playing=playing
         if panel._plan is None:self.refresh()
         if panel._plan is None:return
-        panel._waiting_position=panel._pending_position>=panel._available_frames/24*1000
+        panel.seek_cached_position(panel._pending_position)
         if panel._available_frames and o.project_preview_panel._memory_preview:
-            o.project_preview_panel.seek_to(panel._pending_position)
-            if playing:o.project_preview_panel.player.play()
+            if playing and not panel._waiting_position and not panel._installing:
+                o.project_preview_panel.player.play()
         else:
             panel._pending=True;panel._build_timer.start(0)
         o.project_preview_dock.show()

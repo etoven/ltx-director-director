@@ -350,6 +350,10 @@ class StudioController(QObject):
         owner.timeline_sections=TimelineSections(owner,outer,workspace,stack,stack_layout)
         self.transport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.transport.installEventFilter(self)
+        shots = owner.shot_sequence_panel.shots
+        for surface in (owner.timeline.viewport(), owner.ruler, owner.extension_brackets, self.dialogue,
+                        owner.audio_panel.canvas, shots.viewport(), shots.canvas):
+            surface.installEventFilter(self)
         self.update_metrics(owner.settings.value('ui_text_scale', 100, int) / 100)
         self.refresh()
 
@@ -390,7 +394,26 @@ class StudioController(QObject):
     def eventFilter(self, widget, event):
         if widget is self.transport and event.type() == QEvent.Type.Resize:
             self.fit_toolbar()
+        if event.type() == QEvent.Type.Wheel and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y() or event.pixelDelta().y()
+            if delta:
+                self.zoom_at(widget.mapToGlobal(event.position().toPoint()), 1.25 ** (delta / 120))
+                event.accept()
+                return True
         return False
+
+    def zoom_at(self, pointer, factor):
+        o = self.owner
+        sequence = o.workspace_engine == 'shot_sequence'
+        timeline = o.shot_sequence_panel.shots if sequence else o.timeline
+        viewport = timeline.viewport()
+        x = viewport.mapFromGlobal(pointer).x() - (timeline.LEFT if sequence else 0)
+        bar = timeline.horizontalScrollBar()
+        scale = timeline.scale if sequence else o.pixels_per_second
+        time = max(0, (bar.value() + x) / max(.1, scale))
+        self.adjust_zoom(factor)
+        updated_scale = timeline.scale if sequence else o.pixels_per_second
+        bar.setValue(round(time * updated_scale - x))
 
     def fit_toolbar(self):
         compact = self.transport.width() < round(550 * self.scale)
@@ -527,7 +550,9 @@ class StudioController(QObject):
         if owner.workspace_engine == 'shot_sequence':
             owner.shot_sequence_panel.shots.zoom(factor)
         else:
-            owner.timeline_scale.setValue(max(1, round(owner.pixels_per_second * factor)))
+            scale = max(1, min(500, round(owner.pixels_per_second * factor)))
+            owner.timeline_scale.setMaximum(max(owner.timeline_scale.maximum(), scale))
+            owner.timeline_scale.setValue(scale)
 
     def refresh(self):
         self.dialogue.setVisible(self.owner.workspace_engine!='shot_sequence' and not self.owner.prompt_only_workspace)
@@ -584,7 +609,7 @@ def paint_audio(canvas, event):
     for clip in panel.clips:
         if getattr(panel,'studio_filter',None) is not None and clip.lane%3!=panel.studio_filter:continue
         rect=canvas.clip_rect(clip)
-        if rect.right()<visible or rect.left()>right:continue
+        if not rect.intersects(QRectF(event.rect())) or rect.right()<visible or rect.left()>right:continue
         color=QColor(colors[clip.lane%3]);muted=clip.muted or (solo and not clip.solo) or not panel.enabled.isChecked()
         if muted:color=QColor('#64748b')
         fill=QColor(color);fill.setAlpha(24)
@@ -600,7 +625,10 @@ def paint_audio(canvas, event):
         middle = round(rect.y() + rect.height() * (.76 if show_name else .5))
         p.setPen(QPen(QColor(color.red(),color.green(),color.blue(),110),1));p.drawLine(round(rect.left()),middle,round(rect.right()),middle)
         p.setPen(QPen(color,1.5));normalizer=max(.001,max(clip.peaks,default=1))
-        for x in range(max(int(rect.left())+12,visible),min(int(rect.right())-8,right),4):
+        first = int(rect.left()) + 12
+        start = first + 4 * max(0, (max(visible, event.rect().left()) - first) // 4)
+        end = min(int(rect.right()) - 8, right, event.rect().right() + 2)
+        for x in range(start, end, 4):
             local=(x-rect.left())/scale;index=int((clip.trim_start/24+local)/clip.source_duration*len(clip.peaks))
             peak=clip.peaks[min(len(clip.peaks)-1,max(0,index))] if clip.peaks else 0
             height=max(1,min(1,peak/normalizer)*(rect.height()*(.21 if show_name else .39)));p.drawLine(QRectF(x,middle-height,0,height*2).topLeft(),QRectF(x,middle-height,0,height*2).bottomLeft())

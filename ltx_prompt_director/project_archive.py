@@ -14,6 +14,8 @@ from pathlib import Path
 from .media import (APP_CACHE, MEDIA_SUFFIXES, media_mime_from_header,
                     safe_media_filename, video_source_dimensions)
 
+from .missing_media import audio_source, placeholder
+
 MANIFEST = "project.json"
 
 
@@ -91,6 +93,46 @@ def _grouped_media(payload):
             if raw.get(key):yield raw,key
 
 
+def reference_image_bytes(ref):
+    from .media import data_url
+    source = Path(ref.get('path') or '')
+    value = ref.get('image') or data_url(str(source if source.is_file() else placeholder('image')))
+    try:
+        header, encoded = value.split(',', 1)
+        mime = header.removeprefix('data:').split(';')[0]
+        if not mime.startswith('image/'):
+            raise ValueError('Invalid still reference type')
+        return mime, base64.b64decode(encoded, validate=True)
+    except ValueError:
+        if source.is_file() and value != data_url(str(source)):
+            return reference_image_bytes({'path': str(source)})
+        return 'image/png', placeholder('image').read_bytes()
+
+
+def ensure_project_reference_images(payload, directory):
+    """Materialize embedded still references in the managed project directory."""
+    for ref in _reference_records(payload):
+        if ref.get('kind', 'image') != 'image':
+            continue
+        source = Path(ref.get('path') or '')
+        if source.is_file() and source.is_relative_to(Path(directory)) and ref.get('image'):
+            continue
+        mime, data = reference_image_bytes(ref)
+        suffix = MEDIA_SUFFIXES.get(mime, '.png')
+        stem = safe_media_filename(Path(ref.get('name') or 'reference').stem, 'reference', suffix=suffix)
+        destination = Path(directory) / hashlib.sha256(data).hexdigest()[:20] / stem
+        if not destination.is_file():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as output:
+                temporary = Path(output.name)
+                output.write(data)
+            try:
+                os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+        ref['path'] = str(destination)
+
+
 def save_project_archive(path: str | Path, payload: dict, segments: list) -> None:
     """Save atomically; no source file or base64 copy is held in memory."""
     target = Path(path)
@@ -104,7 +146,7 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                     continue
                 preview = Path(segment.preview_path)
                 if not preview.is_file():
-                    raise FileNotFoundError(f"Preview unavailable: {segment.name}")
+                    preview = placeholder('preview')
                 member = f"previews/{index:04d}.jpg"
                 with preview.open("rb") as stream:
                     _copy_to_archive(archive, member, stream)
@@ -115,7 +157,12 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                                                    Path(segment.name).suffix.lower()) if value in allowed),
                               ".webm" if segment.kind == "video" else ".png")
                 member = f"media/{index:04d}{suffix}"
-                original = _source_stream(segment)
+                try:
+                    original = _source_stream(segment)
+                except (FileNotFoundError, KeyError, zipfile.BadZipFile):
+                    frames = int(segment.trim_start or 0) + round(segment.duration * 24)
+                    original = placeholder(segment.kind, frames).open('rb')
+                    frame['missingMedia'] = True
                 # Older projects may use a narrative as the suffix, or label an
                 # MP4 as WebM. Normalize the archive name from the actual stream.
                 input_stream = original[1] if isinstance(original, tuple) else original
@@ -148,7 +195,7 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                     if size:
                         frame["sourceSize"] = list(size)
             for index, clip in enumerate(payload.get('conditioningAudio', {}).get('clips', [])):
-                source = Path(clip['media_path'])
+                source = audio_source(clip.get('media_path'), clip.get('source_duration'))
                 member = f'audio/{index:04d}{source.suffix.lower()}'
                 with source.open('rb') as stream:
                     clip['mediaDigest'] = _copy_to_archive(archive, member, stream, digest=True)
@@ -161,6 +208,9 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                     for key, archive_key in [('path','archiveMedia'),('audio_path','archiveAudio')]:
                         if ref.get(key):
                             source = Path(ref.pop(key))
+                            if not source.is_file():
+                                source = placeholder('audio' if key == 'audio_path' else ref['kind'],
+                                                     ref.get('frame_count') or 24)
                             with source.open('rb') as stream:
                                 suffix = MEDIA_SUFFIXES.get(media_mime_from_header(stream.read(4096), source.suffix), source.suffix)
                                 stream.seek(0)
@@ -169,18 +219,31 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                             if key == 'path':
                                 ref['name'] = safe_media_filename(ref.get('name', ''), 'Reference', suffix=suffix)
                             ref[archive_key] = member
-                if not ref or not ref.get("image"):
+                if ref.get('kind', 'image') == 'image':
+                    mime, data = reference_image_bytes(ref)
+                    ref.pop('path', None)
+                    ref.pop('image', None)
+                elif ref.get('image'):
+                    try:
+                        mime, data = reference_image_bytes(ref)
+                    finally:
+                        ref.pop('image', None)
+                else:
                     continue
-                header, encoded = ref.pop("image").split(",", 1)
-                member = f"references/{index}.png"
-                archive.writestr(member, base64.b64decode(encoded))
-                ref["archiveImage"] = member
-                ref["imageMime"] = header.removeprefix("data:").split(";", 1)[0]
+                member = f'references/{index}{MEDIA_SUFFIXES.get(mime, ".png")}'
+                archive.writestr(member, data)
+                ref['archiveImage'] = member
+                ref['imageMime'] = mime
             for index, source in enumerate(payload.get('combinedSources', [])):
                 member=f'combined-sources/{index:04d}.LTXD'
-                with Path(source['projectPath']).open('rb') as stream:
-                    _copy_to_archive(archive,member,stream)
-                source['archiveProject']=member
+                original = Path(source.get('projectPath', ''))
+                if original.is_file():
+                    with original.open('rb') as stream:
+                        _copy_to_archive(archive,member,stream)
+                    source['archiveProject']=member
+                else:
+                    source.pop('archiveProject', None)
+                    source['missingProject'] = True
                 source.pop('projectPath',None)
             packed={}
             for index,(record,key) in enumerate(_grouped_media(payload)):
@@ -189,10 +252,25 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                     member=f'grouped-assets/{index:04d}{source.suffix.lower()}'
                     if source.is_file():
                         with source.open('rb') as incoming:_copy_to_archive(archive,member,incoming)
-                    elif record.get('archiveOriginal') and key=='media_path':
-                        with zipfile.ZipFile(record['archiveOriginal'][0]) as original:
-                            with original.open(record['archiveOriginal'][1]) as incoming:_copy_to_archive(archive,member,incoming)
-                    else:continue
+                    elif record.get('archiveOriginal') and key == 'media_path':
+                        try:
+                            original_path, original_member = record['archiveOriginal']
+                            with zipfile.ZipFile(original_path) as original:
+                                with original.open(original_member) as incoming:
+                                    _copy_to_archive(archive, member, incoming)
+                        except (FileNotFoundError, KeyError):
+                            source = None
+                        else:
+                            packed[identity] = member
+                            record['groupArchive_'+key] = member
+                            continue
+                    if source is None or not source.is_file():
+                        kind = 'preview' if key == 'preview_path' else record.get('kind', 'video')
+                        frames = int(record.get('trim_start') or 0) + round(float(record.get('duration') or 1)*24)
+                        replacement = placeholder(kind if kind != 'text' else 'image', frames)
+                        member = f'grouped-assets/{index:04d}{replacement.suffix}'
+                        with replacement.open('rb') as incoming:
+                            _copy_to_archive(archive, member, incoming)
                     packed[identity]=member
                 record['groupArchive_'+key]=packed[identity]
             # Legacy whole-project previews remain independent of group clips.
@@ -241,22 +319,42 @@ def load_project_archive(path: str | Path) -> dict:
         for frame in payload.get("frames", []):
             if not frame.get("archiveSource"):
                 continue
+            try:
+                preview = _cached_member(archive, frame["archivePreview"], source)
+            except (KeyError, zipfile.BadZipFile):
+                preview = placeholder('preview')
+            try:
+                info = archive.getinfo(frame["archiveSource"])
+                suffix = _member_suffix(archive, frame["archiveSource"])
+            except (KeyError, zipfile.BadZipFile):
+                frames = int(frame.get('trim_start') or 0) + round(float(frame.get('duration') or 1)*24)
+                frame['_recoveredMediaPath'] = str(placeholder(frame.get('kind', 'image'), frames))
+                frame['_archivePreviewPath'] = str(preview)
+                frame['missingMedia'] = True
+                continue
             frame["_archivePath"] = str(source)
-            frame["_archivePreviewPath"] = str(_cached_member(archive, frame["archivePreview"], source))
+            frame["_archivePreviewPath"] = str(preview)
             # Only the small preview is extracted at project-open time.
-            info = archive.getinfo(frame["archiveSource"])
-            suffix = _member_suffix(archive, frame["archiveSource"])
             frame["_archiveSourceSuffix"] = suffix
             frame["name"] = safe_media_filename(frame.get("name", ""), "Segment", suffix=suffix)
             frame["_archiveMediaPath"] = str(_member_cache_path(frame["archiveSource"], source, suffix))
             frame["_archiveSourceSize"] = info.file_size
         for record,key in _grouped_media(payload):
             if record.get('groupArchive_'+key):
-                record[key]=str(_cached_member(archive,record['groupArchive_'+key],source))
+                try:
+                    record[key]=str(_cached_member(archive,record['groupArchive_'+key],source))
+                except (KeyError, zipfile.BadZipFile):
+                    kind = 'preview' if key == 'preview_path' else record.get('kind', 'video')
+                    frames = int(record.get('trim_start') or 0) + round(float(record.get('duration') or 1)*24)
+                    record[key] = str(placeholder(kind if kind != 'text' else 'image', frames))
                 record.pop('archiveOriginal',None)
         for entry in payload.get('combinedSources', []):
             if entry.get('archiveProject'):
                 member=entry['archiveProject']
+                if member not in archive.namelist():
+                    entry.pop('archiveProject', None)
+                    entry['missingProject'] = True
+                    continue
                 destination=_member_cache_path(member,source,'.LTXD')
                 if not destination.is_file():
                     destination.parent.mkdir(parents=True,exist_ok=True)
@@ -270,16 +368,31 @@ def load_project_archive(path: str | Path) -> dict:
                 entry['projectPath']=str(destination)
         for clip in payload.get('conditioningAudio', {}).get('clips', []):
             if clip.get('archiveSource'):
-                clip['media_path'] = str(_cached_member(archive, clip['archiveSource'], source))
+                try:
+                    clip['media_path'] = str(_cached_member(archive, clip['archiveSource'], source))
+                except (KeyError, zipfile.BadZipFile):
+                    clip['media_path'] = str(audio_source('', clip.get('source_duration')))
         for ref in _reference_records(payload):
             if ref:
                 for key, archive_key in [('path','archiveMedia'),('audio_path','archiveAudio')]:
                     if ref.get(archive_key):
-                        ref[key] = str(_cached_member(archive,ref[archive_key],source))
+                        try:
+                            ref[key] = str(_cached_member(archive,ref[archive_key],source))
+                        except (KeyError, zipfile.BadZipFile):
+                            ref[key] = str(placeholder('audio' if key == 'audio_path' else ref['kind'],
+                                                       ref.get('frame_count') or 24))
                         if key == 'path':
                             ref['name'] = safe_media_filename(ref.get('name', ''), 'Reference', suffix=Path(ref[key]).suffix)
             if ref and ref.get("archiveImage"):
-                raw = archive.read(ref["archiveImage"])
+                try:
+                    raw = archive.read(ref["archiveImage"])
+                except (KeyError, zipfile.BadZipFile):
+                    raw = placeholder('image').read_bytes()
+                if ref.get('kind', 'image') == 'image':
+                    try:
+                        ref['path'] = str(_cached_member(archive, ref['archiveImage'], source))
+                    except (KeyError, zipfile.BadZipFile):
+                        ref['path'] = str(placeholder('image'))
                 mime = media_mime_from_header(raw[:4096], Path(ref["archiveImage"]).suffix)
                 ref["imageMime"] = mime
                 # A video's image is its thumbnail, not its source file. Keep
@@ -311,7 +424,30 @@ def materialize_source(segment) -> str:
 def read_project(path: str | Path) -> dict:
     if zipfile.is_zipfile(path):
         return load_project_archive(path)
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    from .media import data_url
+    for frame in payload.get('frames', []):
+        kind = frame.get('kind', 'image')
+        if kind == 'text' or frame.get('sourceData') or kind == 'image' and frame.get('previewData'):
+            continue
+        source = Path(frame.get('media_path') or '')
+        if not source.is_file():
+            frames = int(frame.get('trim_start') or 0) + round(float(frame.get('duration') or 1)*24)
+            source = placeholder(kind, frames)
+        frame['_recoveredMediaPath'] = str(source)
+        preview = Path(frame.get('preview_path') or '')
+        frame['_archivePreviewPath'] = str(preview if preview.is_file() else placeholder('preview'))
+    for clip in payload.get('conditioningAudio', {}).get('clips', []):
+        if not clip.get('sourceData'):
+            clip['media_path'] = str(audio_source(clip.get('media_path'), clip.get('source_duration')))
+    for ref in _reference_records(payload):
+        kind = ref.get('kind', 'image')
+        if kind == 'image' and not ref.get('image'):
+            source = Path(ref.get('path') or '')
+            ref['image'] = data_url(str(source if source.is_file() else placeholder('image')))
+        elif kind in {'video', 'audio'} and not Path(ref.get('path') or '').is_file():
+            ref['path'] = str(placeholder(kind, ref.get('frame_count') or 24))
+    return payload
 
 
 def project_thumbnail_data(path: str | Path) -> list[tuple[str, str]]:

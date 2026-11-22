@@ -20,15 +20,27 @@ def reference_audio(source, destination):
     return destination
 
 
-def import_reference(path, role='identity', notes=''):
+def import_reference(path, role='identity', notes='', destination=None):
     source = Path(path)
-    kind = 'video' if source.suffix.lower() in TIMELINE_VIDEO_SUFFIXES else 'audio'
-    root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / 'media' / 'minimax-references' / uuid4().hex
+    suffix = source.suffix.lower()
+    kind = 'video' if suffix in TIMELINE_VIDEO_SUFFIXES else 'audio' if suffix in AUDIO_SUFFIXES else 'image'
+    if kind == 'image':
+        from PySide6.QtGui import QImageReader
+        reader = QImageReader(str(source))
+        if reader.supportsAnimation():
+            raise ValueError('Use a still image for this reference slot.')
+        if not reader.canRead():
+            raise ValueError('That file could not be read as an image.')
+    base = (Path(destination) if destination else
+            Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / 'media' / 'minimax-references')
+    root = base / uuid4().hex
     root.mkdir(parents=True, exist_ok=True)
     target = root / source.name
     shutil.copy2(source, target)
     value = {'name':source.name, 'kind':kind, 'path':str(target), 'role':role, 'notes':notes, 'audio_only':False}
-    if kind == 'video':
+    if kind == 'image':
+        value['image'] = data_url(str(target))
+    elif kind == 'video':
         _, preview, frames, _ = prepare_media(str(target))
         value.update(image=data_url(preview), frame_count=frames)
         try:

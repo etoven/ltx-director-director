@@ -67,7 +67,7 @@ def word_diff(base: str, candidate: str) -> list[tuple[str, str]]:
     previous, proposed = tokens(base), tokens(candidate)
     pieces: list[tuple[str, str]] = []
     for tag, i, j, m, n in SequenceMatcher(
-        None, previous, proposed, autojunk=False
+        None, previous, proposed, autojunk=max(len(previous), len(proposed)) > 1500
     ).get_opcodes():
         if tag in ("equal", "delete", "replace"):
             portion = "".join(previous[i:j])
@@ -121,6 +121,7 @@ class LiveTypingPreview(QObject):
         self.timer.timeout.connect(self.render)
         self.last_candidate = ""
         self.rendered_candidate = ""
+        self.raw_pending = False
         self.original_document = None
         self.preview_document = None
 
@@ -136,6 +137,7 @@ class LiveTypingPreview(QObject):
         self.showing = False
         self.last_candidate = ""
         self.rendered_candidate = ""
+        self.raw_pending = False
 
     def receive(self, kind: str, value: str):
         if not self.active or self.suspended:
@@ -144,20 +146,24 @@ class LiveTypingPreview(QObject):
             self.raw = ""
             self.last_candidate = ""
             self.rendered_candidate = ""
+            self.raw_pending = False
             self.restore_baseline()
             return
         if kind != "output":
             return
         self.raw += value
-        candidate = select_streamed_text(self.raw, self.target, self.index)
-        if candidate and candidate != self.last_candidate:
-            self.last_candidate = candidate
-            if not self.timer.isActive():
-                self.timer.start()
+        self.raw_pending = True
+        if not self.timer.isActive():
+            self.timer.start()
 
     def render(self):
         if not self.active or self.suspended or self.editor is None:
             return
+        if self.raw_pending:
+            self.raw_pending = False
+            candidate = select_streamed_text(self.raw, self.target, self.index)
+            if candidate:
+                self.last_candidate = candidate
         available = self.last_candidate
         if not available or available == self.rendered_candidate:
             return

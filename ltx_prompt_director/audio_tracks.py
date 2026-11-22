@@ -117,11 +117,12 @@ def prepare_audio(paths):
 def audio_export_records(clips, media_directory, used_names):
     """Copy original audio to LTX input, preserving gaps, overlap and source in/out."""
     from .media import unique_media_filename, comfy_input_references
+    from .missing_media import audio_source
     records = []
     for clip in clips:
         if clip.muted:
             continue
-        source = Path(clip.media_path)
+        source = audio_source(clip.media_path, clip.source_duration)
         name = unique_media_filename(safe_media_filename(clip.name, 'Audio', suffix=source.suffix), used_names)
         destination = Path(media_directory) / name
         shutil.copy2(source, destination)

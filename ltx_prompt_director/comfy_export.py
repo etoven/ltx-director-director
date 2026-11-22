@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .media import copy_media_for_export, safe_media_filename, unique_media_filename
 from .minimax_reference import reference_inventory, reference_slots
-from .project_archive import materialize_source
+from .missing_media import placeholder, segment_source
 
 FPS = 24
 
@@ -69,9 +69,6 @@ def export_minimax_workflow(path, segments, prompt, references, comfy_root, widt
             for kind in ('image','video','audio')}
     if counts['image']>9 or counts['video']>3 or counts['audio']>3:
         raise ValueError('This ComfyUI node supports at most 9 image inputs, 3 video inputs and 3 standalone audio inputs. Reduce that media type before exporting.')
-    for r in inventory:
-        if 'reference_slot' in r and r['kind']=='audio' and not refs[r['reference_slot']].get('audio_path'):
-            raise ValueError(f"No usable audio track in {r['name']}.")
     total=sum(s.duration for s in segments) or 15.0
     frame_count=max(5, math.ceil((max(5,round(total*FPS)+1)-5)/17)*17+5)
     destination=Path(comfy_root)/'input'
@@ -177,13 +174,16 @@ def export_minimax_workflow(path, segments, prompt, references, comfy_root, widt
         x=420*media_index;y=400
         if kind=='text':continue
         if kind=='image':
-            filename=image_file(ref['image'],ref['name']) if ref else copy_file(materialize_source(segment),segment.name)
+            filename=image_file(ref['image'],ref['name']) if ref else copy_file(segment_source(segment),segment.name)
             loader=g.add(original[338],r['label'],[x,y]);_set_widget(loader,filename,'image')
             if ref is not None:
                 reference_port(loader,0,'ref_images.ref_image_'+str(image_index));image_index+=1
             loaded[r.get('timeline_index',f"ref{r.get('reference_slot')}")]=(loader,0,None,r)
         elif kind=='video':
-            filename=copy_file(ref['path'] if ref else materialize_source(segment),r['name'])
+            source = Path(ref['path']) if ref else segment_source(segment)
+            if not source.is_file():
+                source = placeholder('video', (ref or {}).get('frame_count') or frame_count)
+            filename=copy_file(source,r['name'])
             loader=g.add(original[175],r['label'],[x,y])
             vals=loader['widgets_values'];vals.update(video=filename,force_rate=24,custom_width=0,custom_height=0,
                 frame_load_cap=round(segment.duration*24) if segment else frame_count,skip_first_frames=segment.trim_start or 0 if segment else 0)
@@ -204,7 +204,10 @@ def export_minimax_workflow(path, segments, prompt, references, comfy_root, widt
                     reference_port(loader,2,'ref_video_audios.ref_video_audio_'+str(video_index))
                 video_index+=1
         else:
-            filename=copy_file(ref['audio_path'],Path(ref['name']).stem+'.wav')
+            source = Path(ref.get('audio_path') or ref.get('path') or '')
+            if not source.is_file():
+                source = placeholder('audio', ref.get('frame_count') or frame_count)
+            filename=copy_file(source, Path(ref['name']).stem+'.wav')
             node={'type':'LoadAudio','pos':[x,y],'size':[300,150],'flags':{},'order':0,'mode':0,'inputs':[],
                 'outputs':[{'name':'AUDIO','type':'AUDIO','links':[]}],'properties':{'Node name for S&R':'LoadAudio'},'widgets_values':[filename]}
             loader=g.add(node,r['label']);reference_port(loader,0,'ref_audios.ref_audio_'+str(audio_index));audio_index+=1

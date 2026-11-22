@@ -2,6 +2,7 @@
 from pathlib import Path
 from collections import OrderedDict
 import copy
+import math
 from PySide6.QtCore import Qt, Signal, QRectF, QItemSelectionModel
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPainterPath, QIcon, QActionGroup
 from PySide6.QtWidgets import QScrollArea, QWidget, QListWidget, QAbstractItemView, QMenu
@@ -223,7 +224,12 @@ class ShotTimeline(QScrollArea):
         self._fit=False;self.scale=max(.2,min(500,self.scale*factor));self.resize_canvas()
 
     def set_playhead(self, milliseconds, follow=False):
-        self.playhead=milliseconds/1000;self.canvas.update()
+        previous = self.playhead
+        self.playhead = milliseconds / 1000
+        if previous != self.playhead:
+            for seconds in (previous, self.playhead):
+                x = round(self.LEFT + min(self.total, seconds)*self.scale)
+                self.canvas.update(x-6, 0, 13, self.canvas.height())
         if follow and not self.canvas.scrubbing:
             bar=self.horizontalScrollBar();x=self.LEFT+self.playhead*self.scale
             margin=min(80,self.viewport().width()/4)
@@ -374,7 +380,9 @@ class TimelineCanvas(QWidget):
                     # Filmstrip tiles represent different moments from the source.
                     images=clip['thumbs'] or [clip['preview']]
                     tile_width=76
-                    for offset in range(0,max(1,int(rect.width())),tile_width):
+                    first_tile = max(0, math.floor((event.rect().left()-rect.left()) / tile_width))
+                    last_tile = min(math.ceil(rect.width()/tile_width), math.ceil((event.rect().right()-rect.left()+1)/tile_width))
+                    for offset in range(first_tile * tile_width, last_tile * tile_width, tile_width):
                         time_fraction=min(1,(offset+tile_width/2)/max(1,rect.width()))
                         thumb=images[min(len(images)-1,int(time_fraction*len(images)))]
                         if not thumb.isNull():

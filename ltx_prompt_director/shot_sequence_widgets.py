@@ -90,6 +90,12 @@ class ShotSequencePanel(QWidget):
         self.cache=PreviewCache();self._plan=None;self._worker_running=False
         self._active=False;self._pending=False;self._pending_position=0
         self._desired_playing=False;self._installing=False;self._available_frames=0;self._waiting_position=False
+        self._seek_target = None
+        self._staged_preview = None
+        self._decoder_seek_timer = QTimer(self)
+        self._decoder_seek_timer.setSingleShot(True)
+        self._decoder_seek_timer.setInterval(25)
+        self._decoder_seek_timer.timeout.connect(self.seek_decoder)
         self._build_timer=QTimer(self);self._build_timer.setSingleShot(True);self._build_timer.setInterval(180)
         self._build_timer.timeout.connect(self._start_cached_preview)
         layout=QVBoxLayout(self)
@@ -186,11 +192,12 @@ class ShotSequencePanel(QWidget):
         self._audio_scrub=AudioScrubber(self.preview.player,self)
         self.shots.seek_requested.connect(self.scrub_sequence)
         self.shots.frame_seek_requested.connect(self.step_sequence)
-        self.shots.scrub_started.connect(self._audio_scrub.begin)
+        self.shots.scrub_started.connect(self.begin_sequence_scrub)
         self.shots.scrub_finished.connect(self._audio_scrub.end)
         self.preview.player.positionChanged.connect(self.sequence_position_changed)
         self.preview.player.playbackStateChanged.connect(self.sequence_playback_changed)
-        self.preview.player.mediaStatusChanged.connect(self.sequence_media_status)
+        self.preview.player.mediaStatusChanged.connect(self.handle_preview_media_status, Qt.ConnectionType.QueuedConnection)
+        owner.audio_panel.transport.position_changed.connect(self.follow_uncached_position)
         self.summary=QLabel('No shots yet')
         inspector_layout.addWidget(self.summary)
         self.bake_progress=QProgressBar()
@@ -257,6 +264,9 @@ class ShotSequencePanel(QWidget):
         if self._cancel:self._cancel.set()
         self._cancel=None
         self._available_frames = 0
+        self._seek_target = None
+        self._staged_preview = None
+        self._decoder_seek_timer.stop()
         if not self.owns_preview:
             return
         self._installing = True
@@ -528,6 +538,14 @@ class ShotSequencePanel(QWidget):
         self.sequence_shots.insert(index+1,right)
         self.owner.refresh_timeline();self.shots.setCurrentRow(index+1);self.owner.mark_dirty()
 
+    def begin_sequence_scrub(self):
+        if not self._desired_playing:
+            self._audio_scrub.begin()
+
+    def seek_decoder(self):
+        if self.owns_preview and self.preview._memory_preview and not self._waiting_position and not self._installing:
+            self.preview.seek_to(self._pending_position)
+
     def scrub_sequence(self,milliseconds):
         self.seek_sequence(milliseconds,audible=True)
 
@@ -552,23 +570,78 @@ class ShotSequencePanel(QWidget):
                 self.preview.title.setText('Shot Sequence · RAM preview')
                 self._pending = True
                 self._build_timer.start(0)
-        self.owner.audio_panel.transport.seek(milliseconds, audible=audible)
-        self._pending_position=milliseconds
-        self._waiting_position=milliseconds>=self._available_frames/24*1000
-        if getattr(self.preview,'_memory_preview',False):
-            if milliseconds < self._available_frames/24*1000:
-                if audible and not self._installing:
-                    self._audio_scrub.seek(max(0,min(milliseconds,self.playback_panel.duration)))
-                else:self.playback_panel.seek_to(milliseconds)
-            else:
-                self._audio_scrub.cancel()
-                self._installing=True;self.playback_panel.player.pause();self._installing=False
-        self.shots.set_playhead(milliseconds)
+        self.seek_cached_position(milliseconds, audible)
+
+    def seek_cached_position(self, milliseconds, audible=False):
+        """Keep a requested seek authoritative until the decoder reaches it."""
+        duration = self._plan.count if self._plan else round(self.shots.total * 24)
+        if duration:
+            milliseconds = min(milliseconds, round((duration-1)/24*1000))
+        self._pending_position = max(0, milliseconds)
+        self._seek_target = self._pending_position
+        self._waiting_position = self._pending_position >= self._available_frames / 24 * 1000
+        self.shots.set_playhead(self._pending_position)
+        self.owner.audio_panel.transport.seek(self._pending_position, audible=audible)
+        if self._waiting_position and self._staged_preview:
+            data, frames = self._staged_preview
+            if self._pending_position < frames / 24 * 1000:
+                self.install_preview(data, frames, immediate=True)
+                return
+        if self._waiting_position:
+            self.show_uncached_frame()
+        if not self.preview._memory_preview:
+            return
+        if self._waiting_position:
+            self._audio_scrub.cancel()
+            self._installing = True
+            self.preview._initial_media_autoplay = False
+            self.preview.player.pause()
+            self._installing = self.preview._initial_media_pending
+        elif self._installing and self.preview._initial_media_pending:
+            self.preview._initial_media_position = self._pending_position
+        elif self._desired_playing:
+            if not self._decoder_seek_timer.isActive():
+                self._decoder_seek_timer.start()
+        elif audible:
+            self._audio_scrub.seek(self._pending_position)
+        else:
+            self.preview.seek_to(self._pending_position)
+
+    def show_uncached_frame(self):
+        self.preview.video.hide()
+        self.preview.latent_image.hide()
+        self.preview.condition_text.hide()
+        self.preview.empty.setText('Caching preview…')
+        self.preview.empty.show()
+        audio = self.owner.audio_panel.transport
+        if self._desired_playing and not audio.timer.isActive():
+            audio.position = self._pending_position
+            audio.play()
+
+    def follow_uncached_position(self, milliseconds):
+        audio = self.owner.audio_panel.transport
+        if not self.owns_preview or not audio.timer.isActive() or not self._desired_playing:
+            return
+        if not (self._waiting_position or self._installing):
+            return
+        duration = round((self._plan.count if self._plan else 0) * 1000 / 24)
+        if duration and milliseconds >= duration:
+            self._desired_playing = False
+            self.preview.set_playing_controls(False)
+            audio.pause()
+            milliseconds = duration
+        self._pending_position = milliseconds
+        self._seek_target = milliseconds
+        self.shots.set_playhead(milliseconds, follow=True)
 
     def sequence_position_changed(self,milliseconds):
         if not self.owns_preview:return
         if self._audio_scrub.active:return
-        if getattr(self.preview,'_memory_preview',False) and not self._installing and not self._waiting_position:
+        if self.preview._memory_preview and not self._installing and not self._waiting_position:
+            if self._seek_target is not None:
+                if abs(milliseconds - self._seek_target) > 85:
+                    return
+                self._seek_target = None
             self._pending_position=milliseconds
             self.shots.set_playhead(milliseconds,follow=self.playback_panel.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState)
             audio=self.owner.audio_panel.transport
@@ -579,6 +652,8 @@ class ShotSequencePanel(QWidget):
     def sequence_playback_changed(self,state):
         if not self.owns_preview:return
         if self._audio_scrub.active:return
+        if (self._installing or self._waiting_position) and state != QMediaPlayer.PlaybackState.PlayingState:
+            return
         if not self._installing and state!=QMediaPlayer.PlaybackState.StoppedState:
             self._desired_playing=state==QMediaPlayer.PlaybackState.PlayingState
         audio=self.owner.audio_panel.transport
@@ -590,18 +665,33 @@ class ShotSequencePanel(QWidget):
         else:
             audio.pause()
 
+    def handle_preview_media_status(self, status):
+        if status == self.preview.player.mediaStatus():
+            self.sequence_media_status(status)
+
     def sequence_media_status(self,status):
         if not self.owns_preview:return
         if status in {QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia}:
             self.playback_panel.play.setEnabled(True)
             if self._installing:
-                self._installing=False
+                self._installing = False
                 self.shots.set_playhead(self._pending_position)
-        elif status==QMediaPlayer.MediaStatus.EndOfMedia and self._available_frames < (self._plan.count if self._plan else 0):
-            if self._audio_scrub.active:return
-            # A growing prefix has ended. Resume automatically once more is linked.
-            self._desired_playing=True
-            self._pending_position=round(self._available_frames/24*1000)
+                if self._pending_position >= self._available_frames / 24 * 1000:
+                    self._waiting_position = True
+                    self.preview.player.pause()
+                    self.show_uncached_frame()
+                else:
+                    self.preview.seek_to(self._pending_position)
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia and self._available_frames < (self._plan.count if self._plan else 0):
+            if self._audio_scrub.active or self._installing or self._waiting_position or not self._desired_playing:
+                return
+            # Resume from the end of the old prefix once a longer prefix is ready.
+            self._pending_position = round(self._available_frames / 24 * 1000)
+            self._seek_target = self._pending_position
+            self._waiting_position = True
+            self.show_uncached_frame()
+            if self._staged_preview:
+                self.install_preview(*self._staged_preview, immediate=True)
 
     def install_thumbnails(self,plan,key,images,peaks):
         identity=plan.sources.get(key)
@@ -618,20 +708,30 @@ class ShotSequencePanel(QWidget):
                 last_peak=max(first_peak+1,round(end/total*len(peaks)))
                 self.shots.set_waveform(shot.id,peaks[first_peak:last_peak])
 
-    def install_preview(self,data,frames):
-        if not data:return
-        if not self.owns_preview:
-            self._available_frames=frames
+    def install_preview(self, data, frames, *, immediate=False):
+        if not data or not self.owns_preview:
             return
+        available_until = frames / 24 * 1000
+        if self._pending_position >= available_until:
+            if self._plan and frames == self._plan.count and not self._desired_playing:
+                self._pending_position = round((frames - 1) / 24 * 1000)
+            else:
+                # An incomplete prefix must never clamp a requested seek.
+                return
+        if (not immediate and self.preview._memory_preview and self._desired_playing
+                and self._available_frames / 24 * 1000 - self._pending_position > 350):
+            self._staged_preview = (data, frames)
+            return
+        self._staged_preview = None
+        self._decoder_seek_timer.stop()
         self._audio_scrub.cancel()
-        self._available_frames=frames
-        playable=self._pending_position<frames/24*1000
-        self._waiting_position=not playable
+        self._available_frames = frames
+        self._waiting_position = False
+        self._seek_target = self._pending_position
         self._installing=True
-        self.playback_panel.player.setVideoOutput(self.playback_panel.video)
         self.playback_panel.set_memory_video('Shot Sequence · continuous preview',data,
                                       min(self._pending_position,max(0,round(frames/24*1000)-1)),
-                                      autoplay=self._desired_playing and playable)
+                                      autoplay=self._desired_playing)
         self.playback_panel.export.setEnabled(not self._baking)
         self.playback_panel.export.setText("Bake WebM" if self.owner.workspace_engine == "shot_sequence" else "Export")
 
@@ -666,17 +766,24 @@ class ShotSequencePanel(QWidget):
     def build_preview(self):
         if not self._plan or not self._plan.parts:return
         self._desired_playing=True
-        if self._worker_running:
-            if self._available_frames and not self._installing:self.playback_panel.player.play()
+        if self._staged_preview and self._pending_position < self._staged_preview[1] / 24 * 1000:
+            self.install_preview(*self._staged_preview, immediate=True)
             return
-        if self._available_frames==self._plan.count and getattr(self.preview,"_memory_preview",False) and not self._installing:
-            self.playback_panel.player.play();return
+        if self.preview._memory_preview and not self._waiting_position and not self._installing:
+            self.preview.player.play()
+            if self._worker_running or self._available_frames == self._plan.count:
+                return
+        else:
+            self._waiting_position = True
+            self.show_uncached_frame()
+        if self._worker_running:
+            return
         self._pending=True
         self._build_timer.stop();self._start_cached_preview()
 
     def toggle_sequence_playback(self):
         self._audio_scrub.cancel()
-        if self._available_frames and not self._installing:
+        if self.preview._memory_preview and not self._waiting_position and not self._installing:
             self.playback_panel.toggle_playback()
         elif self._desired_playing or self.owner.audio_panel.transport.playing:
             self._desired_playing=False

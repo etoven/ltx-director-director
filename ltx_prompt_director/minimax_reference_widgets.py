@@ -157,45 +157,35 @@ class MiniMaxReferenceSlot(QFrame):
         return True
 
     def load_path(self, path: str) -> bool:
-        if Path(path).suffix.lower() in TIMELINE_VIDEO_SUFFIXES | AUDIO_SUFFIXES:
-            self._import_serial += 1
-            serial = self._import_serial
-            revision = self.owner.workspace_revision if self.owner else None
-            def imported(value):
-                if serial != self._import_serial or (self.owner and revision != self.owner.workspace_revision):
-                    return
+        self._import_serial += 1
+        serial = self._import_serial
+        revision = self.owner.workspace_revision if self.owner else None
+
+        def current():
+            return serial == self._import_serial and (not self.owner or revision == self.owner.workspace_revision)
+
+        def imported(value):
+            if current():
                 self.set_value(value)
                 self.changed.emit(value)
-            if self.owner:
-                self.filename.setText("Importing media…")
-                self.owner.start_disk_job(import_reference, (path, self.role.currentData(), self.notes.text()),
-                    imported, lambda message:self.error.emit(message))
-            else:
-                try:
-                    imported(import_reference(path,self.role.currentData(),self.notes.text()))
-                except Exception as error:
-                    self.error.emit(str(error))
-                    return False
+
+        def failed(message):
+            if current():
+                self.set_value(self.value)
+                self.error.emit(str(message))
+
+        args = (path, self.role.currentData(), self.notes.text(),
+                self.owner.project_reference_directory() if self.owner else None)
+        if self.owner:
+            self.filename.setText("Importing media…")
+            self.owner.start_disk_job(import_reference, args, imported, failed)
             return True
-        from PySide6.QtGui import QImageReader
-        reader = QImageReader(path)
-        reader.setAutoTransform(True)
-        if reader.supportsAnimation():
-            self.error.emit("Use a still image for this reference slot.")
+        try:
+            imported(import_reference(*args))
+            return True
+        except (OSError, ValueError) as error:
+            failed(error)
             return False
-        image = reader.read()
-        if image.isNull():
-            self.error.emit("That file could not be read as an image.")
-            return False
-        self._import_serial += 1
-        source = Path(path)
-        mime = {'.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.bmp':'image/bmp',
-                '.tif':'image/tiff','.tiff':'image/tiff'}.get(source.suffix.lower(),'image/png')
-        value = {'name':source.name,'image':'data:'+mime+';base64,'+base64.b64encode(source.read_bytes()).decode(),
-                 'role':self.role.currentData(),'notes':self.notes.text()}
-        self.set_value(value)
-        self.changed.emit(value)
-        return True
 
     def browse(self) -> None:
         path = choose_document_open(self, "Choose reference media", "", "Media (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.mp4 *.webm *.mov *.mkv *.wav *.mp3 *.flac *.ogg *.m4a *.aac *.opus)")

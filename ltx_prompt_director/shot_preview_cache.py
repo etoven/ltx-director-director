@@ -45,6 +45,7 @@ def source_identity(shot):
     try:
         stat=path.stat()
         return (str(path.resolve()),stat.st_size,stat.st_mtime_ns)
+    except FileNotFoundError:return ('placeholder', shot.id, shot.name)
     except OSError:return (str(path),None)
 
 
@@ -196,7 +197,7 @@ class PreviewCache:
             return cached
         _check(cancel)
         shot=plan.sources[key]
-        if not shot.media_path:
+        if source_identity(shot)[0] == 'placeholder':
             info=dict(path='',frames=max(1,round(shot.duration*FPS)),audio=False,start_time=0,placeholder=True,name='Waiting for video · '+shot.name)
         else:
             path=materialize_source(shot)
