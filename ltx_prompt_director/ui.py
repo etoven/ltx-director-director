@@ -6290,15 +6290,18 @@ class MainWindow(QMainWindow):
         self.project_type_combo.setFixedHeight(max(metric(24), self.project_type_combo.fontMetrics().height() + metric(7)))
         self.references_button.setFixedSize(metric(32), metric(30))
         self.references_button.setIconSize(QSize(metric(22), metric(22)))
+        content_height = metric(26) - 2
+        compact_height = f'border-width:1px;min-height:{content_height}px;max-height:{content_height}px'
         for option in (self.hdr, self.sfx, self.spoken_dialog, self.reduce_music):
-            option.setStyleSheet(f'padding:0 {metric(5)}px;min-height:0')
+            option.setStyleSheet(f'padding:0 {metric(5)}px;{compact_height}')
             option.setMinimumWidth(0)
             option.setFixedWidth(option.fontMetrics().horizontalAdvance(option.text()) + metric(12))
         sound_buttons = (self.hdr, self.sfx, self.spoken_dialog)
         choice_width = max(button.width() for button in sound_buttons)
         for button in sound_buttons:
             button.setFixedWidth(choice_width)
-        self.voice_options_button.setStyleSheet('QToolButton::menu-indicator{image:none;width:0}')
+        self.voice_options_button.setStyleSheet(
+            f'QToolButton{{padding:0;{compact_height}}} QToolButton::menu-indicator{{image:none;width:0}}')
         self.voice_options_button.setFixedSize(metric(26), metric(26))
         self.voice_options_button.setIconSize(QSize(metric(15), metric(15)))
         self.segment_meta.layout().setContentsMargins(0, 0, 0, 0)
@@ -6306,10 +6309,10 @@ class MainWindow(QMainWindow):
         self.duration_control.setStyleSheet('#outputSizeControl{background:transparent;border:0}')
         for spinner in (self.requested_length, self.duration_spin):
             spinner.setStyleSheet(f'background:#252733;border:1px solid #444956;border-radius:{metric(4)}px;'
-                                  f'padding-top:0;padding-bottom:0;padding-left:{metric(6)}px;min-height:0')
+                                  f'padding-top:0;padding-bottom:0;padding-left:{metric(6)}px;{compact_height}')
         frame_width = max(button.fontMetrics().horizontalAdvance(button.text()) for button in (self.start_button, self.end_button))
         for button in (self.start_button, self.end_button):
-            button.setStyleSheet(f'padding:0 {metric(6)}px;min-height:0')
+            button.setStyleSheet(f'padding:0 {metric(6)}px;{compact_height}')
             button.setFixedWidth(frame_width + metric(14))
         for widget in (self.sequence_bar, self.requested_length, self.segment_meta,
                        self.hdr, self.sfx, self.spoken_dialog, self.voice_options_button, self.reduce_music,

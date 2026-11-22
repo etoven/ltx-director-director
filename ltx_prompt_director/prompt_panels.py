@@ -150,8 +150,10 @@ class DockPromptSurface(PromptSurface):
         self.segment_more.setFixedSize(metric(26), metric(26))
         self.segment_more.setIconSize(QSize(metric(16), metric(16)))
         width = max(button.fontMetrics().horizontalAdvance(button.text()) for button in self.segment_commands)
+        content_height = metric(26) - 2
         for button in self.segment_commands:
-            button.setStyleSheet(f'padding:0 {metric(6)}px;min-height:0')
+            button.setStyleSheet(f'padding:0 {metric(6)}px;border-width:1px;'
+                                 f'min-height:{content_height}px;max-height:{content_height}px')
             button.setFixedSize(width + metric(24), metric(26))
         self.overflow_controls.setSpacing(metric(4))
         self.overflow_controls.setContentsMargins(metric(8), metric(8), metric(8), metric(8))
