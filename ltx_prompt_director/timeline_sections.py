@@ -1,6 +1,33 @@
 """Top-aligned NLA lanes with one visible time navigation surface."""
-from PySide6.QtCore import QObject, QEvent, QPoint, Qt, QTimer
+from PySide6.QtCore import QObject, QEvent, QPoint, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QFrame, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+
+from .studio_ui import paint_timeline_grid
+
+
+class TimelineGrid(QWidget):
+    def __init__(self, owner, parent):
+        super().__init__(parent)
+        self.owner = owner
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.installEventFilter(owner.studio)
+
+    def paintEvent(self, event):
+        owner = self.owner
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), QColor('#141e23'))
+        gutter = owner.studio.dialogue.label_width()
+        painter.fillRect(0, 0, gutter, self.height(), QColor('#142027'))
+        origin = gutter - owner.timeline.horizontalScrollBar().value()
+        bounds = QRectF(gutter, 0, self.width() - gutter, self.height())
+        scale = owner.pixels_per_second
+        paint_timeline_grid(painter, bounds, origin, scale)
+        if owner.ruler.playhead is not None:
+            x = round(origin + owner.ruler.playhead * scale)
+            if gutter <= x < self.width():
+                painter.setPen(QColor('#f2c96b'))
+                painter.drawLine(x, 0, x, self.height())
 
 
 class TimelineSections(QObject):
@@ -29,6 +56,8 @@ class TimelineSections(QObject):
         lanes.addWidget(owner.timeline_shell)
         lanes.addWidget(owner.studio.dialogue)
         lanes.addWidget(audio.scroll, 1)
+        self.empty_lane_space = TimelineGrid(owner, self.tracks)
+        lanes.addWidget(self.empty_lane_space, 1)
         audio.scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         audio.handle.hide()
         audio.collapse.hide()
@@ -89,7 +118,9 @@ class TimelineSections(QObject):
             owner.shot_sequence_panel.shots.attach_audio(audio)
         else:
             owner.shot_sequence_panel.shots.detach_audio()
-        audio.scroll.setVisible(not sequence and owner.workspace_engine != 'minimax_frames')
+        show_audio = not sequence and owner.studio.supports_conditioning_audio()
+        audio.scroll.setVisible(show_audio)
+        self.empty_lane_space.setVisible(not show_audio)
         audio.body.show()
         self.frame.setVisible(not sequence and not owner.prompt_only_workspace)
         for index, widget in enumerate((owner.timeline_cache_coverage, owner.timeline_bottom_scroll), 1):

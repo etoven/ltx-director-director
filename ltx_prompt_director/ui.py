@@ -1310,6 +1310,8 @@ class ProjectPreviewPanel(QWidget):
         if latent is not None and latent.active:return
         if self._static_latent_active and not self._awaiting_render_frame:return
         if not frame.isValid():return
+        if self._memory_preview and self._awaiting_render_frame and self._initial_media_pending:
+            return
         image = frame.toImage()
         if not image.isNull():
             self.current_frame = image.copy()
@@ -1406,7 +1408,7 @@ class ProjectPreviewPanel(QWidget):
             self._memory_buffer = None
 
     def set_memory_video(self, name: str, data: bytes, position: int = 0, autoplay: bool = True) -> None:
-        self.clear_project()
+        self.clear_project(preserve_frame=self._memory_preview)
         self.title.setText(name)
         self._memory_preview = True
         self._initial_media_position = max(0,position)
@@ -1517,11 +1519,17 @@ class ProjectPreviewPanel(QWidget):
         self.export.setEnabled(False)
         self.fullscreen.setEnabled(False)
 
-    def clear_project(self) -> None:
-        self.pending_preview_path=''
-        self._awaiting_render_frame = False
-        self._latent_pixmap = None
-        self._static_latent_active=False;self.latent_image.hide();self.condition_text.hide();self.play.setEnabled(True)
+    def clear_project(self, *, preserve_frame=False) -> None:
+        self.pending_preview_path = ''
+        if preserve_frame:
+            self.hold_render_frame()
+        else:
+            self._awaiting_render_frame = False
+            self._latent_pixmap = None
+            self._static_latent_active = False
+            self.latent_image.hide()
+        self.condition_text.hide()
+        self.play.setEnabled(True)
         self.release_memory_video()
         self._generation_preview_active = False
         self._memory_preview = False
@@ -1529,13 +1537,14 @@ class ProjectPreviewPanel(QWidget):
         self._source_generation += 1
         if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
             self.player.stop()
-        self.current_frame = None
+        if not preserve_frame:
+            self.current_frame = None
         if not self.player.source().isEmpty():
             self.player.setSource(QUrl())
         self.title.setText("No saved project selected")
         self.video.hide()
         self.empty.setText("Save or open a project, then drop a rendered video here")
-        self.empty.show()
+        self.empty.setVisible(not self._awaiting_render_frame)
         self.choose.setEnabled(False)
         self.export.setEnabled(False)
         self.fullscreen.setEnabled(False)

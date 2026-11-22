@@ -279,13 +279,16 @@ class StudioController(QObject):
         warning=QFrame();warning.setObjectName('keyframesAudioWarning')
         warning.setStyleSheet('#keyframesAudioWarning{background:#4b401c;color:#ffe6a1;border:0;border-radius:0;}')
         warning_row=QHBoxLayout(warning);warning_row.setContentsMargins(7,1,7,1)
-        warning_row.addWidget(QLabel('Audio will not extend properly between groups in keyframes mode.'))
+        warning_text = QLabel('Audio will not extend properly between groups in keyframes mode.')
+        warning_text.setWordWrap(True)
+        warning_row.addWidget(warning_text)
         dismiss=QPushButton('×');dismiss.setFixedWidth(24)
         def dismiss_warning():
             owner.grouped_sequence.data['audioWarningDismissed']=True
             warning.hide();owner.mark_dirty()
         dismiss.clicked.connect(dismiss_warning);warning_row.addWidget(dismiss)
-        owner.keyframes_audio_warning=warning;warning.hide();stack_layout.insertWidget(0,warning)
+        owner.keyframes_audio_warning = warning
+        warning.hide()
         # One bottom scrollbar owns horizontal navigation for all lanes.
         owner.timeline_cache_coverage=CacheCoverage(root);outer.addWidget(owner.timeline_cache_coverage)
         owner.timeline_bottom_scroll=QScrollBar(Qt.Orientation.Horizontal,root);outer.addWidget(owner.timeline_bottom_scroll)
@@ -329,6 +332,7 @@ class StudioController(QObject):
         settings = QWidget()
         settings.setMinimumWidth(460)
         settings_layout = QVBoxLayout(settings)
+        settings_layout.addWidget(warning)
         settings_layout.addWidget(owner.sequence_options_scroll)
         settings_layout.addWidget(owner.conditioning_guide)
         self.timeline_options = self.options_button(bar, '⚙', 'Timeline and generation settings', settings)
@@ -511,6 +515,8 @@ class StudioController(QObject):
         self.playhead.setGeometry(x, 0, 1, o.timeline.viewport().height())
         self.playhead.raise_()
         self.dialogue.update()
+        if hasattr(o, 'timeline_sections'):
+            o.timeline_sections.empty_lane_space.update()
 
     def populate_add_menu(self):
         o = self.owner
@@ -589,6 +595,19 @@ STUDIO_STYLE += '''
 '''
 
 
+def paint_timeline_grid(painter, bounds, origin, scale):
+    if bounds.isEmpty() or scale <= 0:
+        return
+    step = max(1, math.ceil(48 / scale))
+    first = max(0, math.ceil((bounds.left() - origin) / scale / step) * step)
+    last = math.floor((bounds.right() - origin) / scale)
+    painter.setPen(QColor('#2c3d46'))
+    for second in range(first, last + 1, step):
+        x = origin + second * scale
+        painter.drawLine(QRectF(x, bounds.y(), 0, bounds.height()).topLeft(),
+                         QRectF(x, bounds.y(), 0, bounds.height()).bottomLeft())
+
+
 def paint_audio(canvas, event):
     panel=canvas.panel;p=QPainter(canvas);p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.fillRect(event.rect(),QColor('#141e23'))
@@ -597,11 +616,8 @@ def paint_audio(canvas, event):
     p.fillRect(QRectF(visible,0,right-visible,canvas.TOP),QColor('#111b20'))
     for lane in range(lanes):
         p.fillRect(QRectF(visible,canvas.TOP+lane*canvas.ROW,right-visible,canvas.ROW),QColor('#19262d' if lane%2==0 else '#142027'))
-    step=1
-    while step*scale<48:step+=1
-    for second in range(max(0,math.floor((visible-left)/scale/step)*step),max(1,math.ceil((right-left)/scale))+1,step):
-        x=left+second*scale
-        p.setPen(QColor('#2c3d46'));p.drawLine(QRectF(x,canvas.TOP,0,canvas.height()-canvas.TOP).topLeft(),QRectF(x,canvas.TOP,0,canvas.height()-canvas.TOP).bottomLeft())
+    paint_timeline_grid(p, QRectF(visible + left, canvas.TOP, right - visible - left,
+                                  canvas.height() - canvas.TOP), left, scale)
 
     solo=any(getattr(c,'solo',False) for c in panel.clips)
     p.save()

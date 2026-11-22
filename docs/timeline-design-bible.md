@@ -12,7 +12,7 @@ Director uses one NLA editor in every timeline workspace. The workspace decides 
 | Shot Sequence | Video A/B, linked source audio A/B, conditioning audio | Continuous Shot Sequence preview |
 | Prompt Refinement | Prompt editor | No editing timeline |
 
-MiniMax Keyframes retains its existing conditioning-audio restriction. The conditioning image guide is available in the Timeline settings menu, outside the timed lanes. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
+MiniMax Keyframes keeps the same group brackets, cue pills, time grid, and playhead as MiniMax References. Its audio limitation and the conditioning image guide are available in Timeline settings. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
 
 ## Timeline conventions
 
@@ -20,7 +20,7 @@ MiniMax Keyframes retains its existing conditioning-audio restriction. The condi
 - Use one time ruler, horizontal scroll position, zoom scale, and gold playhead across the lane stack. Ctrl+wheel zooms around the pointer in timeline workspaces. A lane added later uses the same time-to-pixel mapping. Scroll the lane area when it cannot fit.
 - Put dialogue, subtitle, and conditioning audio strips on the same lane grid. Use rounded pills, elide text at narrow widths, and retain accessible labels or tooltips for icon controls.
 - Start with 28 logical pixels for toolbar buttons, 32 for cue and audio lanes, and 56 for completed-shot thumbnail lanes at 100% scale. Prompt cards retain their inline editing controls within a fixed-height lane.
-- Top-align lanes, properties, and preview content. Open timeline settings and shot properties from the toolbar. Let the lane canvas fill the usable dock height. Keep the lane heights consistent and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
+- Top-align lanes, properties, and preview content. Open timeline settings and shot properties from the toolbar. Continue the time grid and playhead below the last lane to fill the usable dock height. Keep lane heights fixed at a given UI scale and leave sizing to the outer docks. Store dock sizes by workspace and restore them after the mode settles.
 - Put conditioning audio controls in the toolbar’s Audio menu. Use one track filter and a monitor-volume menu. Open clip properties in a dialog for the selected strip.
 - Keep a working action reachable after moving it. This includes import, replace, reorder, trim, split, source project, pending edit approval, mute, solo, track filters, and generation options.
 
@@ -34,7 +34,7 @@ MiniMax Keyframes retains its existing conditioning-audio restriction. The condi
 
 Keep the only playback transport in the NLA toolbar. The ruler and editable time field operate the same editing position. Click a Render Queue tile to show that render, including when the tile is already selected. Scrubbing the NLA during sampling starts editing playback at the scrub position. Only a render with a known time mapping drives the NLA playhead. Use the source's export action, including Bake WebM for Shot Sequence.
 
-While the Shot Sequence cache builds, show a placeholder for unavailable frames and keep playback and scrubbing responsive. Resume video at the current playhead when the requested frame becomes available.
+While the Shot Sequence cache builds, show a placeholder when the playhead requests an unavailable frame and keep playback and scrubbing responsive. Keep a ready frame visible while refreshing the cached video. Resume video at the current playhead when the requested frame becomes available.
 
 A playable cast uses receiver playback and time as the transport state. Live sampling uses the existing cast canvas. Keep the local monitoring audio silent during receiver playback.
 

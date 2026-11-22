@@ -31,6 +31,7 @@ class ExtensionBrackets(QWidget):
         super().__init__()
         self.owner=owner
         self.setFixedHeight(42)
+        self.setMouseTracking(True)
         self.setToolTip('Each bracket is one render block. Select a segment to edit that group using the timeline settings below. Joins blend without adding time.')
 
     def spans(self):
@@ -45,6 +46,16 @@ class ExtensionBrackets(QWidget):
                 gap=self.owner.extension_chrome()[row]
                 result.append([segment.render_group,rect.left()+gap,rect.right()])
         return result
+
+    def mouseMoveEvent(self, event):
+        groups = list(self.owner.render_groups())
+        for group, left, right in self.spans():
+            if left <= event.position().x() <= right:
+                self.setToolTip(f'Group {groups.index(group)+1} · {self.owner.render_group_duration(group):g} s')
+                break
+        else:
+            self.setToolTip('Select a render group')
+        super().mouseMoveEvent(event)
 
     def mousePressEvent(self,event):
         if event.button()==Qt.MouseButton.LeftButton:
@@ -67,9 +78,13 @@ class ExtensionBrackets(QWidget):
             left+=3;right-=3
             painter.drawLine(left,25,left,9);painter.drawLine(left,9,right,9);painter.drawLine(right,9,right,25)
             length=self.owner.render_group_duration(group)
-            title=f'Group {list(self.owner.render_groups()).index(group)+1} · {length:g} s'
+            group_label = f'Group {list(self.owner.render_groups()).index(group)+1}'
+            title = f'{group_label} · {length:g} s'
             visible_left=max(0,left);visible_right=min(self.width(),right)
-            label=painter.fontMetrics().elidedText(title,Qt.TextElideMode.ElideRight,max(0,visible_right-visible_left-12))
+            available = max(0, visible_right-visible_left-12)
+            metrics = painter.fontMetrics()
+            label = title if metrics.horizontalAdvance(title) <= available else group_label
+            label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, available)
             width=painter.fontMetrics().horizontalAdvance(label)+10
             rect=QRectF((visible_left+visible_right-width)/2,0,width,19)
             painter.fillRect(rect,QColor('#171f24'));painter.drawText(rect,Qt.AlignmentFlag.AlignCenter,label)

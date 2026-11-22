@@ -50,7 +50,10 @@ def test_reference_look_preserves_current_timeline_controls(tmp_path):
             assert [item.prompt for item in w.segments]==[text*4,'Enter text prompt…']
             w.timeline_dock.widget().grab().save(str(tmp_path/'reference-timeline.png'))
             w.set_project_type('minimax_frames');APP.processEvents()
-            assert w.audio_panel.isHidden() and w.studio.dialogue.isVisible()
+            assert not w.studio.audio_options.isVisible() and w.studio.dialogue.isVisible()
+            assert w.timeline_shell.y() == 0
+            assert w.studio.dialogue.y() == w.timeline_shell.height()
+            assert w.timeline_sections.empty_lane_space.height() > 0
             w.timeline_dock.widget().grab().save(str(tmp_path/'reference-keyframes.png'))
         finally:
             w.grouped_sequence.timer.stop();w.shot_sequence_panel.deactivate();w.render_queue.shutdown();w.close()

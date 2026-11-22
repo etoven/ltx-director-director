@@ -597,7 +597,15 @@ class ShotSequencePanel(QWidget):
             self.preview._initial_media_autoplay = False
             self.preview.player.pause()
             self._installing = self.preview._initial_media_pending
-        elif self._installing and self.preview._initial_media_pending:
+            return
+        if not self.preview.empty.isHidden():
+            if self.preview.current_frame is not None:
+                self.preview.hold_render_frame()
+                self.preview.empty.hide()
+            else:
+                self.preview._static_latent_active = False
+                self.preview._awaiting_render_frame = True
+        if self._installing and self.preview._initial_media_pending:
             self.preview._initial_media_position = self._pending_position
         elif self._desired_playing:
             if not self._decoder_seek_timer.isActive():
@@ -608,6 +616,8 @@ class ShotSequencePanel(QWidget):
             self.preview.seek_to(self._pending_position)
 
     def show_uncached_frame(self):
+        self.preview._awaiting_render_frame = False
+        self.preview._static_latent_active = True
         self.preview.video.hide()
         self.preview.latent_image.hide()
         self.preview.condition_text.hide()
@@ -689,9 +699,10 @@ class ShotSequencePanel(QWidget):
             self._pending_position = round(self._available_frames / 24 * 1000)
             self._seek_target = self._pending_position
             self._waiting_position = True
-            self.show_uncached_frame()
-            if self._staged_preview:
+            if self._staged_preview and self._pending_position < self._staged_preview[1] / 24 * 1000:
                 self.install_preview(*self._staged_preview, immediate=True)
+            else:
+                self.show_uncached_frame()
 
     def install_thumbnails(self,plan,key,images,peaks):
         identity=plan.sources.get(key)
