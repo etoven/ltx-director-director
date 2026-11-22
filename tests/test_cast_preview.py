@@ -49,7 +49,7 @@ def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
             panel=w.project_preview_panel;panel.set_project('Fixture clip',str(video))
             image=QImage(128,96,QImage.Format.Format_RGB888);image.fill(QColor('#20a050'));panel.current_frame=image
             wait_for(panel.fullscreen.isEnabled)
-            assert panel.preview_header.layout().itemAt(0).widget() is cast.button
+            assert cast.button is panel.embedded_cast and cast.button.parentWidget() is panel.embedded_cast_strip
             assert cast.button.isVisible() and panel.embedded_play.isVisible()
             panel.fullscreen.click()
             fullscreen = panel.fullscreen_window

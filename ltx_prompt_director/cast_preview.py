@@ -124,10 +124,12 @@ class CastPreviewController(QObject):
         self.source='video';self.signature=None;self.busy=False;self.generation=0;self.closed=threading.Event()
         self.snapshot=None;self.snapshot_key=None;self.retry_after=0
         preview = owner.project_preview_panel
-        self.button = preview.add_preview_action('cast', 'Cast', first=True)
+        self.button = preview.embedded_cast
         self.button.setObjectName('castPreview')
         self.fullscreen_button = preview.fullscreen_window.cast
         self.fullscreen_button.show()
+        preview.controls_overlay.set_available(top=True)
+        preview.fullscreen_window.controls_overlay.set_available(top=True)
         self.cast_icon = self.button.icon()
         self.connected_icon = QIcon(str(files('ltx_prompt_director').joinpath('assets/toolbar-cast-connected.svg')))
         self.update_cast_button()

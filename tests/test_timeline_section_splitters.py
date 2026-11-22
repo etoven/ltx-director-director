@@ -53,7 +53,7 @@ def test_stock_modes_share_top_aligned_nla_without_inner_handles(tmp_path):
             actions = (preview.choose, preview.export, preview.fullscreen)
             assert all(preview.preview_header.isAncestorOf(action) and not action.icon().isNull()
                        for action in actions)
-            assert preview.preview_header.layout().itemAt(0).widget() is director.cast_preview.button
+            assert director.cast_preview.button is preview.embedded_cast
             timeline_actions = (studio.add, *studio.frame_buttons, preview.play, preview.stop,
                                 director.studio_snap, director.timeline_fit_button, studio.tools,
                                 studio.audio_options, studio.shot_options,

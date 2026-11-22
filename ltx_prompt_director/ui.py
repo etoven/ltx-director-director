@@ -19,16 +19,17 @@ from importlib.resources import files
 from pathlib import Path
 from uuid import uuid4
 
+from .video_overlays import VideoControlOverlay
 from .video_runtime import configure_playback
 configure_playback()
 
 from PySide6.QtCore import QBuffer, QIODevice, QDateTime, QEasingCurve, QEvent, QEventLoop, QItemSelectionModel, QMimeData, QObject, QRunnable, QPoint, QRectF, QSettings, QSize, QSizeF, QStandardPaths, Qt, QThreadPool, QTimer, QUrl, QVariantAnimation, Signal, Slot
-from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QCursor, QDrag, QIcon, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QPalette, QTextCharFormat, QTextCursor, QTextOption
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame
-from PySide6.QtMultimediaWidgets import QGraphicsVideoItem, QVideoWidget
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QCursor, QDrag, QIcon, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QTextCharFormat, QTextCursor, QTextOption
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
+from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSlider, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QColorDialog, QDateTimeEdit, QDockWidget, QGraphicsOpacityEffect, QGraphicsScene, QGraphicsView, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
+    QColorDialog, QDateTimeEdit, QDockWidget, QGraphicsScene, QGraphicsView, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
     QListWidget, QListWidgetItem, QSplitter, QStackedLayout, QStackedWidget, QTabBar, QTabWidget, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QProgressBar, QPlainTextEdit, QStatusBar, QStyle, QStyledItemDelegate, QStyleOptionSlider, QStyleOptionViewItem, QTextEdit, QToolBar, QToolButton, QToolTip, QVBoxLayout, QWidget, QWidgetAction,
 )
@@ -1010,7 +1011,7 @@ class SeekSlider(QSlider):
         if event.button()==Qt.MouseButton.LeftButton:self.scrub_finished.emit()
 
 
-class ProjectVideoWidget(QVideoWidget):
+class ProjectVideoWidget(QGraphicsView):
     video_dropped = Signal(str)
     drag_active_changed = Signal(bool)
     play_requested = Signal()
@@ -1022,12 +1023,26 @@ class ProjectVideoWidget(QVideoWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setScene(QGraphicsScene(self))
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setBackgroundBrush(QColor("black"))
+        self.item = QGraphicsVideoItem()
+        self.scene().addItem(self.item)
         self.setAcceptDrops(True)
-        self.setAutoFillBackground(True)
-        palette=self.palette();palette.setColor(QPalette.ColorRole.Window,QColor('#000000'));self.setPalette(palette)
-        self.setStyleSheet('background-color:#000000;')
         self.setMinimumSize(160, 90)
         self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored)
+
+    @Slot(result=QVideoSink)
+    def videoSink(self):
+        return self.item.videoSink()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        size = QSizeF(self.viewport().size())
+        self.item.setSize(size)
+        self.setSceneRect(QRectF(0, 0, size.width(), size.height()))
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1056,9 +1071,12 @@ class ProjectVideoWidget(QVideoWidget):
 
     def dropEvent(self, event) -> None:
         self.drag_active_changed.emit(False)
-        path = event.mimeData().urls()[0].toLocalFile()
-        self.video_dropped.emit(path)
-        event.acceptProposedAction()
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile() and Path(urls[0].toLocalFile()).suffix.lower() in self.VIDEO_SUFFIXES:
+            self.video_dropped.emit(urls[0].toLocalFile())
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
 
 def video_frame_menu(surface, event):
@@ -1067,42 +1085,6 @@ def video_frame_menu(surface, event):
     menu.addAction("Copy Current Frame to Clipboard", lambda: surface.copy_frame_requested.emit())
     menu.exec(event.globalPos())
     event.accept()
-
-
-class FullscreenVideoSurface(QGraphicsView):
-    fullscreen_requested = Signal()
-    export_frame_requested = Signal()
-    copy_frame_requested = Signal()
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setScene(QGraphicsScene(self))
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setBackgroundBrush(QColor("black"))
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        self.item = QGraphicsVideoItem()
-        self.scene().addItem(self.item)
-
-    def videoSink(self):
-        return self.item.videoSink()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        size = QSizeF(self.viewport().size())
-        self.item.setSize(size)
-        self.setSceneRect(QRectF(0, 0, size.width(), size.height()))
-
-    def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.fullscreen_requested.emit()
-            event.accept()
-        else:
-            super().mouseDoubleClickEvent(event)
-
-    def contextMenuEvent(self, event):
-        video_frame_menu(self, event)
 
 
 class WorkflowDropList(QListWidget):
@@ -1217,8 +1199,6 @@ class ProjectFilesPanel(QWidget):
 
 
 class FullscreenVideoDialog(QDialog):
-    CONTROL_IDLE_MS = 1800
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("fullscreenPlayer")
@@ -1227,7 +1207,8 @@ class FullscreenVideoDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.video = FullscreenVideoSurface(self)
+        self.video = ProjectVideoWidget(self)
+        self.video.setAcceptDrops(False)
         layout.addWidget(self.video, 1)
         self.still = QLabel()
         self.still.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1237,7 +1218,6 @@ class FullscreenVideoDialog(QDialog):
         self.held_frame = QPixmap()
         layout.addWidget(self.still, 1)
         self.bottom_controls = QFrame(self)
-        self.bottom_controls.setObjectName("fullscreenBottomControls")
         controls_layout = QVBoxLayout(self.bottom_controls)
         controls_layout.setContentsMargins(16, 20, 16, 10)
         controls_layout.setSpacing(2)
@@ -1262,45 +1242,15 @@ class FullscreenVideoDialog(QDialog):
         buttons.addWidget(exit_button)
         controls_layout.addLayout(buttons)
         self.top_controls = QFrame(self)
-        self.top_controls.setObjectName("fullscreenTopControls")
         header = QHBoxLayout(self.top_controls)
         header.setContentsMargins(16, 10, 16, 16)
         header.addStretch()
         header.addWidget(self.cast)
-        self.control_surfaces = (self.top_controls, self.bottom_controls)
-        self.control_opacity = []
-        for surface in self.control_surfaces:
-            effect = QGraphicsOpacityEffect(surface)
-            effect.setOpacity(1)
-            surface.setGraphicsEffect(effect)
-            self.control_opacity.append(effect)
-        self.fade = QVariantAnimation(self)
-        self.fade.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.fade.valueChanged.connect(self.set_control_opacity)
-        self.fade.finished.connect(self.finish_control_fade)
-        self.idle = QTimer(self)
-        self.idle.setSingleShot(True)
-        self.idle.setInterval(self.CONTROL_IDLE_MS)
-        self.idle.timeout.connect(self.fade_controls)
-        self.keyboard_navigation = False
+        self.controls_overlay = VideoControlOverlay(
+            self, self.top_controls, self.bottom_controls, self.cast, self.seek)
+        self.controls_overlay.set_available(bottom=True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        for widget in (self, *self.findChildren(QWidget)):
-            widget.setMouseTracking(True)
-        self.setStyleSheet("""
-            #fullscreenPlayer {background:#000}
-            #fullscreenTopControls {border:0;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                stop:0 rgba(8,12,18,210),stop:1 rgba(8,12,18,0))}
-            #fullscreenBottomControls {border:0;background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                stop:0 rgba(8,12,18,0),stop:.6 rgba(8,12,18,190),stop:1 rgba(8,12,18,235))}
-            #fullscreenPlayer QLabel {background:transparent;color:#f2f6fb}
-            #fullscreenPlayer QToolButton {background:transparent;border:1px solid transparent;padding:0;min-height:0}
-            #fullscreenPlayer QToolButton:hover {background:rgba(242,246,251,35);border-radius:5px}
-            #fullscreenPlayer QToolButton:focus {border-color:#8ac3df;border-radius:5px}
-            #fullscreenPlayer QSlider {min-height:22px;background:transparent}
-            #fullscreenPlayer QSlider::groove:horizontal {height:4px;background:rgba(242,246,251,75);border-radius:2px}
-            #fullscreenPlayer QSlider::sub-page:horizontal {background:#8ac3df;border-radius:2px}
-            #fullscreenPlayer QSlider::handle:horizontal {width:12px;margin:-4px 0;background:#f2f6fb;border-radius:6px}
-        """)
+        self.setStyleSheet("#fullscreenPlayer{background:#000}")
 
     def action_button(self, icon, label):
         button = QToolButton()
@@ -1313,70 +1263,7 @@ class FullscreenVideoDialog(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        QApplication.instance().installEventFilter(self)
-        self.keyboard_navigation = False
         self.setFocus()
-        self.fade.stop()
-        self.set_control_opacity(1)
-        self.reveal_controls()
-
-    def hideEvent(self, event):
-        QApplication.instance().removeEventFilter(self)
-        self.idle.stop()
-        self.fade.stop()
-        super().hideEvent(event)
-
-    def eventFilter(self, widget, event):
-        if not isinstance(widget, QWidget) or (widget is not self and not self.isAncestorOf(widget)):
-            return False
-        kind = event.type()
-        if kind in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress):
-            self.keyboard_navigation = False
-            self.reveal_controls()
-        elif kind == QEvent.Type.KeyPress:
-            if event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
-                self.keyboard_navigation = True
-            self.reveal_controls()
-        return False
-
-    def reveal_controls(self):
-        self.idle.start()
-        if self.bottom_controls.isHidden():
-            self.bottom_controls.show()
-            self.bottom_controls.raise_()
-        if self.top_controls.isHidden() and not self.cast.isHidden():
-            self.top_controls.show()
-            self.top_controls.raise_()
-        self.animate_controls(1, 140)
-
-    def fade_controls(self):
-        popup = QApplication.activePopupWidget()
-        if (self.seek.isSliderDown() or self.keyboard_navigation
-                or self.bottom_controls.underMouse() or self.cast.underMouse()
-                or (popup is not None and self.isAncestorOf(popup))):
-            self.idle.start()
-            return
-        self.animate_controls(0, 240)
-
-    def animate_controls(self, opacity, duration):
-        if self.fade.state() == QVariantAnimation.State.Running and self.fade.endValue() == opacity:
-            return
-        current = self.control_opacity[0].opacity()
-        self.fade.stop()
-        if current != opacity:
-            self.fade.setDuration(duration)
-            self.fade.setStartValue(current)
-            self.fade.setEndValue(float(opacity))
-            self.fade.start()
-
-    def set_control_opacity(self, opacity):
-        for effect in self.control_opacity:
-            effect.setOpacity(opacity)
-
-    def finish_control_fade(self):
-        if self.control_opacity[0].opacity() == 0:
-            for surface in self.control_surfaces:
-                surface.hide()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_K):
@@ -1420,10 +1307,6 @@ class FullscreenVideoDialog(QDialog):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.resize_still()
-        top = self.top_controls.sizeHint().height()
-        bottom = self.bottom_controls.sizeHint().height()
-        self.top_controls.setGeometry(0, 0, self.width(), top)
-        self.bottom_controls.setGeometry(0, self.height() - bottom, self.width(), bottom)
 
     def show_video(self):
         self.held_frame = QPixmap()
@@ -1521,23 +1404,41 @@ class ProjectPreviewPanel(QWidget):
         display_layout.setSpacing(4)
         display_layout.addWidget(self.video_surface, 1)
         layout.addWidget(self.preview_display, 1)
-        self.embedded_transport = QWidget()
-        seek_row = QHBoxLayout(self.embedded_transport)
-        seek_row.setContentsMargins(0, 0, 0, 0)
-        seek_row.setSpacing(4)
+        self.embedded_transport = QFrame(self.preview_display)
+        transport = QVBoxLayout(self.embedded_transport)
+        transport.setContentsMargins(3, 0, 3, 2)
+        transport.setSpacing(2)
         self.position = QLabel("00:00 / 00:00")
+        self.position.setObjectName("videoOverlayTime")
         self.seek = SeekSlider(Qt.Orientation.Horizontal)
+        self.seek.setAccessibleName("Seek video")
         self.seek.setRange(0, 0)
         self.seek.seek_requested.connect(self.seek_to)
+        transport.addWidget(self.seek)
         self.transport_in_timeline = False
         self.play = QToolButton()
         self.play.clicked.connect(self.toggle_playback)
         self.stop = QToolButton()
         self.stop.setIcon(studio_icon('stop'))
-        self.stop.setFixedWidth(28)
         self.stop.setToolTip("Stop")
         self.stop.setAccessibleName("Stop playback")
         self.stop.clicked.connect(self.stop_playback)
+        self.embedded_copy = self.preview_action(self.embedded_transport, "copy-frame", "Copy current frame")
+        self.embedded_copy.clicked.connect(self.copy_current_frame)
+        self.embedded_buttons = QHBoxLayout()
+        self.embedded_buttons.addStretch()
+        for control in (self.play, self.stop, self.embedded_copy, self.position):
+            self.embedded_buttons.addWidget(control)
+        self.embedded_buttons.addStretch()
+        transport.addLayout(self.embedded_buttons)
+        self.embedded_cast_strip = QFrame(self.preview_display)
+        cast_row = QHBoxLayout(self.embedded_cast_strip)
+        cast_row.setContentsMargins(0, 0, 0, 0)
+        self.embedded_cast = self.preview_action(self.embedded_cast_strip, "cast", "Cast")
+        cast_row.addWidget(self.embedded_cast)
+        self.controls_overlay = VideoControlOverlay(
+            self.preview_display, self.embedded_cast_strip, self.embedded_transport,
+            self.embedded_cast, self.seek, compact=True)
         self.choose = self.add_preview_action("new", "Add video preview")
         self.choose.setToolTip("Attach a video as this project’s preview")
         self.choose.clicked.connect(self.choose_requested)
@@ -1546,11 +1447,6 @@ class ProjectPreviewPanel(QWidget):
         self.export.clicked.connect(self.export_requested)
         self.fullscreen = self.add_preview_action("fullscreen", "Fullscreen")
         self.fullscreen.clicked.connect(self.open_fullscreen)
-        seek_row.addWidget(self.play)
-        seek_row.addWidget(self.stop)
-        seek_row.addWidget(self.seek, 1)
-        seek_row.addWidget(self.position)
-        display_layout.addWidget(self.embedded_transport)
         self.player.positionChanged.connect(self.position_changed)
         self.player.durationChanged.connect(self.duration_changed)
         self.player.playbackStateChanged.connect(self.playback_changed)
@@ -1613,20 +1509,28 @@ class ProjectPreviewPanel(QWidget):
         self.embedded_stop.setIcon(self.stop.icon())
         self.embedded_stop.setToolTip(self.stop.toolTip())
         self.embedded_stop.setAccessibleName(self.stop.accessibleName())
-        row = self.embedded_transport.layout()
+        row = self.embedded_buttons
         row.replaceWidget(self.play, self.embedded_play)
         row.replaceWidget(self.stop, self.embedded_stop)
+        for button in (self.embedded_play, self.embedded_stop):
+            self.controls_overlay.watch(button)
         self.update_embedded_transport_visibility()
         self.set_playing_controls(False)
 
-    def add_preview_action(self, icon_name, label, *, first=False):
-        button = QToolButton(self.preview_header)
+    def add_preview_action(self, icon_name, label):
+        button = self.preview_action(self.preview_header, icon_name, label)
+        self.preview_header.layout().addWidget(button)
+        return button
+
+    @staticmethod
+    def preview_action(parent, icon_name, label):
+        button = QToolButton(parent)
+        button.setFixedSize(28, 28)
+        button.setIconSize(QSize(17, 17))
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         button.setIcon(toolbar_icon(icon_name))
         button.setToolTip(label)
         button.setAccessibleName(label)
-        header = self.preview_header.layout()
-        header.insertWidget(0 if first else header.count(), button)
         return button
 
     def set_export_bake(self, bake):
@@ -1650,7 +1554,7 @@ class ProjectPreviewPanel(QWidget):
         visible = not self._rendering and has_video
         self.seek.setVisible(visible)
         self.position.setVisible(visible)
-        self.embedded_transport.setVisible(visible)
+        self.controls_overlay.set_available(bottom=visible)
 
     @Slot(QVideoFrame)
     def capture_frame(self, frame) -> None:
@@ -1986,6 +1890,7 @@ class ProjectPreviewPanel(QWidget):
         if not self.seek.isSliderDown():
             self.seek.setValue(position)
         self.position.setText(f"{self.time_text(position)} / {self.time_text(duration)}")
+        self.position.setToolTip(f"{self.time_text(max(0, duration - position))} remaining")
 
     def playback_changed(self, state) -> None:
         if hasattr(self, 'latent_player') and self.latent_player.active:return
@@ -6361,15 +6266,15 @@ class MainWindow(QMainWindow):
             surface.layout().setContentsMargins(*([metric(6)] * 4))
             surface.layout().setSpacing(metric(5))
         panel.preview_header.layout().setSpacing(metric(4))
-        panel.preview_display.layout().setSpacing(metric(4))
-        panel.embedded_transport.layout().setSpacing(metric(4))
-        panel.embedded_transport.setStyleSheet('QToolButton{padding:0;min-height:0}')
+        panel.embedded_buttons.setSpacing(metric(4))
+        panel.embedded_transport.layout().setContentsMargins(metric(3), 0, metric(3), metric(2))
         for action in (panel.play, panel.stop, self.local_video_log.copy_button):
             action.setFixedHeight(metric(28))
         for action in (panel.choose, panel.export, panel.fullscreen, self.cast_preview.button,
-                       panel.embedded_play, panel.embedded_stop):
+                       panel.embedded_play, panel.embedded_stop, panel.embedded_copy):
             action.setFixedSize(metric(28), metric(28))
             action.setIconSize(QSize(metric(17), metric(17)))
+        panel.controls_overlay.set_scale(scale)
         if not self.local_video_log.toggle.isChecked():
             self.update_preview_log_split(False)
         self.timeline_height_handle.set_scale(scale)
