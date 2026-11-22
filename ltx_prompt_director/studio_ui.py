@@ -652,7 +652,14 @@ class StudioController(QObject):
             menu.addAction('Add shots…', o.shot_sequence_panel.choose)
             menu.addAction('Add collection previews…', o.shot_sequence_panel.add_collection_movies)
         else:
-            menu.addAction('Add image or video…', o.add_media)
+            kinds = o.timeline_media_kinds()
+            if kinds:
+                label = 'Add image or video…'
+                if kinds == {'video'}:
+                    label = 'Add video…'
+                elif kinds == {'image'}:
+                    label = 'Add image…'
+                menu.addAction(label, o.add_media)
             menu.addAction('Add text segment', o.add_text_segment)
             if not o.add_extension_tile.isHidden():
                 menu.addAction('Add video extension', o.add_video_extension)

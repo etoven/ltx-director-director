@@ -8296,13 +8296,22 @@ class MainWindow(QMainWindow):
             if field.value() != normalized:
                 field.setValue(normalized)
 
-    def add_media(self) -> None:
+    def timeline_media_kinds(self) -> set[str]:
         if self.prompt_only_workspace:
+            return set()
+        kinds = {"image", "video"}
+        if self.workspace_engine == "minimax_frames":
+            return kinds
+        references = self.workspace_definition.get("references", {})
+        return kinds.intersection(references.get("kinds", ())) if references.get("enabled") else set()
+
+    def add_media(self) -> None:
+        kinds = self.timeline_media_kinds()
+        if not kinds:
             return
-        paths = choose_media_files(self, True, self.settings.value("last_media_dir", str(Path.home())))
-        if not paths:
-            return
-        self.add_media_paths(paths)
+        paths = choose_media_files(self, True, self.settings.value("last_media_dir", str(Path.home())), kinds=kinds)
+        if paths:
+            self.add_media_paths(paths)
 
     def render_group_definition(self,group):
         context=self.render_group_options.get(str(group),{}).get('context',{})
@@ -8653,11 +8662,7 @@ class MainWindow(QMainWindow):
         paths = [path for path in paths if Path(path).is_file()]
         if not paths:
             return
-        options = self.workspace_definition.get("references", {})
-        if not options.get("enabled", False):
-            QMessageBox.information(self, "Workspace references", "This workspace accepts text segments only.")
-            return
-        kinds = options.get("kinds", [])
+        kinds = self.timeline_media_kinds()
         allowed_paths = [path for path in paths if ("video" if Path(path).suffix.lower() in TIMELINE_VIDEO_SUFFIXES else "image") in kinds]
         if len(allowed_paths) != len(paths):
             self.statusBar().showMessage("Media types unsupported by this workspace were skipped.")

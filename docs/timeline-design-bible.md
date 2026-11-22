@@ -12,7 +12,7 @@ Director uses one NLA editor in every timeline workspace. The workspace decides 
 | Shot Sequence | Video A/B, linked source audio A/B, conditioning audio | Continuous Shot Sequence preview |
 | Prompt Refinement | Prompt editor | No editing timeline |
 
-MiniMax Keyframes keeps the same group brackets, cue pills, time grid, and playhead as MiniMax References. Show its audio limitation below the ruler and above the group brackets when groups are present. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
+MiniMax Keyframes keeps the same group brackets, cue pills, time grid, and playhead as MiniMax References. Its Add menu imports images and videos as timed clips independently of the reference-media setting. Keyframes has no standalone audio clips. Show its audio limitation below the ruler and above the group brackets when groups are present. Subtitle cues follow their owning clip when its timing changes. Dialogue edits update the corresponding dialogue text in the prompt.
 
 Change Total Clip Length in Segment Prompt or drag the right edge of a group bracket to resize the active group at the current zoom. The Segment Prompt header also contains selected clip length, HDR, SFX, dialogue, and voice options. Use Fit to see the whole sequence again.
 

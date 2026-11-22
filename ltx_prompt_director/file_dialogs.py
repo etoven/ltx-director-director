@@ -5,12 +5,27 @@ import sys
 from PySide6.QtWidgets import QWidget, QFileDialog
 
 
-def choose_media_files(parent: QWidget, multiple: bool, initial: str) -> list[str]:
+def choose_media_files(parent: QWidget, multiple: bool, initial: str, *,
+                       kinds: frozenset[str] | set[str] = frozenset({"image", "video"})) -> list[str]:
     """Prefer the desktop's actual file picker, then fall back to QFileDialog."""
     from .media import TIMELINE_VIDEO_SUFFIXES
-    videos = " ".join("*" + suffix for suffix in sorted(TIMELINE_VIDEO_SUFFIXES))
-    media_filter = f"Supported Media (*.png *.jpg *.jpeg *.webp *.gif {videos})"
-    return choose_files(parent, "Add images or video" if multiple else "Replace media", initial, media_filter, multiple)
+
+    patterns = []
+    if "image" in kinds:
+        patterns.extend(("*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"))
+    if "video" in kinds:
+        patterns.extend("*" + suffix for suffix in sorted(TIMELINE_VIDEO_SUFFIXES))
+    if not patterns:
+        return []
+    title = "Replace media"
+    if multiple:
+        title = "Add images or video"
+        if kinds == {"image"}:
+            title = "Add images"
+        elif kinds == {"video"}:
+            title = "Add video"
+    media_filter = f"Supported Media ({' '.join(patterns)})"
+    return choose_files(parent, title, initial, media_filter, multiple)
 
 
 def choose_files(parent: QWidget, title: str, initial: str, name_filter: str = "All files (*)", multiple: bool = True) -> list[str]:

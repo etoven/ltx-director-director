@@ -412,3 +412,57 @@ def test_fit_control_is_visible_by_timeline_and_fits_the_complete_sequence(windo
     assert window.timeline_fit_button.isVisible()
     window.timeline_scale.setValue(120)
     assert not window.timeline_fit_mode
+
+
+def test_keyframes_add_timeline_media_with_references_disabled(window, tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    import imageio_ffmpeg
+    from PIL import Image
+    from PySide6.QtTest import QTest
+
+    window.set_project_type('minimax_frames')
+    assert window.workspace_engine == 'minimax_frames'
+    window.workspace_definition['references'].update(enabled=False, kinds=[])
+    window.segments.clear()
+    window.refresh_timeline()
+    window.resize(1100, 780)
+    window.show()
+    QApplication.processEvents()
+    source = tmp_path / 'source.mp4'
+    subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-f', 'lavfi', '-i', 'color=blue:s=64x64:d=2',
+         '-r', '24', '-pix_fmt', 'yuv420p', str(source)],
+        check=True, capture_output=True, timeout=10,
+    )
+
+    still = tmp_path / 'keyframe.png'
+    Image.new('RGB', (64, 64), 'red').save(still)
+    menu = window.studio.add_menu
+    with patch('ltx_prompt_director.file_dialogs.choose_files', return_value=[str(source), str(still)]) as picker, \
+            patch.object(ui.QMessageBox, 'information') as rejected:
+        menu.popup(window.studio.add.mapToGlobal(QPoint(0, window.studio.add.height())))
+        QApplication.processEvents()
+        assert all(action.text() != 'Add audio…' for action in menu.actions())
+        action = next(action for action in menu.actions() if action.text() == 'Add image or video…')
+        QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(action).center())
+        for _ in range(100):
+            if window.segments:
+                break
+            QTest.qWait(50)
+    rejected.assert_not_called()
+    picker.assert_called_once()
+    assert '*.mp4' in picker.call_args.args[3] and '*.png' in picker.call_args.args[3]
+    assert [clip.kind for clip in window.segments] == ['video', 'image']
+    clip, keyframe = window.segments
+    assert clip.media_path == str(source) and keyframe.media_path == str(still)
+    assert clip.media_duration_frames > 0 and Path(clip.preview_path).is_file()
+
+    window.load_project_payload(window.project_payload(include_media=True))
+    restored = window.segments[0]
+    assert (restored.id, restored.duration, restored.media_duration_frames) == (
+        clip.id, clip.duration, clip.media_duration_frames)
+    assert Path(restored.media_path).read_bytes() == source.read_bytes()
+    assert Path(window.segments[1].media_path).read_bytes() == still.read_bytes()
+    assert not window.workspace_definition['references']['enabled']
