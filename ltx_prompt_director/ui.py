@@ -5266,7 +5266,7 @@ class MainWindow(QMainWindow):
         if selected_group is not None:request['duration']=self.render_group_duration(selected_group)
         elif not extensions and self.workspace_engine.startswith('minimax') and self.requested_length.value()>0:
             request['duration']=self.requested_length.value()
-        from .blend_conditioning import outgoing_spec,append_outgoing
+        from .blend_conditioning import accepts_incoming_tail, outgoing_spec,append_outgoing
         outgoing_specs={group:outgoing_spec(self,group,items) for group,items in grouped_segments}
         selected_incoming_side=self.extension_transition(selected_group).get('side','source') if selected_group is not None else 'source'
         selected_continuation=None
@@ -5274,7 +5274,7 @@ class MainWindow(QMainWindow):
         if selected_group is not None:
             position=next(index for index,(group,items) in enumerate(all_groups) if group==selected_group)
             transition=self.extension_transition(selected_group)
-            if position and conditioning_segments and conditioning_segments[0].kind=='text' and transition['blend']!='cut' and transition['overlap']>0:
+            if position and accepts_incoming_tail(conditioning_segments) and transition['blend']!='cut' and transition['overlap']>0:
                 previous=all_groups[position-1][0]
                 clip=self.render_group_options.get(str(previous),{}).get('clip',{})
                 continuation_job=next((job for job in reversed(self.render_queue.jobs)
@@ -5429,7 +5429,7 @@ class MainWindow(QMainWindow):
                     for segment in block_segments:
                         if segment.kind in ('image','video'):materialize_source(segment)
                     conditioning = video_references(block_segments,[],block_duration)
-                    if block_segments and block_segments[0].kind=='text' and transition['blend'] != 'cut' and transition['overlap'] > 0:
+                    if accepts_incoming_tail(block_segments) and transition['blend'] != 'cut' and transition['overlap'] > 0:
                         continuation=continuation_reference(previous.output_path,previous_duration,transition['overlap'])
                         if block_profile['video_variant']!='ref2va':continuation.pop('audio_path',None)
                         continuation['blend_side']=transition.get('side','source')

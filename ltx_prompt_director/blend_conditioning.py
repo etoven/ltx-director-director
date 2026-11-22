@@ -1,6 +1,14 @@
-"""Request-scoped neighboring clips for text-ended group boundaries."""
+"""Request-scoped conditioning from neighboring group clips."""
 from pathlib import Path
 from .blend_timing import blend_frames,FPS
+
+
+def accepts_incoming_tail(segments):
+    if not segments:
+        return False
+    first = segments[0]
+    # An end image supplies a later checkpoint and leaves the opening unanchored.
+    return first.kind == 'text' or (first.kind == 'image' and first.role == 'end')
 
 
 def outgoing_spec(owner,group,segments):
