@@ -127,6 +127,8 @@ class DockPromptSurface(PromptSurface):
         self.segment_more.setMenu(self.segment_overflow)
         owner.sequence_controls.addWidget(self.segment_more)
         self.segment_more.hide()
+        for widget in (*self.segment_widgets, self.segment_more, *owner.segment_meta.findChildren(QWidget)):
+            widget.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
         self.overflow_panel = QWidget()
         self.overflow_controls = ControlRow(self.overflow_panel)
         overflow_action = QWidgetAction(self.segment_overflow)
@@ -149,8 +151,8 @@ class DockPromptSurface(PromptSurface):
         self.segment_more.setIconSize(QSize(metric(16), metric(16)))
         width = max(button.fontMetrics().horizontalAdvance(button.text()) for button in self.segment_commands)
         for button in self.segment_commands:
-            button.setFixedSize(width + metric(24), metric(26))
             button.setStyleSheet(f'padding:0 {metric(6)}px;min-height:0')
+            button.setFixedSize(width + metric(24), metric(26))
         self.overflow_controls.setSpacing(metric(4))
         self.overflow_controls.setContentsMargins(metric(8), metric(8), metric(8), metric(8))
         QTimer.singleShot(0, self.owner.fit_sequence_options)
