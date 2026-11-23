@@ -92,6 +92,21 @@ def render_conditioning_inputs(conditioning, references, variant):
             for ref in conditioning if ref.get('kind', 'image') in ('image', 'video')]
 
 
+def ref2va_audio_window(ref):
+    """Keep only this group's half of a neighboring clip's audio blend."""
+    boundary = ref.get('boundary')
+    if boundary not in {'incoming', 'outgoing'}:
+        return ref
+    half = float(ref['duration']) / 2
+    offset = half if boundary == 'outgoing' else 0
+    return {
+        **ref,
+        'start': float(ref.get('start', 0)) + offset,
+        'timeline_time': float(ref.get('timeline_time', 0)) + offset,
+        'duration': half,
+    }
+
+
 def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
     """Encode timed video segments into FL2VA's existing visual condition lane."""
     if not clips and not image_conditions:

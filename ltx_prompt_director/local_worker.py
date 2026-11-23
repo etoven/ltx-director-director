@@ -375,7 +375,7 @@ def video_generation(request):
     conditioning = align_conditioning_timeline(request.get('conditioning', []),request.get('duration',5))
     profile = request['profile']
     variant = profile.get('video_variant', 'ref2va' if 'ref2va' in Path(profile['video_model']).name.lower() else 'fl2va')
-    from .local_conditioning import render_conditioning_inputs
+    from .local_conditioning import ref2va_audio_window, render_conditioning_inputs
     refs = render_conditioning_inputs(conditioning, request.get('references', []), variant)
     # Timeline inputs are generated-region conditions; panel inputs are references.
     condition_count=len(conditioning) if variant=='ref2va' else len(refs)
@@ -459,9 +459,13 @@ def video_generation(request):
                 progress(f'Video conditioning: {ref.get("name","video")} · {len(frames)} frames · source trim {ref.get("start",0):g}s')
                 if is_condition:
                     video_conditions.append((ref, frames))
-                    if variant=='ref2va' and ref.get('audio_path'):
-                        audio,rate=read_reference_audio(ref['audio_path'],start=ref.get('start',0),duration=ref.get('duration',15))
-                        if audio.shape[-1] and float(abs(audio).max())>1e-7:audio_conditions.append((ref,torch.from_numpy(audio),rate))
+                    if variant == 'ref2va' and ref.get('audio_path'):
+                        audio_ref = ref2va_audio_window(ref)
+                        audio, rate = read_reference_audio(
+                            audio_ref['audio_path'], start=audio_ref.get('start', 0),
+                            duration=audio_ref.get('duration', 15))
+                        if audio.shape[-1] and float(abs(audio).max()) > 1e-7:
+                            audio_conditions.append((audio_ref, torch.from_numpy(audio), rate))
                     continue
                 reference = {'type': 'video', 'video': frames}
                 if ref.get('audio_path'):
