@@ -5130,7 +5130,7 @@ class MainWindow(QMainWindow):
         self.local_video_cancel_button.clicked.connect(self.cancel_queued_video)
         self.local_video_cancel_button.hide()
         self.render_scope=QComboBox();self.render_scope.setObjectName('videoRenderScope');self.render_scope.addItem('All groups',None)
-        self.render_scope.setToolTip('Render all groups, a chosen group, or only groups without an attached or queued video.')
+        self.render_scope.setToolTip('Render all groups, a chosen group, or only groups without an attached video.')
         row.addWidget(self.local_video_generate);row.addWidget(self.render_scope); row.addWidget(self.local_video_cancel_button)
         panel.layout().insertLayout(1, row)
         self.local_video_pill = ProgressPill(panel, anchor=lambda: panel.empty if panel.video.isHidden() else panel.video)
@@ -5214,19 +5214,14 @@ class MainWindow(QMainWindow):
         self.render_scope.setCurrentIndex(max(0,found));self.render_scope.setVisible(len(groups)>1)
         self.render_scope.blockSignals(False)
 
-    def generate_missing_group_videos(self):
+    def generate_missing_group_videos(self, *, force_render=False):
         self.store_render_group()
-        key=self.video_preview_key()
-        queued={job.render_group for job in self.render_queue.jobs
-                if job.kind=='Video' and job.state in {'Waiting','Rendering'}
-                and (self.resolve_video_key(job.workspace_key)==key if job.workspace_key
-                     else job.project_id==str(self.current_project_id or ''))}
         missing=[]
         for group,items in self.render_groups().items():
             path=self.render_group_options.get(str(group),{}).get('clip',{}).get('path','')
-            if items and not (path and Path(path).is_file()) and str(group) not in queued:missing.append(group)
+            if items and not (path and Path(path).is_file()):missing.append(group)
         if not missing:
-            self.statusBar().showMessage('No missing group videos: groups already have an attachment or are queued.',10000)
+            self.statusBar().showMessage('No groups without an attached video.',10000)
             return
         before={job.id for job in self.render_queue.jobs};was_paused=self.render_queue.paused
         self.render_queue.set_paused(True)
@@ -5234,7 +5229,7 @@ class MainWindow(QMainWindow):
             for group in missing:
                 self.render_scope.setCurrentIndex(self.render_scope.findData(group))
                 count=len(self.render_queue.jobs)
-                self.generate_local_video()
+                self.generate_local_video(force_render=force_render)
                 if len(self.render_queue.jobs)==count:break  # Keep the existing validation message.
             created=[job for job in self.render_queue.jobs if job.id not in before]
             if len(created)>1:
@@ -5290,7 +5285,7 @@ class MainWindow(QMainWindow):
         if self.render_scope.currentData() is None and len(self.render_groups())>1:
             self.generate_group_video_batch(force_render=force_render);return
         if self.render_scope.currentData()=='__missing_group_videos__':
-            self.generate_missing_group_videos();return
+            self.generate_missing_group_videos(force_render=force_render);return
         if not self.current_project_id:
             self.initialize_empty_library_project(None)
             if not self.current_project_id:return
