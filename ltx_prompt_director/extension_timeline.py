@@ -3,7 +3,8 @@ from PySide6.QtCore import Qt, QRectF, QSize
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget, QComboBox, QSizePolicy, QStylePainter, QStyleOptionComboBox, QStyle
 
-from .blend_timing import DEFAULT_SECONDS, blend_frame_halves
+from .blend_conditioning import available_join_reference_counts
+from .blend_timing import DEFAULT_SECONDS
 
 
 def preview_bounds(card,viewport):
@@ -53,10 +54,11 @@ class ExtensionBrackets(QWidget):
     def group_blend_counts(self, groups):
         counts = {group: [None, None] for group in groups}
         for previous, following in zip(groups, groups[1:]):
-            setting = self.owner.extension_transition(following)
-            outgoing, incoming = blend_frame_halves(setting['overlap'], setting['side'])
-            counts[previous][1] = outgoing
-            counts[following][0] = incoming
+            box = self.owner._extension_boxes.get(following)
+            if box is not None:
+                outgoing, incoming = box.diagram.reference_counts
+                counts[previous][1] = outgoing
+                counts[following][0] = incoming
         return counts
 
     def mouseMoveEvent(self, event):
@@ -74,9 +76,9 @@ class ExtensionBrackets(QWidget):
                 incoming, outgoing = self.group_blend_counts(groups)[group]
                 details = [f'Group {groups.index(group)+1} · {self.owner.render_group_duration(group):g} s']
                 if incoming is not None:
-                    details.append(f'{incoming} incoming frames')
+                    details.append(f'{incoming} incoming reference frames')
                 if outgoing is not None:
-                    details.append(f'{outgoing} outgoing frames')
+                    details.append(f'{outgoing} outgoing reference frames')
                 self.setToolTip('Drag to resize the group' if resize else ' · '.join(details))
                 break
         else:
@@ -299,12 +301,12 @@ class BlendDiagram(QWidget):
 
     def update_details(self):
         setting = self.owner.extension_transition(self.group)
-        outgoing, incoming = blend_frame_halves(setting['overlap'], setting['side'])
+        outgoing, incoming = self.reference_counts = available_join_reference_counts(self.owner, self.group)
         if setting['blend'] == 'cut':
-            details = 'Hard cut · 0 outgoing frames · 0 incoming frames'
+            details = 'Hard cut · 0 outgoing references · 0 incoming references'
         else:
-            details = (f'{outgoing} outgoing frames · {incoming} incoming frames'
-                       f' · {outgoing + incoming} total · {setting["overlap"]:.3f} s')
+            details = (f'{outgoing} outgoing reference frames · {incoming} incoming reference frames'
+                       f' · {setting["overlap"]:.3f} s blend')
         self.setToolTip(details)
         self.setAccessibleName(details)
         self.update()
@@ -332,7 +334,7 @@ class BlendDiagram(QWidget):
         setting = self.owner.extension_transition(self.group)
         mode = setting['blend']
         draw_blend_curves(painter,QRectF(5,5,max(1,self.width()-10),max(1,self.height()-10)),mode)
-        outgoing, incoming = blend_frame_halves(setting['overlap'], setting['side'])
+        outgoing, incoming = self.reference_counts
         metrics = painter.fontMetrics()
         labels = (f'{outgoing}f', f'{incoming}f')
         widths = [metrics.horizontalAdvance(text) + 8 for text in labels]

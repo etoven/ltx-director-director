@@ -304,3 +304,66 @@ def test_ref2va_video_reads_only_the_group_side_of_the_join(total, side, outgoin
     assert tail['start'] == pytest.approx(.5 + incoming / 24)
     assert tail['timeline_time'] == pytest.approx((362-outgoing) / 24)
     assert tail['timeline_end'] == pytest.approx(362 / 24)
+
+
+def test_blend_widget_counts_available_references_and_excludes_neighbor_end_still(tmp_path):
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication
+    from ltx_prompt_director.extension_timeline import BlendDiagram, ExtensionBrackets
+
+    app = QApplication.instance() or QApplication([])
+    previous_movie = tmp_path / 'group-two.mp4'
+    next_movie = tmp_path / 'group-three.mp4'
+    still = tmp_path / 'end.jpg'
+    for path in (previous_movie, next_movie, still):
+        path.touch()
+    groups = {
+        1: [Segment('Group 2 end', str(still), '', 'image', 'end', '', 15, render_group=1)],
+        2: [Segment('Group 3 end', str(still), '', 'image', 'end', '', 15, render_group=2)],
+    }
+    owner = SimpleNamespace(
+        render_groups=lambda: groups,
+        workspace_engine='minimax_frames',
+        render_group_definition=lambda group: {'engine': 'minimax_frames'},
+        render_group_duration=lambda group: 15,
+        extension_transition=lambda group: {'blend': 'perceptual_crossfade', 'overlap': 22/24, 'side': 'source'},
+        render_group_options={'1': {'clip': {'path': str(previous_movie), 'duration': 15}}})
+    diagram = BlendDiagram(owner, 2)
+    owner._extension_boxes = {2: SimpleNamespace(diagram=diagram)}
+    brackets = ExtensionBrackets(owner)
+    assert brackets.group_blend_counts([1, 2]) == {1: [None, 0], 2: [11, None]}
+    assert '0 outgoing reference frames · 11 incoming reference frames' in diagram.toolTip()
+
+    groups[2][0].role = 'start'
+    diagram.update_details()
+    assert diagram.reference_counts == (1, 0)
+
+    groups[2][0].role = 'end'
+    owner.render_group_options['2'] = {'clip': {'path': str(next_movie), 'duration': 15}}
+    diagram.update_details()
+    assert brackets.group_blend_counts([1, 2]) == {1: [None, 11], 2: [11, None]}
+
+    from zipfile import ZipFile
+    from PIL import Image
+    from ltx_prompt_director.project_archive import source_dimensions
+    from ltx_prompt_director.ui import SegmentCard
+
+    original = tmp_path / 'original.png'
+    Image.new('RGB', (2155, 1367), 'red').save(original)
+    archive = tmp_path / 'project.LTXD'
+    with ZipFile(archive, 'w') as packed:
+        packed.write(original, 'media/end.png')
+    segment = Segment('Archived End', str(tmp_path / 'lazy.png'), '', 'image', 'end', '', 4)
+    segment._archive_source = (str(archive), 'media/end.png')
+    card = SegmentCard(segment, 0, 100, 70, engine='minimax_frames', encoder_size=(960, 544))
+    card.source_resolution = source_dimensions(segment)
+    card.resize(300, 170)
+    card.show()
+    app.processEvents()
+    card.update_resolution_badge((960, 544))
+    assert card.resolution_badge.text() == '2155×1367 → 2155×1221 · 30:17'
+    assert card.resolution_badge.isVisible()
+    card.close()
+    for widget in (card, diagram, brackets):
+        widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

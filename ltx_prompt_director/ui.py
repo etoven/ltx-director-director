@@ -47,8 +47,8 @@ from .segment_plan import (supports_structured_edit, generate_combined, sync_tim
 from .artwork_tools import IMAGE_MODEL_CHOICES, available_artwork_tools, render_artwork
 from .cache_maintenance import cover_path, mark_ready, needs_refresh, warm_metadata
 from .ai import AIResponseFormatError, GEMINI_MODELS, build_minimax_h3_prompt, build_minimax_h3_reference_prompt, build_prompts, minimax_h3_cache_key, provider_error_message, WORKSPACE_INSTRUCTIONS, refine_minimax_text_prompt, refine_minimax_h3_prompt, refine_minimax_h3_reference_prompt, refine_segment_prompt, generate_segment_prompt, refine_global_prompt, generate_global_direction, refine_sequence_prompts, refine_timing, retryable_connection_error
-from .media import APP_CACHE, MEDIA_SUFFIXES, TIMELINE_VIDEO_SUFFIXES, comfy_input_references, copy_media_for_export, data_url, extract_audio_for_export, media_mime_from_header, media_suffix, prepare_media, probe_video_source_dimensions, safe_media_filename, thumbnail_for_image, unique_media_filename, video_source_dimensions, write_data_url
-from .project_archive import clear_archived_source, materialize_source, project_thumbnail_data, read_project, save_project_archive
+from .media import APP_CACHE, MEDIA_SUFFIXES, TIMELINE_VIDEO_SUFFIXES, comfy_input_references, copy_media_for_export, data_url, extract_audio_for_export, media_mime_from_header, media_suffix, prepare_media, safe_media_filename, thumbnail_for_image, unique_media_filename, video_source_dimensions, write_data_url
+from .project_archive import clear_archived_source, materialize_source, project_thumbnail_data, read_project, save_project_archive, source_dimensions
 from .minimax_reference import WORKFLOW_NAMES, detect_workflow, reference_inventory, reference_slots
 from .minimax_reference_widgets import MiniMaxReferenceSlot
 from .generic_ai import build_generic_prompt, refine_generic_prompt, build_generic_segments, refine_generic_segment
@@ -2575,7 +2575,7 @@ class SegmentCard(QFrame):
         self.preview.setObjectName("segmentPreview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.source_pixmap = timeline_preview_pixmap(segment.preview_path)
-        self.resolution_badge = QLabel(self.preview)
+        self.resolution_badge = QLabel(self.content)
         self.resolution_badge.setObjectName("resolutionPill")
         self.resolution_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.resolution_badge.setStyleSheet(
@@ -2865,6 +2865,7 @@ class SegmentCard(QFrame):
             details += (f"\nCrop {cropped_width} × {cropped_height} px"
                         f"\nVAE input {aspect_width} × {aspect_height} px · {ratio}")
         self.preview.setToolTip(details)
+        self.content.setToolTip(details)
         self.resolution_badge.setAccessibleName(details)
         self.resolution_badge.show()
         self.position_resolution_badge()
@@ -2872,13 +2873,16 @@ class SegmentCard(QFrame):
     def position_resolution_badge(self) -> None:
         if self.resolution_badge.isHidden():
             return
-        available = max(0, self.preview.width() - 10)
+        visible = self.preview.geometry().intersected(self.content.rect())
+        if self.preview.isHidden() or visible.height() < 20:
+            visible = self.content.rect().adjusted(0, 22, 0, -27)
+        available = max(0, visible.width() - 10)
         metrics = self.resolution_badge.fontMetrics()
         content_width = available - 14
         label = self.resolution_text
         if metrics.horizontalAdvance(label) > content_width:
             label = self.resolution_compact_text
-            if (self.resolution_short_source and self.preview.height() >= 35
+            if (self.resolution_short_source and visible.height() >= 35
                     and max(metrics.horizontalAdvance(self.resolution_short_source),
                             metrics.horizontalAdvance(label)) <= content_width):
                 label = f"{self.resolution_short_source}\n{label}"
@@ -2887,8 +2891,8 @@ class SegmentCard(QFrame):
         self.resolution_badge.setText(label)
         self.resolution_badge.adjustSize()
         self.resolution_badge.move(
-            max(4, (self.preview.width() - self.resolution_badge.width()) // 2),
-            max(4, self.preview.height() - self.resolution_badge.height() - 6),
+            visible.left() + max(4, (visible.width() - self.resolution_badge.width()) // 2),
+            max(visible.top(), visible.bottom() - self.resolution_badge.height() - 5),
         )
         self.resolution_badge.raise_()
 
@@ -8405,6 +8409,7 @@ class MainWindow(QMainWindow):
             box.diagram.update_details()
             box.setVisible(rect.left()+width//2>0 and rect.left()-width//2<self.timeline.viewport().width())
             box.raise_()
+        self.extension_brackets.update()
 
     def extension_chrome(self,segments=None):
         return [0]*len(self.segments if segments is None else segments)
@@ -8764,10 +8769,11 @@ class MainWindow(QMainWindow):
             card = self.timeline.itemWidget(self.timeline.item(row))
             if not isinstance(card, SegmentCard):
                 continue
-            if card.segment.kind == "video" and not card.source_resolution:
-                size = dimensions.get(card.segment.media_path)
+            if not card.source_resolution:
+                segment = card.segment
+                size = dimensions.get((segment.id, segment.media_path, getattr(segment, "_archive_source", None)))
                 if size:
-                    card.segment._source_size = card.source_resolution = size
+                    segment._source_size = card.source_resolution = size
             card.update_resolution_badge(encoder_size if card.resolution_engine in {
                 "minimax_frames", "minimax_references"} else None)
 
@@ -8811,7 +8817,7 @@ class MainWindow(QMainWindow):
             display_durations=self.grouped_sequence.display_durations() if hasattr(self,'grouped_sequence') else [s.duration for s in self.segments]
             start_time = 0.0
             encoder_size = self.conditioning_encoder_size()
-            missing_video_sizes = set()
+            missing_media_sizes = {}
             for index, segment in enumerate(self.segments):
                 item = QListWidgetItem()
                 item.setData(Qt.ItemDataRole.UserRole, segment.id)
@@ -8822,8 +8828,9 @@ class MainWindow(QMainWindow):
                 card = SegmentCard(segment, start_time, preview_height, self.pixels_per_second,
                                    encoder_size=encoder_size if engine in {"minimax_frames", "minimax_references"} else None,
                                    engine=engine)
-                if segment.kind == "video" and segment.media_path and not card.source_resolution:
-                    missing_video_sizes.add(segment.media_path)
+                archive = getattr(segment, "_archive_source", None)
+                if segment.kind in {"image", "video"} and not card.source_resolution and (segment.media_path or archive):
+                    missing_media_sizes[(segment.id, segment.media_path, archive)] = copy.copy(segment)
                 card.resize_handle.snapper = lambda duration, sid=segment.id: self.snap_visual_duration(sid, duration)
                 if segment.render_group and (index==0 or self.segments[index-1].render_group!=segment.render_group):
                     card.role_badge.setText('EXTENSION')
@@ -8847,10 +8854,10 @@ class MainWindow(QMainWindow):
             self._loading = False
             if indicator:
                 indicator.hide_loading()
-        if missing_video_sizes:
+        if missing_media_sizes:
             self.start_disk_job(
-                lambda paths: {path: probe_video_source_dimensions(path) for path in paths},
-                (sorted(missing_video_sizes),), self.refresh_segment_resolution_badges, lambda _message: None)
+                lambda media: {key: source_dimensions(segment) for key, segment in media.items()},
+                (missing_media_sizes,), self.refresh_segment_resolution_badges, lambda _message: None)
         self.refresh_extension_boxes()
 
     def update_timeline_layout(self) -> None:

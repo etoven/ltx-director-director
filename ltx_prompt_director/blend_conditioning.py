@@ -1,7 +1,7 @@
 """Request-scoped conditioning from neighboring group clips."""
 import math
 from pathlib import Path
-from .blend_timing import FPS, blend_frames, conditioning_edge_frames
+from .blend_timing import FPS, blend_frames, blend_frame_halves, conditioning_edge_frames
 
 
 def accepts_incoming_tail(segments):
@@ -71,6 +71,58 @@ def outgoing_spec(owner, group, segments, variant=None):
         spec['segment'] = opening.to_dict()
         spec['archive_source'] = list(archive)
     return spec
+
+
+def available_join_reference_counts(owner, following):
+    """Count references for this join from sources currently attached to its groups."""
+    groups = list(owner.render_groups().items())
+    index = next(i for i, (group, _) in enumerate(groups) if group == following)
+    setting = owner.extension_transition(following)
+    overlap = setting['overlap']
+    if not index or not overlap or setting['blend'] == 'cut':
+        return 0, 0
+
+    previous, source_segments = groups[index - 1]
+    destination_segments = groups[index][1]
+    side = setting.get('side', 'source')
+
+    def variant(group):
+        engine = owner.render_group_definition(group).get('engine', owner.workspace_engine)
+        return 'ref2va' if engine == 'minimax_references' else 'fl2va'
+
+    def count_video(boundary, mode, length):
+        if mode == 'fl2va':
+            return min(conditioning_edge_frames(overlap, boundary, side),
+                       max(0, math.floor(length * FPS + 1e-4)))
+        frames = blend_frames(overlap, length)
+        outgoing, incoming = blend_frame_halves(frames / FPS, side)
+        return outgoing if boundary == 'outgoing' else incoming
+
+    def clip_length(clip, fallback):
+        length = float(clip.get('duration') or fallback)
+        total = clip.get('media_duration_frames')
+        if total:
+            length = min(length, (total - (clip.get('trim_start') or 0)) / FPS)
+        return max(0.0, length)
+
+    outgoing = incoming = 0
+    source_mode, destination_mode = variant(previous), variant(following)
+    spec = outgoing_spec(owner, previous, source_segments, source_mode)
+    if spec:
+        if spec.get('kind') == 'image':
+            outgoing = int(bool(conditioning_edge_frames(overlap, 'outgoing', side)))
+        else:
+            clip = owner.render_group_options.get(str(following), {}).get('clip') or {}
+            if clip.get('path') != spec.get('path'):
+                opening = destination_segments[0]
+                clip = {'media_duration_frames': opening.media_duration_frames,
+                        'trim_start': opening.trim_start}
+            outgoing = count_video('outgoing', source_mode, clip_length(clip, spec['duration']))
+
+    clip = owner.render_group_options.get(str(previous), {}).get('clip') or {}
+    if accepts_incoming_tail(destination_segments) and clip.get('path') and Path(clip['path']).is_file():
+        incoming = count_video('incoming', destination_mode, clip_length(clip, owner.render_group_duration(previous)))
+    return outgoing, incoming
 
 
 def outgoing_reference(spec, target_duration, variant=None):

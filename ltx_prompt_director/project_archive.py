@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import zipfile
 from pathlib import Path
 
 from .media import (APP_CACHE, MEDIA_SUFFIXES, media_mime_from_header,
-                    safe_media_filename, video_source_dimensions)
+                    safe_media_filename, video_source_dimensions, probe_video_source_dimensions)
 
 from .missing_media import audio_source, placeholder
 
@@ -419,6 +420,29 @@ def materialize_source(segment) -> str:
     stat = actual.stat()
     segment._materialized_stat = (stat.st_size, stat.st_mtime_ns)
     return str(actual)
+
+
+def source_dimensions(segment):
+    """Read dimensions from the original source or archived member, never its preview."""
+    if segment.kind == 'video':
+        try:
+            return probe_video_source_dimensions(materialize_source(segment))
+        except (OSError, KeyError, zipfile.BadZipFile):
+            return None
+    from PIL import Image
+
+    try:
+        with ExitStack() as stack:
+            original = _source_stream(segment)
+            if isinstance(original, tuple):
+                archive, stream = original
+                stack.enter_context(archive)
+            else:
+                stream = original
+            with Image.open(stack.enter_context(stream)) as image:
+                return image.size
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return None
 
 
 def read_project(path: str | Path) -> dict:
