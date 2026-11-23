@@ -30,6 +30,12 @@ def blend_frame_halves(seconds, side):
     return half, half + extra
 
 
+def matched_blend_span(frame_count, side):
+    """Use the conditioned half of the join, keeping source offsets paired."""
+    _, incoming = blend_frame_halves(frame_count / FPS, side)
+    return (0, incoming) if side == 'source' else (incoming, frame_count)
+
+
 def blend_sample_indices(output_frames, outgoing_frames, incoming_frames):
     """Map the blend's existing output slots to the two bounded sample ranges."""
     for index in range(output_frames):

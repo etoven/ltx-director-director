@@ -288,13 +288,11 @@ def test_default_join_uses_11_source_frames_per_side_in_preview_and_bake(tmp_pat
     opts = {**DEFAULTS, 'width': 96, 'height': 64}
     plan = make_plan(shots, opts)
     joins = [frame for part in plan.parts for frame in part.frames if frame[0] == 'blend']
-    assert len(joins) == 22
-    assert {frame[5][2] for frame in joins} == set(range(14, 25))
-    assert {frame[6][2] for frame in joins} == set(range(11, 22))
-    assert list(plan.audio_windows[joins[0]][:2]) == [
-        tuple(('source', joins[0][5][1], index) for index in range(14, 25)),
-        tuple(('source', joins[0][6][1], index) for index in range(11, 22)),
-    ]
+    assert len(joins) == 11
+    assert [(frame[5][2], frame[6][2]) for frame in joins] == list(zip(range(14, 25), range(11)))
+    reverse = make_plan(shots, {**opts, 'side': 'destination'})
+    reverse_joins = [frame for part in reverse.parts for frame in part.frames if frame[0] == 'blend']
+    assert [(frame[5][2], frame[6][2]) for frame in reverse_joins] == list(zip(range(25, 36), range(11, 22)))
 
     def decode(data):
         with av.open(io.BytesIO(data)) as media:

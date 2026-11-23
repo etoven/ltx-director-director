@@ -1,6 +1,6 @@
 """CPU shot compositor: streamed video, source audio and seekable RAM WebM previews."""
 from __future__ import annotations
-from .blend_timing import DEFAULT_SECONDS, blend_seconds, blend_frames, blend_frame_halves, blend_sample_indices
+from .blend_timing import DEFAULT_SECONDS, blend_seconds, blend_frames, matched_blend_span
 from collections import deque
 from fractions import Fraction
 from itertools import islice
@@ -209,10 +209,15 @@ def _join(source, destination, amount, mode, side):
     if mode == 'cut':
         yield from tail if side == 'destination' else head
     else:
-        outgoing, incoming = split_join_inputs(list(tail), head, amount, side)
-        indices = blend_sample_indices(amount, len(outgoing), len(incoming))
-        for index, (left, right) in enumerate(indices):
-            yield blend_frame(outgoing[left], incoming[right], (index + 1) / (amount + 1), mode, side)
+        start, stop = matched_blend_span(amount, side)
+        for index, (left, right) in enumerate(zip(tail, head)):
+            if index < start:
+                yield left
+            elif index >= stop:
+                yield right
+            else:
+                alpha = (index - start + 1) / (stop - start + 1)
+                yield blend_frame(left, right, alpha, mode, 'source')
     yield from destination
 
 
@@ -239,70 +244,18 @@ def _audio(clip, cancel):
     return result
 
 
-def split_join_inputs(tail, head, amount, side):
-    """Use the outgoing first half and incoming second half of the join window."""
-    outgoing, incoming = blend_frame_halves(amount / FPS, side)
-    return tail[:max(1, outgoing)], head[-max(1, incoming):]
-
-
-def _stretch_join_pcm(samples, size):
-    if samples.shape[1] == size:
-        return samples
-    if not np.any(samples):
-        return np.zeros((2, size), dtype=np.float32)
-    graph = av.filter.Graph()
-    source = graph.add_abuffer(sample_rate=RATE, format='fltp', layout='stereo', time_base=Fraction(1, RATE))
-    nodes = [source]
-    tempo = samples.shape[1] / size
-    while tempo < .5:
-        nodes.append(graph.add('atempo', '0.5'))
-        tempo *= 2
-    nodes.append(graph.add('atempo', str(tempo)))
-    nodes.append(graph.add('aformat', 'sample_fmts=fltp:channel_layouts=stereo'))
-    sink = graph.add('abuffersink')
-    graph.link_nodes(*nodes, sink)
-    graph.configure()
-    frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(samples), format='fltp', layout='stereo')
-    frame.sample_rate = RATE
-    frame.time_base = Fraction(1, RATE)
-    frame.pts = 0
-    source.push(frame)
-    source.push(None)
-    chunks = []
-    while True:
-        try:
-            chunks.append(sink.pull().to_ndarray())
-        except (av.error.EOFError, av.error.BlockingIOError):
-            break
-    if not chunks:
-        scaled = np.linspace(0, samples.shape[1] - 1, size)
-        return np.stack([np.interp(scaled, np.arange(samples.shape[1]), channel)
-                         for channel in samples]).astype(np.float32)
-    stretched = np.concatenate(chunks, axis=1)[:, :size]
-    return np.pad(stretched, ((0, 0), (0, max(0, size - stretched.shape[1]))), mode='edge')
-
-
-def mix_join_pcm(outgoing, incoming, amount, side):
-    """Crossfade two bounded PCM shares at the join's configured duration."""
-    a, b = _stretch_join_pcm(outgoing, amount), _stretch_join_pcm(incoming, amount)
-    if side == 'destination':
-        a, b = b, a
-    alpha = np.linspace(0, 1, amount + 2, dtype=np.float32)[1:-1][None,:]
-    return (1 - alpha) * a + alpha * b
-
-
 def join_audio(source, destination, amount, mode, side):
     if amount == 0:return np.concatenate((source,destination),axis=1)
     if mode == 'cut':
         return np.concatenate((source,destination[:,amount:]),axis=1) if side=='destination' else np.concatenate((source[:,:-amount],destination),axis=1)
     frame_count = max(1, round(amount * FPS / RATE))
-    left, right = blend_frame_halves(frame_count / FPS, side)
-    outgoing_samples = max(1, round(amount * left / frame_count))
-    incoming_samples = max(1, round(amount * right / frame_count))
-    start = source.shape[1] - amount
-    mixed = mix_join_pcm(source[:, start:start + outgoing_samples],
-                         destination[:, amount-incoming_samples:amount], amount, side)
-    return np.concatenate((source[:,:-amount], mixed, destination[:,amount:]), axis=1)
+    first_frame, last_frame = matched_blend_span(frame_count, side)
+    start, stop = (round(frame * amount / frame_count) for frame in (first_frame, last_frame))
+    left = source[:, -amount:]
+    right = destination[:, :amount]
+    alpha = np.linspace(0, 1, stop - start + 2, dtype=np.float32)[1:-1][None, :]
+    mixed = (1 - alpha) * left[:, start:stop] + alpha * right[:, start:stop]
+    return np.concatenate((source[:, :-amount], left[:, :start], mixed, destination[:, stop:]), axis=1)
 
 
 def render_sequence(paths, options, output=None, preview=False, cancel=None, progress=None):
