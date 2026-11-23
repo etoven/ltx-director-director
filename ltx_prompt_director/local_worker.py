@@ -216,8 +216,18 @@ def _blend_content_box(images):
     return (x, y, width - x, height - y) if x or y else None
 
 
+def _center_crop_aspect(image, aspect):
+    """Keep native pixels and crop only the dimension outside the target aspect."""
+    width, height = image.size
+    aspect_width, aspect_height = aspect
+    crop_width = max(1, min(width, round(height * aspect_width / aspect_height)))
+    crop_height = max(1, min(height, round(width * aspect_height / aspect_width)))
+    left, top = (width - crop_width) // 2, (height - crop_height) // 2
+    return image.crop((left, top, left + crop_width, top + crop_height))
+
+
 def read_reference_video(path, *, start=0, duration=15, width=832, height=480, fps=24,
-                         fill_tail=True, crop_matte=False):
+                         fill_tail=True, crop_matte=False, crop_aspect=None):
     """Decode a bounded, trimmed silent reference without reading the full movie."""
     import av
     from PIL import Image, ImageOps
@@ -231,8 +241,11 @@ def read_reference_video(path, *, start=0, duration=15, width=832, height=480, f
     content_box = None
 
     def fit(image):
-        return ImageOps.fit(image.crop(content_box) if content_box else image,
-                            (width, height), Image.Resampling.LANCZOS)
+        if content_box:
+            image = image.crop(content_box)
+        if crop_aspect:
+            return _center_crop_aspect(image, crop_aspect)
+        return ImageOps.fit(image, (width, height), Image.Resampling.LANCZOS)
     with av.open(str(path)) as container:
         if not container.streams.video: raise ValueError('Reference has no video stream.')
         stream = container.streams.video[0]
@@ -349,11 +362,27 @@ def _load_video_pipeline(request):
     return pipe
 
 
+def _fit_timeline_image(image, size, crop_aspect=None):
+    from PIL import Image
+
+    if crop_aspect:
+        return _center_crop_aspect(image, crop_aspect)
+    return image.resize(size, Image.Resampling.LANCZOS)
+
+
 def video_generation(request):
     from .local_conditioning import align_conditioning_timeline
     conditioning = align_conditioning_timeline(request.get('conditioning', []),request.get('duration',5))
     profile = request['profile']
     variant = profile.get('video_variant', 'ref2va' if 'ref2va' in Path(profile['video_model']).name.lower() else 'fl2va')
+    render_size = (int(request['width']), int(request['height']))
+    crop_aspect = None
+    if variant == 'fl2va':
+        dimensions = request.get('conditioning_aspect', render_size)
+        if (not isinstance(dimensions, (list, tuple)) or len(dimensions) != 2
+                or any(type(value) is not int or value <= 0 for value in dimensions)):
+            raise ValueError('Keyframes needs a positive project aspect ratio.')
+        crop_aspect = dimensions
     from .local_conditioning import render_conditioning_inputs
     refs = render_conditioning_inputs(conditioning, request.get('references', []), variant)
     # Timeline inputs are generated-region conditions; panel inputs are references.
@@ -366,7 +395,6 @@ def video_generation(request):
         progress(f'Conditioning {number}: {ref.get("kind","image")} · {ref.get("name","media")} · {source}')
     import copy
     import torch
-    from PIL import Image
     from diffsynth.utils.data.audio_video import write_video_audio
     from .local_generation import validate_profile,align_h3_frames,resolve_video_seed
     from .local_lora import generation_prompt
@@ -424,7 +452,7 @@ def video_generation(request):
                 keyframes_blend = variant == 'fl2va' and ref.get('boundary') in {'incoming', 'outgoing'}
                 frames = read_reference_video(ref['path'], height=request['height'], width=request['width'],
                     start=ref.get('start', 0), duration=ref.get('duration', 15), fps=24,
-                    fill_tail=not keyframes_blend, crop_matte=keyframes_blend)
+                    fill_tail=not keyframes_blend, crop_matte=keyframes_blend, crop_aspect=crop_aspect)
                 if keyframes_blend and not frames:
                     progress(f'No stored blend frames for {ref.get("name", "the edge")}; leaving it unconditioned.')
                     continue
@@ -454,7 +482,8 @@ def video_generation(request):
             else:
                 image = _pil_reference(ref)
                 if image is None:raise ValueError(f'Cannot load conditioning image: {ref.get("name","image")}')
-                if 'timeline_time' in ref:image=image.resize((int(request['width']),int(request['height'])),Image.Resampling.LANCZOS)
+                if 'timeline_time' in ref:
+                    image = _fit_timeline_image(image, render_size, crop_aspect)
                 if is_condition:
                     image_conditions.append((ref, image))
                 else:

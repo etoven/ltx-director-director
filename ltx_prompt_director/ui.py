@@ -5222,13 +5222,6 @@ class MainWindow(QMainWindow):
             if not self.current_project_id:return
             self.save_library_project(automatic=True)
         profile = self.network_render.client_profile('video') if self.network_render.target else load_profile(self.settings)
-        try:
-            if self.network_render.target:self.network_render.validate(profile, "video")
-            else:validate_profile(profile,"video")
-        except ValueError as error:
-            QMessageBox.information(self, "Video render setup", str(error))
-            if not self.network_render.target:self.open_settings()
-            return
         self.store_render_group()
         all_groups=copy.deepcopy(list(self.render_groups().items()))
         selected_group=self.render_scope.currentData()
@@ -5249,15 +5242,27 @@ class MainWindow(QMainWindow):
             enabled=definition.get('engine') in {'minimax_references','generic'} and refs.get('enabled') and refs.get('untimed_slots',0)>0
             group_references.append([value for index,value in enumerate(context.get('minimaxH3',{}).get('referenceImages',[]))
                 if enabled and value and index<refs.get('untimed_slots',0) and value.get('role','identity') in refs.get('kinds',[])])
-        from .local_generation import workspace_video_profile
+        group_sizes = {}
         try:
-            group_profiles=[self.network_render.group_profile(profile,self.render_group_definition(group)) for group,_ in grouped_segments]
-            for item in group_profiles:
-                if self.network_render.target:self.network_render.validate(item,'video')
-                else:validate_profile(item,'video')
+            group_profiles = [self.network_render.group_profile(profile, self.render_group_definition(group))
+                              for group, _ in grouped_segments]
+            for (group, _), item, context in zip(grouped_segments, group_profiles, contexts):
+                size = {'width': item['video_width'], 'height': item['video_height']}
+                if item['video_variant'] == 'fl2va':
+                    output = context.get('output') or {}
+                    width = int(output.get('width') or self.output_width.value())
+                    height = int(output.get('height') or self.output_height.value())
+                    item.update(video_width=width, video_height=height)
+                    size.update(width=width, height=height, conditioning_aspect=[width, height])
+                group_sizes[group] = size
+                if self.network_render.target:
+                    self.network_render.validate(item, 'video')
+                else:
+                    validate_profile(item, 'video')
         except ValueError as error:
-            QMessageBox.information(self,'Local video setup',str(error));return
-        profile=group_profiles[0]
+            QMessageBox.information(self, 'Local video setup', str(error))
+            return
+        profile = group_profiles[0]
         dependency_revisions={str(group):self.render_group_options.get(str(group),{}).get('dependencyRevision',0) for group,_ in grouped_segments}
         attachment_revisions={str(group):self.render_group_options.get(str(group),{}).get('attachmentRevision',0) for group,_ in grouped_segments}
         stamps={str(group):input_stamp(items,context) for (group,items),context in zip(grouped_segments,contexts)}
@@ -5265,8 +5270,8 @@ class MainWindow(QMainWindow):
         conditioning_segments = copy.deepcopy(grouped_segments[0][1])
         cache=self.video_render_cache
         request = dict(kind="video", profile=profile, prompt=prompt,
-            duration=profile["video_duration"], width=profile["video_width"], height=profile["video_height"], steps=profile["video_steps"],
-            seed=profile["video_seed"])
+            duration=profile["video_duration"], steps=profile["video_steps"],
+            seed=profile["video_seed"], **group_sizes[grouped_segments[0][0]])
         if selected_group is not None:request['duration']=self.render_group_duration(selected_group)
         elif not extensions and self.workspace_engine.startswith('minimax') and self.requested_length.value()>0:
             request['duration']=self.requested_length.value()
@@ -5434,7 +5439,7 @@ class MainWindow(QMainWindow):
                         append_incoming(conditioning, previous.output_path, previous_duration, transition['overlap'],
                                         block_profile['video_variant'], 0, transition.get('side','source'))
                     from .render_cache import cached_render
-                    prepared={**request,'profile':block_profile,'prompt':block_prompt,'duration':block_duration,
+                    prepared={**request,**group_sizes[group],'profile':block_profile,'prompt':block_prompt,'duration':block_duration,
                               'conditioning':conditioning,'references':block_refs,'transition':transition,'dependencyRevision':dependency_revisions[str(group)]}
                     append_outgoing(conditioning,outgoing_specs.get(group),block_duration,block_profile['video_variant'])
                     previous_result=cache.get(str(previous_group),{}).get('result',{})
@@ -5452,7 +5457,7 @@ class MainWindow(QMainWindow):
                 from .queue_persistence import video_spec
                 continuation=(dict(path='',duration=block_durations[index-1],overlap=transition['overlap'],trim_start=0)
                     if previous is not None and transition['blend']!='cut' and transition['overlap']>0 else None)
-                portable=video_spec({**request,'profile':group_profiles[index],'prompt':prompts[index],'duration':block_duration},
+                portable=video_spec({**request,**group_sizes[grouped_segments[index][0]],'profile':group_profiles[index],'prompt':prompts[index],'duration':block_duration},
                     grouped_segments[index][1],group_references[index],continuation=continuation,
                     previous_job=previous.id if previous is not None else '',workspace_type=self.project_type,
                     attachment_revision=attachment_revisions[str(grouped_segments[index][0])],outgoing=outgoing_specs.get(grouped_segments[index][0]))

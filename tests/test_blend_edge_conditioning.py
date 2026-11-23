@@ -241,3 +241,24 @@ def test_borrowed_webm_frames_keep_order_and_are_center_cropped_in_memory(tmp_pa
     red = [frame.getpixel((0, 32))[0] for frame in frames]
     assert red == pytest.approx([32 + index * 8 for index in range(2, 13)], abs=5)
     assert all(frame.getpixel((95, 32))[2] >= 120 for frame in frames)
+
+    crops = read_reference_video(path, start=2/24, duration=11/24,
+                                 width=96, height=64, fill_tail=False, crop_matte=True,
+                                 crop_aspect=(1280, 704))
+    assert len(crops) == 11 and all(frame.size == (136, 75) for frame in crops)
+    assert [frame.getpixel((50, 30))[0] for frame in crops] == pytest.approx(red, abs=5)
+
+
+def test_keyframes_end_still_crops_to_render_aspect_without_stretching():
+    from PIL import Image
+    from ltx_prompt_director.local_worker import _fit_timeline_image
+
+    source = Image.new('RGB', (2155, 1367), 'red')
+    source.paste('green', (0, 60, 2155, 1307))
+    fitted = _fit_timeline_image(source, (960, 544), (1280, 704))
+
+    assert fitted.size == (2155, 1185)
+    assert fitted.getpixel((1077, 0)) == fitted.getpixel((1077, 1184)) == (0, 128, 0)
+    assert source.getpixel((1077, 0)) == (255, 0, 0)
+    reference = _fit_timeline_image(source, (960, 544))
+    assert reference.getpixel((480, 0)) == (255, 0, 0)

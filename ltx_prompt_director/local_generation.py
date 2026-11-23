@@ -140,7 +140,7 @@ def validate_profile(profile, kind):
         for key, fallback in (('video_width', 960), ('video_height', 544)):
             value = int(profile.get(key, fallback))
             if not 256 <= value <= 2048 or value % 32:
-                raise ValueError('Set the video canvas to multiples of 32 between 256 and 2048 in Local models.')
+                raise ValueError('Set the video canvas to multiples of 32 between 256 and 2048.')
         align_h3_frames(profile.get('video_duration', 15))
 
 

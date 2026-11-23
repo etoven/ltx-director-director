@@ -97,6 +97,7 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
     if not clips and not image_conditions:
         return
     import torch
+    from PIL import Image
     from diffsynth.pipelines.minimax_h3_audio_video import patchify_video
 
     encoder = next(unit for unit in pipe.units if type(unit).__name__ == 'MiniMaxH3Unit_KeyframeEncoder')
@@ -123,7 +124,12 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
                  f"{time if time is not None else segment.get('role', 'start')}s")
         pipe.load_models_to_device(encoder.onload_model_names)
         for segment, frames in clips:
-            padded = pad_video_conditioning_frames(frames)
+            # The native still encoder scales here too. Keep the source-sized
+            # crops until FL2VA converts them to its shared output latent grid.
+            size = (width, height)
+            model_frames = [frame if frame.size == size else frame.resize(size, Image.Resampling.LANCZOS)
+                            for frame in frames]
+            padded = pad_video_conditioning_frames(model_frames)
             tensor = pipe.preprocess_video(padded, torch_dtype=torch.float32, min_value=0, device=pipe.device)
             latents = pipe.video_vae.encode_video(tensor, dtype=pipe.torch_dtype,
                                                   tiled=True, tile_size=128, tile_overlap=64)

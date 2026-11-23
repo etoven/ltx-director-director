@@ -95,6 +95,8 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
     try:
         window.set_project_type('minimax_frames')
         window.current_project_id = 'extension-fixture'
+        window.output_width.setValue(1280)
+        window.output_height.setValue(704)
         window.requested_length.setValue(4)
         window.segments = [
             Segment('Attached extension', '', '', 'text', 'text', 'Opening', 2, render_group=0),
@@ -128,6 +130,8 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
         assert len(requests) == 2
         for request in requests:
             assert request['references'] == []
+            assert (request['width'], request['height']) == (1280, 704)
+            assert request['conditioning_aspect'] == [1280, 704]
             incoming, ending = align_conditioning_timeline(request['conditioning'], request['duration'])
             assert incoming['path'] == str(movie) and incoming['boundary'] == 'incoming'
             assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 11
