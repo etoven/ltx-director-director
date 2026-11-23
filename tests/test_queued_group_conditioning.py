@@ -130,8 +130,8 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
         assert len(requests) == 2
         for request in requests:
             assert request['references'] == []
-            assert (request['width'], request['height']) == (1280, 704)
-            assert request['conditioning_aspect'] == [1280, 704]
+            assert (request['width'], request['height']) == (960, 544)
+            assert 'conditioning_aspect' not in request
             incoming, ending = align_conditioning_timeline(request['conditioning'], request['duration'])
             assert incoming['path'] == str(movie) and incoming['boundary'] == 'incoming'
             assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 11

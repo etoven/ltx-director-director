@@ -244,8 +244,8 @@ def test_borrowed_webm_frames_keep_order_and_are_center_cropped_in_memory(tmp_pa
 
     crops = read_reference_video(path, start=2/24, duration=11/24,
                                  width=96, height=64, fill_tail=False, crop_matte=True,
-                                 crop_aspect=(1280, 704))
-    assert len(crops) == 11 and all(frame.size == (136, 75) for frame in crops)
+                                 crop_aspect=(960, 544))
+    assert len(crops) == 11 and all(frame.size == (136, 77) for frame in crops)
     assert [frame.getpixel((50, 30))[0] for frame in crops] == pytest.approx(red, abs=5)
 
 
@@ -255,10 +255,11 @@ def test_keyframes_end_still_crops_to_render_aspect_without_stretching():
 
     source = Image.new('RGB', (2155, 1367), 'red')
     source.paste('green', (0, 60, 2155, 1307))
-    fitted = _fit_timeline_image(source, (960, 544), (1280, 704))
+    fitted = _fit_timeline_image(source, (960, 544), (960, 544))
 
-    assert fitted.size == (2155, 1185)
-    assert fitted.getpixel((1077, 0)) == fitted.getpixel((1077, 1184)) == (0, 128, 0)
+    assert fitted.size == (2155, 1221)
+    assert fitted.getpixel((1077, 0)) == fitted.getpixel((1077, 1220)) == (0, 128, 0)
+    assert _fit_timeline_image(Image.new('RGB', (960, 544)), (960, 544), (960, 544)).size == (960, 544)
     assert source.getpixel((1077, 0)) == (255, 0, 0)
     reference = _fit_timeline_image(source, (960, 544))
     assert reference.getpixel((480, 0)) == (255, 0, 0)

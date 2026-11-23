@@ -451,7 +451,7 @@ class NetworkRenderController(QObject):
             config.update({key:value for key,value in controls.items() if key in allowed})
             validate_profile(config,request['kind'])
             # Build a strict request, excluding caller-controlled runtime/execution paths.
-            allowed_request={'kind','prompt','source','references','width','height','duration','steps','seed','segments','conditioning','conditioning_aspect','reference_images','referenceImages','fps','audio','transition','continuation'}
+            allowed_request={'kind','prompt','source','references','width','height','duration','steps','seed','segments','conditioning','reference_images','referenceImages','fps','audio','transition','continuation'}
             request={key:value for key,value in request.items() if key in allowed_request}
             request['profile']=config
             events=mailbox;accepted=queue.Queue()

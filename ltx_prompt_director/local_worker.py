@@ -375,14 +375,6 @@ def video_generation(request):
     conditioning = align_conditioning_timeline(request.get('conditioning', []),request.get('duration',5))
     profile = request['profile']
     variant = profile.get('video_variant', 'ref2va' if 'ref2va' in Path(profile['video_model']).name.lower() else 'fl2va')
-    render_size = (int(request['width']), int(request['height']))
-    crop_aspect = None
-    if variant == 'fl2va':
-        dimensions = request.get('conditioning_aspect', render_size)
-        if (not isinstance(dimensions, (list, tuple)) or len(dimensions) != 2
-                or any(type(value) is not int or value <= 0 for value in dimensions)):
-            raise ValueError('Keyframes needs a positive project aspect ratio.')
-        crop_aspect = dimensions
     from .local_conditioning import render_conditioning_inputs
     refs = render_conditioning_inputs(conditioning, request.get('references', []), variant)
     # Timeline inputs are generated-region conditions; panel inputs are references.
@@ -401,6 +393,11 @@ def video_generation(request):
     from .local_model_cache import model,job_scope
     profile=request['profile'];validate_profile(profile,'video');dtype=torch.bfloat16
     with job_scope(model(request,lambda:_load_video_pipeline(request)),request) as pipe:
+        width, height = int(request['width']), int(request['height'])
+        if variant == 'fl2va':
+            height, width = pipe.check_resize_height_width(height, width)
+        render_size = (width, height)
+        crop_aspect = render_size if variant == 'fl2va' else None
         pipe.scheduler=copy.deepcopy(pipe.scheduler)
         pipe.scheduler_audio=copy.deepcopy(pipe.scheduler_audio)
         if profile.get('video_sampler', 'res_multistep') == 'res_multistep':
@@ -450,7 +447,7 @@ def video_generation(request):
             is_condition=ref_index<condition_count
             if ref.get('kind') == 'video':
                 keyframes_blend = variant == 'fl2va' and ref.get('boundary') in {'incoming', 'outgoing'}
-                frames = read_reference_video(ref['path'], height=request['height'], width=request['width'],
+                frames = read_reference_video(ref['path'], height=height, width=width,
                     start=ref.get('start', 0), duration=ref.get('duration', 15), fps=24,
                     fill_tail=not keyframes_blend, crop_matte=keyframes_blend, crop_aspect=crop_aspect)
                 if keyframes_blend and not frames:
@@ -496,7 +493,7 @@ def video_generation(request):
         completed_steps = [0]
         root = Path(request['job_dir']); started = [None]
         from .local_previews import H3VideoPreview
-        preview = H3VideoPreview(pipe, profile, root, int(request['width']), int(request['height']), steps, dtype, emit)
+        preview = H3VideoPreview(pipe, profile, root, width, height, steps, dtype, emit)
         progress('Preview: ' + ('live predicted latent · reuses sampler prediction · no VAE decoding during sampling' if profile.get('video_preview_mode', 'noisy') == 'noisy'
                                   else f'denoised estimate · every {profile.get("video_preview_every", 5)} steps'))
         last_video = [None]; original_step = pipe.step
@@ -530,11 +527,11 @@ def video_generation(request):
         count = align_h3_frames(request.get('duration', 5))
         seed = resolve_video_seed(request.get('seed', profile.get('video_seed', -1)))
         progress(f'MiniMax seed: {seed}')
-        args = dict(prompt=generation_prompt(request['prompt'], profile, 'video'), height=int(request['height']), width=int(request['width']),
+        args = dict(prompt=generation_prompt(request['prompt'], profile, 'video'), height=height, width=width,
             num_frames=count, num_inference_steps=steps, seed=seed, progress_bar_cmd=iterate,
-            ref_image_short_edge=min(768, int(request['height']), int(request['width'])),
-            ref_video_short_edge=min(480, int(request['height']), int(request['width'])),
-            ref_video_max_pixels=int(request['height']) * int(request['width']))
+            ref_image_short_edge=min(768, height, width),
+            ref_video_short_edge=min(480, height, width),
+            ref_video_max_pixels=height * width)
         if variant == 'ref2va':
             args['references'] = references
             from .local_conditioning import install_ref2va_conditioning
