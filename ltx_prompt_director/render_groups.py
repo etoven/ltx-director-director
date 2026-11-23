@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+from pathlib import Path
 
 CONTEXT_KEYS=('projectType','workspaceDefinition','globalPrompt','directorIntent','directionOptions','magicBuild','minimaxH3','output')
 
@@ -103,12 +104,18 @@ def queued_timeline_inputs(timeline, group, request, predecessors):
         if join['overlap']:
             previous = order[position - 1]
             clip = stored_group_clip(options, previous)
-            if not clip:
-                revision = options.get(str(previous), {}).get('attachmentRevision', 0)
-                path = next((path for key, path, saved_revision in predecessors
-                             if key == str(previous) and saved_revision == revision), '')
-                clip = {'path': path} if path else {}
-            if clip:
+            revision = options.get(str(previous), {}).get('attachmentRevision', 0)
+            finished = [(path, dependency) for key, path, saved_revision, dependency in predecessors
+                        if key == str(previous) and saved_revision == revision and Path(path).is_file()]
+            # An explicit predecessor is this take's source, even while its
+            # finished output is still being copied into the project library.
+            path = next((path for path, dependency in finished if dependency), '')
+            if not path and not clip and finished:
+                path = finished[0][0]
+            if path:
+                incoming = dict(path=path, duration=None, trim_start=0,
+                                overlap=join['overlap'], side=join['side'])
+            elif clip:
                 incoming = dict(path=clip['path'], duration=clip.get('duration') or length(previous),
                                 trim_start=clip.get('trim_start') or 0, overlap=join['overlap'], side=join['side'])
     return items, length(group), incoming, outgoing, options.get(str(group), {}).get('attachmentRevision', 0)

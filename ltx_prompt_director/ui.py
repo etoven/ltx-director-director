@@ -5678,10 +5678,13 @@ class MainWindow(QMainWindow):
         if state and 'shotSequenceMode' not in state:
             state['shotSequenceMode'] = (state.get('workspaceDefinition') or {}).get('engine') == 'shot_sequence'
         dependencies = {spec.get('previous_job'), *job.dependencies}
+        earlier_jobs = self.render_queue.jobs[:self.render_queue.jobs.index(job)]
         predecessors = [
-            (candidate.render_group, candidate.output_path, candidate.portable.get('attachment_revision', 0))
-            for candidate in reversed(self.render_queue.jobs)
-            if candidate.id in dependencies and candidate.output_path
+            (candidate.render_group, candidate.output_path, candidate.portable.get('attachment_revision', 0),
+             candidate.id in dependencies)
+            for candidate in reversed(earlier_jobs)
+            if candidate.kind == 'Video' and candidate.project_id == job.project_id
+            and candidate.state == 'Complete' and candidate.output_path
         ]
         cache = copy.deepcopy(self.video_render_cache) if job.project_id == self.current_project_id else {}
         intermediate = job.intermediate
