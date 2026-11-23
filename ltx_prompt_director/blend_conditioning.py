@@ -4,8 +4,10 @@ from pathlib import Path
 from .blend_timing import FPS, blend_frames, blend_frame_halves, conditioning_edge_frames
 
 
-def borrows_neighbor_frames(options, previous, following):
-    return not any(options.get(str(group), {}).get('skipNeighborFrames')
+def borrows_neighbor_frames(options, previous, following, variant=None):
+    # In Keyframes a detached clip is absent as a source. Its former attachment
+    # must not disable a real video or authored keyframe on the opposite group.
+    return variant == 'fl2va' or not any(options.get(str(group), {}).get('skipNeighborFrames')
                    for group in (previous, following))
 
 
@@ -47,7 +49,7 @@ def outgoing_spec(owner, group, segments, variant=None):
     if position + 1 == len(groups):
         return None
     following, following_segments = groups[position + 1]
-    if not borrows_neighbor_frames(owner.render_group_options, group, following):
+    if not borrows_neighbor_frames(owner.render_group_options, group, following, variant):
         return None
     join = owner.extension_transition(following)
     if join.get('blend') == 'cut' or join.get('overlap', 0) <= 0:
@@ -90,8 +92,6 @@ def available_join_reference_counts(owner, following):
         return 0, 0
 
     previous, source_segments = groups[index - 1]
-    if not borrows_neighbor_frames(owner.render_group_options, previous, following):
-        return 0, 0
     destination_segments = groups[index][1]
     side = setting.get('side', 'source')
 
@@ -129,7 +129,9 @@ def available_join_reference_counts(owner, following):
             outgoing = count_video('outgoing', source_mode, clip_length(clip, spec['duration']))
 
     clip = owner.render_group_options.get(str(previous), {}).get('clip') or {}
-    if accepts_incoming_tail(destination_segments) and clip.get('path') and Path(clip['path']).is_file():
+    if (accepts_incoming_tail(destination_segments)
+            and borrows_neighbor_frames(owner.render_group_options, previous, following, destination_mode)
+            and clip.get('path') and Path(clip['path']).is_file()):
         incoming = count_video('incoming', destination_mode, clip_length(clip, owner.render_group_duration(previous)))
     return outgoing, incoming
 

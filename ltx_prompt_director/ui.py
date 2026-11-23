@@ -5347,12 +5347,15 @@ class MainWindow(QMainWindow):
             transition=self.extension_transition(selected_group)
             if (position and accepts_incoming_tail(conditioning_segments) and transition['blend'] != 'cut'
                     and transition['overlap'] > 0
-                    and borrows_neighbor_frames(self.render_group_options, all_groups[position-1][0], selected_group)):
+                    and borrows_neighbor_frames(self.render_group_options, all_groups[position-1][0],
+                                                selected_group, profile['video_variant'])):
                 previous=all_groups[position-1][0]
-                clip=self.render_group_options.get(str(previous),{}).get('clip',{})
+                previous_options=self.render_group_options.get(str(previous),{})
+                clip=previous_options.get('clip',{})
                 continuation_job=next((job for job in reversed(self.render_queue.jobs)
                     if job.kind=='Video' and job.render_group==str(previous)
                     and job.state in {'Waiting','Rendering'} and not job.cancel.is_set()
+                    and job.portable.get('attachment_revision',0)==previous_options.get('attachmentRevision',0)
                     and self.resolve_video_key(job.workspace_key)==self.video_preview_key()),None)
                 if continuation_job is not None:
                     # Resolve the output only when the queue has completed this
@@ -5492,7 +5495,8 @@ class MainWindow(QMainWindow):
                 block_cancel = threading.Event()
                 transition = blend_settings[index-1] if index else None
                 borrow_previous = bool(index and borrows_neighbor_frames(
-                    self.render_group_options, grouped_segments[index-1][0], grouped_segments[index][0]))
+                    self.render_group_options, grouped_segments[index-1][0], grouped_segments[index][0],
+                    group_profiles[index]['video_variant']))
                 def render_block(previous=previous, block_duration=block_duration, previous_duration=block_durations[index-1], block_segments=grouped_segments[index][1], group=grouped_segments[index][0], previous_group=grouped_segments[index-1][0],block_prompt=prompts[index],block_refs=group_references[index],block_cancel=block_cancel,transition=transition,block_profile=group_profiles[index],borrow_previous=borrow_previous):
                     if previous is None:
                         result=operation(block_cancel)
@@ -6844,8 +6848,10 @@ class MainWindow(QMainWindow):
         panel.clear_video.setVisible(has_attachment)
         if has_attachment:
             number = next((index for index, key in enumerate(self.render_groups(), 1) if key == group), group + 1)
+            effect = ('Remove this clip as a source of borrowed frames.' if self.workspace_engine == 'minimax_frames'
+                      else 'Skip borrowed boundary frames.')
             panel.clear_video.setToolTip(
-                f'Clear the stored video for Group {number} and skip borrowed boundary frames. '
+                f'Clear the stored video for Group {number}. {effect} '
                 'Keep authored images and let any running take finish.')
 
     def clear_preview_group_video(self):
@@ -6883,7 +6889,10 @@ class MainWindow(QMainWindow):
         self.mark_dirty()
         self.cache_current_workspace()
         self.save_library_project(automatic=True, quiet=True)
-        self.statusBar().showMessage('Group video cleared. Neighbor references are skipped until a new video is attached.', 8000)
+        message = ('Group video cleared. This clip no longer supplies boundary frames.'
+                   if self.workspace_engine == 'minimax_frames'
+                   else 'Group video cleared. Neighbor references are skipped until a new video is attached.')
+        self.statusBar().showMessage(message, 8000)
 
     def attach_group_video(self,source_path,group,workspace=None,expected_revision=None,*,imported_shots=None,after_attach=None):
         from .shot_sequence_widgets import import_shots
