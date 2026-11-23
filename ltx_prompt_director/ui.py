@@ -4205,6 +4205,7 @@ class MainWindow(QMainWindow):
         from .queue_persistence import QueueStore
         self.queue_store=QueueStore(self,project_library_path()/"render-queue.json")
         self.render_queue.prepare_video = self.prepare_queued_video
+        self.render_queue.stage_video = self.stage_queued_video
         self.panel_rails.buttons[self.render_queue_dock].clicked.connect(self.open_selected_render_preview)
         self.render_queue_panel.list.currentItemChanged.connect(self.render_preview_selection_changed)
         self.render_queue_panel.list.itemClicked.connect(lambda _: self.open_selected_render_preview())
@@ -5432,7 +5433,8 @@ class MainWindow(QMainWindow):
             if not extensions:
                 save_cache(grouped_segments[0][0],result)
                 group = grouped_segments[0][0]
-                self.attach_group_video(result['path'], group, workspace, attachment_revision(group, result))
+                self.attach_group_video(result['path'], group, workspace, attachment_revision(group, result),
+                                        imported_shots=result.get('_project_shots'))
             self._video_preview_cache[self.resolve_video_key(preview_key)] = {'kind':'final','path':result['path'],'generation':generation,'groupStamps':copy.deepcopy(stamps),'blendSettings':copy.deepcopy(blend_settings)}
             finish()
             key=self.resolve_video_key(preview_key)
@@ -5523,7 +5525,8 @@ class MainWindow(QMainWindow):
                         finish()
                         return
                     save_cache(group,result)
-                    self.attach_group_video(result['path'], group, workspace, attachment_revision(group, result))
+                    self.attach_group_video(result['path'], group, workspace, attachment_revision(group, result),
+                                            imported_shots=result.get('_project_shots'))
                     finish()
                     self._video_block_frames.setdefault(self.resolve_video_key(preview_key),{})[str(group)]={key:result.get(key,'') for key in ('first_frame','last_frame')}
                     if current():
@@ -5733,6 +5736,23 @@ class MainWindow(QMainWindow):
             return {**result, '_timeline_attachment_revision': revision}
 
         return render
+
+    @staticmethod
+    def stage_queued_video(job, result):
+        """Copy and probe the result before the queue can dispatch another job."""
+        from .shot_sequence_widgets import import_shots
+
+        source = result['path']
+        directory = project_library_path() / 'media' / job.project_id / 'videos'
+        try:
+            shots = import_shots([source], directory)
+        except Exception as error:
+            raise RuntimeError(f'Could not store rendered video at {source}: {error}') from error
+        if job.cancel.is_set():
+            for shot in shots:
+                Path(shot.media_path).unlink(missing_ok=True)
+            return result
+        return {**result, '_project_shots': shots}
 
     def start_render_job(self,operation,args,finished,failed,*,title,source,model,kind='Image',details='',progress=None,cancel=None,started=None,cancelled=None,project_id=None,**queue_options):
         keep_preview = (kind == 'Video' and not self.project_preview_dock.visibleRegion().isEmpty()

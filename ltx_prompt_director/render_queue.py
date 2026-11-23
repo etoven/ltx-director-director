@@ -72,6 +72,7 @@ class RenderQueue(QObject):
     def __init__(self,executor,parent=None):
         super().__init__(parent);self.executor=executor;self.jobs=[];self.active=None
         self.prepare_video = None
+        self.stage_video = None
         self.paused=False;self.closing=False
         self._removed_states = {}
         self._removed_outputs = {}
@@ -274,7 +275,12 @@ class RenderQueue(QObject):
                 from .render_cache import FORCE_RENDER
                 forced=FORCE_RENDER.set(job.force_render)
                 token=LOCAL_KEEP_LOADED.set(job.source=='local');destination=REMOTE_TARGET.set(job.remote_target or None)
-                try:return job.operation(*args)
+                try:
+                    result = job.operation(*args)
+                    if (self.stage_video and job.kind == 'Video' and job.portable.get('type') == 'video'
+                            and not job.cancel.is_set()):
+                        result = self.stage_video(job, result)
+                    return result
                 finally:LOCAL_KEEP_LOADED.reset(token);REMOTE_TARGET.reset(destination);FORCE_RENDER.reset(forced);REMOTE_JOB_RECORD.reset(remote_record);REMOTE_DETACH.reset(detach)
             self.executor(operation,job.args,lambda result:finish(result),lambda error:finish(error=error),progress=progress,cancel=job.cancel)
         except Exception as error:finish(error=str(error))

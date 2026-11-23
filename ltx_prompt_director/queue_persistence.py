@@ -257,7 +257,8 @@ class QueueStore(QObject):
                 current_project = str(owner.current_project_id or '') == job.project_id
                 if current_project and not owner.group_attachment_revision_matches(group, revision):
                     return
-                owner.attach_group_video(result['path'], group, workspace, revision)
+                owner.attach_group_video(result['path'], group, workspace, revision,
+                                         imported_shots=result.get('_project_shots'))
                 if current_project:
                     owner.project_preview_panel.set_project(job.title,result['path'],preserve_frame=True)
             elif result:
