@@ -275,3 +275,38 @@ def test_ctrl_drop_replaces_slot_and_configured_status_persists(tmp_path,monkeyp
         until(lambda:p.cache_percent==100 and not p._worker_running)
     finally:
         w.project_dirty=False;w._close_saves_queued=True;w.close()
+
+
+
+def test_default_join_uses_11_source_frames_per_side_in_preview_and_bake(tmp_path):
+    paths = []
+    for index, color in enumerate(([200, 10, 30], [20, 40, 200])):
+        path = tmp_path / f'half-{index}.mp4'
+        movie(path, color, frequency=440 + 220 * index)
+        paths.append(str(path))
+    shots = import_shots(paths, tmp_path / 'shots')
+    opts = {**DEFAULTS, 'width': 96, 'height': 64}
+    plan = make_plan(shots, opts)
+    joins = [frame for part in plan.parts for frame in part.frames if frame[0] == 'blend']
+    assert len(joins) == 22
+    assert {frame[5][2] for frame in joins} == set(range(14, 25))
+    assert {frame[6][2] for frame in joins} == set(range(11, 22))
+    assert list(plan.audio_windows[joins[0]][:2]) == [
+        tuple(('source', joins[0][5][1], index) for index in range(14, 25)),
+        tuple(('source', joins[0][6][1], index) for index in range(11, 22)),
+    ]
+
+    def decode(data):
+        with av.open(io.BytesIO(data)) as media:
+            video = np.stack([frame.to_ndarray(format='rgb24') for frame in media.decode(video=0)])
+        with av.open(io.BytesIO(data)) as media:
+            audio = np.concatenate([frame.to_ndarray() for frame in media.decode(audio=0)], axis=1)
+        return video, audio
+
+    cached, cached_audio = decode(PreviewCache(root=tmp_path / 'cache').build(plan))
+    baked, baked_audio = decode(render_sequence(paths, opts, preview=True))
+    assert len(cached) == len(baked) == plan.count == 50
+    assert np.max(np.abs(cached.astype(float) - baked.astype(float))) < 20
+    assert cached_audio.shape == baked_audio.shape
+    assert np.sqrt(np.mean((cached_audio - baked_audio)**2)) < .003
+    assert np.sqrt(np.mean(baked_audio**2)) > .02

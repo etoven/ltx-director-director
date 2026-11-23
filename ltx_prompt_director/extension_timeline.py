@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt, QRectF, QSize
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget, QComboBox, QSizePolicy, QStylePainter, QStyleOptionComboBox, QStyle
 
-from .blend_timing import blend_frame_halves
+from .blend_timing import DEFAULT_SECONDS, blend_frame_halves
 
 
 def preview_bounds(card,viewport):
@@ -191,7 +191,7 @@ class BlendControl(QWidget):
         row.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.setMinimumWidth(0)
         self.left_handle=BlendEdgeHandle(self,-1);row.addWidget(self.left_handle)
-        setting=owner.extension_transition(group);self._last_blend_length=setting['overlap'] or 1
+        setting=owner.extension_transition(group);self._last_blend_length=setting['overlap'] or DEFAULT_SECONDS
         # Internal bounded value; the only visible length controls are the edges.
         self.length=QDoubleSpinBox(self);groups=list(owner.render_groups());index=groups.index(group)
         maximum=min(owner.render_group_duration(group),owner.render_group_duration(groups[index-1]))
@@ -213,18 +213,17 @@ class BlendControl(QWidget):
             self.title.setText(f'{index} → {index+1} · {self.length.value():g} s')
         def update():
             from .blend_timing import blend_seconds
-            snapped=blend_seconds(self.length.value(),maximum,cut=self.mode.currentData()=='cut')
-            if abs(self.length.value()-snapped)>1e-5:
-                self.length.blockSignals(True);self.length.setValue(snapped);self.length.blockSignals(False)
-            cut=self.mode.currentData()=='cut'
+            cut = self.mode.currentData() == 'cut'
+            previous = self.length.value()
             self.mode.setToolTip(self.mode.currentText())
-            if cut:
-                if self.length.value():self._last_blend_length=self.length.value()
-                self.length.blockSignals(True);self.length.setValue(0);self.length.blockSignals(False)
-            else:
-                if self.length.value()==0:
-                    self.length.blockSignals(True);self.length.setValue(self._last_blend_length);self.length.blockSignals(False)
-                self._last_blend_length=self.length.value()
+            if cut and previous:
+                self._last_blend_length = previous
+            snapped = blend_seconds(previous or self._last_blend_length, maximum, cut=cut)
+            self.length.blockSignals(True)
+            self.length.setValue(snapped)
+            self.length.blockSignals(False)
+            if snapped:
+                self._last_blend_length = snapped
             self.length.setEnabled(not cut);self.left_handle.setEnabled(not cut);self.right_handle.setEnabled(not cut)
             owner.set_extension_transition(group,self._last_blend_length if cut else self.length.value(),self.mode.currentData())
             title();self.diagram.update_details()

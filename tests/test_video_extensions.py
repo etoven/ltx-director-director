@@ -61,15 +61,16 @@ def test_sequence_editor_modes_keep_total_duration(tmp_path,mode):
         else:assert middle[0]>30 and middle[2]>30
 
 
-@pytest.mark.parametrize('side,middle',[('source',3),('destination',5)])
-def test_blend_lives_inside_its_selected_side_without_changing_duration(tmp_path,side,middle):
+@pytest.mark.parametrize('side',['source','destination'])
+def test_blend_uses_both_group_halves_without_changing_duration(tmp_path,side):
     paths=[clip(tmp_path,'first',4,'red'),clip(tmp_path,'next',4,'blue')]
     result=blend_blocks(paths,threading.Event(),durations=[4,4],transitions=[dict(blend='linear_blend',overlap=2,side=side)])
     assert duration(result['path'])==8
     with av.open(result['path']) as media:
+        assert media.streams.audio
         frames=list(media.decode(video=0))
         assert len(frames)==192
-        pixel=frames[middle*24].to_ndarray(format='rgb24')[32,32]
-        assert pixel[0]>30 and pixel[2]>30
-        outside=frames[(5 if side=='source' else 3)*24].to_ndarray(format='rgb24')[32,32]
-        assert outside[0]<20 if side=='source' else outside[2]<20
+        midpoint=frames[96].to_ndarray(format='rgb24')[32,32]
+        assert midpoint[0]>30 and midpoint[2]>30
+        assert frames[71].to_ndarray(format='rgb24')[32,32][2]<20
+        assert frames[120].to_ndarray(format='rgb24')[32,32][0]<20

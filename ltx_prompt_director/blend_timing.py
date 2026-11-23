@@ -30,6 +30,12 @@ def blend_frame_halves(seconds, side):
     return half, half + extra
 
 
+def blend_sample_indices(output_frames, outgoing_frames, incoming_frames):
+    """Map the blend's existing output slots to the two bounded sample ranges."""
+    for index in range(output_frames):
+        yield index * outgoing_frames // output_frames, index * incoming_frames // output_frames
+
+
 def conditioning_edge_frames(seconds, boundary, side):
     """Share one blend's frame budget between its two Keyframes groups."""
     outgoing, incoming = blend_frame_halves(seconds, side)

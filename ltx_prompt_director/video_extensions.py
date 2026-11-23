@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 from fractions import Fraction
+from .blend_timing import DEFAULT_SECONDS, blend_frame_halves, blend_sample_indices
 import imageio_ffmpeg
 import av
 
@@ -50,25 +51,23 @@ def continuation_reference(path, marked_duration=None, overlap=OVERLAP_SECONDS, 
     return reference
 
 
-def render_join(source, destination, source_length, left_frames, right_frames, mode, output, cancel, side='center'):
+def render_join(source, destination, source_length, left_frames, right_frames, mode, output, cancel):
     """Stream the existing sequence editor's exact blend math into a join clip."""
     from .shot_sequence import _frames, blend_frame
     with av.open(str(source)) as media:
         width,height=media.streams.video[0].width,media.streams.video[0].height
     total=left_frames+right_frames
-    left_count=left_frames if side=='center' else total
-    right_count=right_frames if side=='center' else total
-    first=iter(_frames(dict(path=source,frames=left_count,trim_start=round(source_length*24)-left_count),width,height,cancel))
-    second=iter(_frames(dict(path=destination,frames=right_count,trim_start=0),width,height,cancel))
+    first=iter(_frames(dict(path=source,frames=left_frames,trim_start=round(source_length*24)-left_frames),width,height,cancel))
+    second=iter(_frames(dict(path=destination,frames=right_frames,trim_start=0),width,height,cancel))
     left=next(first);right=next(second);left_index=right_index=0
     with av.open(str(output),'w') as container:
         stream=container.add_stream('libx264',rate=24)
         stream.width=width;stream.height=height;stream.pix_fmt='yuv420p'
         stream.options={'crf':'18','preset':'fast'}
-        for index in range(total):
+        for index, (source_index, destination_index) in enumerate(blend_sample_indices(total, left_frames, right_frames)):
             if cancel.is_set():raise RuntimeError('Extension assembly cancelled.')
-            while left_index < min(left_count-1,index*left_count//total):left=next(first);left_index+=1
-            while right_index < min(right_count-1,index*right_count//total):right=next(second);right_index+=1
+            while left_index < source_index:left=next(first);left_index+=1
+            while right_index < destination_index:right=next(second);right_index+=1
             mixed=blend_frame(left,right,(index+1)/(total+1),mode,'source')
             frame=av.VideoFrame.from_ndarray(mixed,format='rgb24')
             frame.pts=index;frame.time_base=Fraction(1,24)
@@ -86,28 +85,23 @@ def blend_blocks(paths, cancel, on_event=None, durations=None, transitions=None)
         raise ValueError('A rendered block is shorter than its marked duration.')
     counts=[round(length*24) for length in lengths]
     if any(count<2 for count in counts):raise ValueError('Every block needs at least two frames.')
-    transitions=transitions if transitions is not None else [dict(blend='linear_blend',overlap=1)]*(len(paths)-1)
+    transitions=transitions if transitions is not None else [dict(blend='linear_blend',overlap=DEFAULT_SECONDS)]*(len(paths)-1)
     if len(transitions)!=len(paths)-1:raise ValueError('Each extension needs one blend setting.')
     joins=[];used=[0]*len(paths)
     for index,setting in enumerate(transitions):
         mode=setting.get('blend','perceptual_crossfade')
         if mode not in MODES:raise ValueError('Unknown blend mode.')
-        requested=float(setting.get('overlap',1))
+        requested=float(setting.get('overlap',DEFAULT_SECONDS))
         if not 0<=requested<=15:raise ValueError('Blend duration must be between 0 and 15 seconds.')
-        amount=0 if mode=='cut' else min(round(requested*24),counts[index],counts[index+1])
-        # Two frames give each half-window at least one input frame.
-        if amount==1:amount=2
         side=setting.get('side','center')
-        if side not in {'source','destination','center'}:raise ValueError('Unknown blend overlap side.')
-        if side!='center':
-            target=index if side=='source' else index+1
-            amount=min(amount,counts[target]-used[target]);used[target]+=amount
-        joins.append((amount,mode,side))
-    def trim_counts(join):
-        amount,mode,side=join
-        if side=='source':return amount,0
-        if side=='destination':return 0,amount
-        return amount//2,amount-amount//2
+        if side not in {'source','destination','center'}:
+            raise ValueError('Unknown blend overlap side.')
+        remaining = min(counts[index] - used[index], counts[index+1] - used[index+1])
+        amount = 0 if mode == 'cut' or not requested else min(max(2, round(requested*24)), 2 * remaining)
+        left, right = blend_frame_halves(amount / 24, side)
+        used[index] += left
+        used[index+1] += right
+        joins.append((amount, mode, left, right))
     audio=[]
     for path in paths:
         with av.open(str(path)) as media:audio.append(bool(media.streams.audio))
@@ -119,11 +113,10 @@ def blend_blocks(paths, cancel, on_event=None, durations=None, transitions=None)
     try:
         with tempfile.TemporaryDirectory(prefix='.director-joins-',dir=output.parent) as folder:
             join_paths={}
-            for i,(amount,mode,side) in enumerate(joins):
+            for i,(amount,mode,left,right) in enumerate(joins):
                 if not amount:continue
                 path=Path(folder)/f'join-{i}.mp4'
-                left,right=trim_counts(joins[i])
-                render_join(paths[i],paths[i+1],lengths[i],left,right,mode,path,cancel,side)
+                render_join(paths[i],paths[i+1],lengths[i],left,right,mode,path,cancel)
                 join_paths[i]=path
                 if on_event:on_event(dict(kind='progress',percent=60*(i+1)/len(joins),message=f'Blended join {i+1} · {mode}'))
             command=[imageio_ffmpeg.get_ffmpeg_exe(),'-nostdin','-hide_banner','-loglevel','error','-y']
@@ -133,19 +126,17 @@ def blend_blocks(paths, cancel, on_event=None, durations=None, transitions=None)
                 join_inputs[i]=len(paths)+len(join_inputs);command+=['-i',str(path)]
             filters=[];pieces=[]
             for i,count in enumerate(counts):
-                head=trim_counts(joins[i-1])[1] if i else 0
-                tail=trim_counts(joins[i])[0] if i<len(joins) else 0
-                peek_head=(head if joins[i-1][2]=='center' else joins[i-1][0]) if i else 0
-                peek_tail=(tail if joins[i][2]=='center' else joins[i][0]) if i<len(joins) else 0
+                head=joins[i-1][3] if i else 0
+                tail=joins[i][2] if i<len(joins) else 0
                 if count>head+tail:
                     filters.append(f'[{i}:v]fps=24,trim=start_frame={head}:end_frame={count-tail},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[body{i}]')
                 if has_audio:
-                    parts=(['body'] if count>head+tail else [])+(['head'] if peek_head else [])+(['tail'] if peek_tail else [])
+                    parts=(['body'] if count>head+tail else [])+(['head'] if head else [])+(['tail'] if tail else [])
                     labels=''.join(f'[a{i}{part}]' for part in parts)
                     filters.append(f'[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,asplit={len(parts)}{labels}')
                     if count>head+tail:
                         filters.append(f'[a{i}body]atrim=start={head/24}:end={(count-tail)/24},asetpts=PTS-STARTPTS,apad,atrim=duration={(count-head-tail)/24}[abody{i}]')
-                    for part,start,stop,frames,amount in [('head',0,peek_head/24,peek_head,joins[i-1][0] if i else 0),('tail',(count-peek_tail)/24,count/24,peek_tail,joins[i][0] if i<len(joins) else 0)]:
+                    for part,start,stop,frames,amount in [('head',0,head/24,head,joins[i-1][0] if i else 0),('tail',(count-tail)/24,count/24,tail,joins[i][0] if i<len(joins) else 0)]:
                         if not frames:continue
                         tempo=frames/amount
                         # FFmpeg atempo accepts [0.5,100]. Factor small ratios.

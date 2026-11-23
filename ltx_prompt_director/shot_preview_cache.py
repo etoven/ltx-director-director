@@ -20,8 +20,10 @@ import av
 import numpy as np
 from PIL import Image
 
+from .blend_timing import blend_sample_indices
 from .project_archive import materialize_source
-from .shot_sequence import FPS, RATE, settings, overlaps, transitions, _frames, _audio, blend_frame
+from .shot_sequence import (FPS, RATE, settings, overlaps, transitions, _frames, _audio,
+                            blend_frame, mix_join_pcm, split_join_inputs)
 from .shot_workfiles import Workfiles, DEFAULT_ROOT
 
 BLOCK = FPS
@@ -64,6 +66,7 @@ class Plan:
     width: int
     height: int
     signature: tuple
+    audio_windows: dict
 
 
 def _shape(frame):
@@ -88,6 +91,7 @@ def make_plan(shots,options):
     join_options=transitions([shot.id for shot in shots],opts)
     joins,count=overlaps(clips,[join['overlap'] for join in join_options])
     frames=[]
+    audio_windows = {}
     for index,clip in enumerate(clips):
         destination=[('source',clip['key'],clip['start']+i) for i in range(clip['frames'])]
         amount=joins[index-1] if index else 0
@@ -96,8 +100,12 @@ def make_plan(shots,options):
         elif join['blend']=='cut':
             frames=frames+destination[amount:] if join['side']=='destination' else frames[:-amount]+destination
         else:
-            tail=frames[-amount:]
-            mixed=[('blend',join['blend'],join['side'],i+1,amount+1,source,destination[i]) for i,source in enumerate(tail)]
+            left, right = split_join_inputs(frames[-amount:], destination[:amount], amount, join['side'])
+            indices = blend_sample_indices(amount, len(left), len(right))
+            mixed = [('blend', join['blend'], join['side'], i + 1, amount + 1, left[a], right[b])
+                     for i, (a, b) in enumerate(indices)]
+            window = (tuple(left), tuple(right), join['side'], amount)
+            audio_windows.update(dict.fromkeys(mixed, window))
             frames=frames[:-amount]+mixed+destination[amount:]
     parts=[];start=0
     while start<len(frames):
@@ -108,7 +116,7 @@ def make_plan(shots,options):
             if _shape(frames[i])!=shape:end=i;break
         block=tuple(frames[start:end]);key=_hash((width,height,block))
         parts.append(Part(start,block,key));start=end
-    return Plan(sources,parts,count,width,height,tuple((part.key,len(part.frames)) for part in parts))
+    return Plan(sources,parts,count,width,height,tuple((part.key,len(part.frames)) for part in parts),audio_windows)
 
 
 def _encode(images,width,height,cancel):
@@ -299,6 +307,7 @@ class PreviewCache:
     def assemble(self,plan,videos,cancel,source):
         """Remux video without re-encoding; encode cached PCM as continuous Opus."""
         memory=io.BytesIO();audio_arrays=OrderedDict()
+        mixed_audio = OrderedDict()
         def samples(frame):
             if frame[0]=='source':
                 _,key,index=frame
@@ -308,12 +317,17 @@ class PreviewCache:
                     while len(audio_arrays)>4:audio_arrays.popitem(last=False)
                 audio_arrays.move_to_end(key)
                 return audio_arrays[key][:,index*SAMPLES:(index+1)*SAMPLES]
-            _,_,side,numerator,denominator,a,b=frame
-            a,b=samples(a),samples(b)
-            if side=='destination':a,b=b,a
-            # Match the compositor's sample-by-sample linear audio crossfade.
-            alpha=(np.arange(SAMPLES,dtype=np.float32)+(numerator-1)*SAMPLES+1)/((denominator-1)*SAMPLES+1)
-            return (1-alpha)*a+alpha*b
+            window = plan.audio_windows[frame]
+            if window not in mixed_audio:
+                left, right, side, amount = window
+                outgoing = np.concatenate([samples(value) for value in left], axis=1)
+                incoming = np.concatenate([samples(value) for value in right], axis=1)
+                mixed_audio[window] = mix_join_pcm(outgoing, incoming, amount * SAMPLES, side)
+                while len(mixed_audio) > 8:
+                    mixed_audio.popitem(last=False)
+            mixed_audio.move_to_end(window)
+            start = (frame[3] - 1) * SAMPLES
+            return mixed_audio[window][:, start:start + SAMPLES]
         with av.open(io.BytesIO(videos[0])) as template,av.open(memory,'w',format='webm') as output:
             video=output.add_stream_from_template(template.streams.video[0])
             sound=output.add_stream('libopus',rate=RATE);sound.layout='stereo';sound.bit_rate=128000
