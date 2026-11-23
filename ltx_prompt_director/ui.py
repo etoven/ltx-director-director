@@ -47,8 +47,8 @@ from .segment_plan import (supports_structured_edit, generate_combined, sync_tim
 from .artwork_tools import IMAGE_MODEL_CHOICES, available_artwork_tools, render_artwork
 from .cache_maintenance import cover_path, mark_ready, needs_refresh, warm_metadata
 from .ai import AIResponseFormatError, GEMINI_MODELS, build_minimax_h3_prompt, build_minimax_h3_reference_prompt, build_prompts, minimax_h3_cache_key, provider_error_message, WORKSPACE_INSTRUCTIONS, refine_minimax_text_prompt, refine_minimax_h3_prompt, refine_minimax_h3_reference_prompt, refine_segment_prompt, generate_segment_prompt, refine_global_prompt, generate_global_direction, refine_sequence_prompts, refine_timing, retryable_connection_error
-from .media import APP_CACHE, MEDIA_SUFFIXES, TIMELINE_VIDEO_SUFFIXES, comfy_input_references, copy_media_for_export, data_url, extract_audio_for_export, media_mime_from_header, media_suffix, prepare_media, safe_media_filename, thumbnail_for_image, unique_media_filename, video_source_dimensions, write_data_url
-from .project_archive import clear_archived_source, materialize_source, project_thumbnail_data, read_project, save_project_archive, source_dimensions
+from .media import APP_CACHE, MEDIA_SUFFIXES, TIMELINE_VIDEO_SUFFIXES, comfy_input_references, copy_media_for_export, data_url, extract_audio_for_export, media_mime_from_header, media_suffix, prepare_media, safe_media_filename, store_project_media, thumbnail_for_image, unique_media_filename, video_source_dimensions, write_data_url
+from .project_archive import clear_archived_source, localize_project_media, materialize_source, project_thumbnail_data, read_project, save_project_archive, source_dimensions
 from .minimax_reference import WORKFLOW_NAMES, detect_workflow, reference_inventory, reference_slots
 from .minimax_reference_widgets import MiniMaxReferenceSlot
 from .generic_ai import build_generic_prompt, refine_generic_prompt, build_generic_segments, refine_generic_segment
@@ -304,16 +304,33 @@ class BackgroundCallbacks(QObject):
         else:self.deleteLater()
 
 
-def _write_library_archive(path: str, payload: dict, segments: list[Segment], metadata_path: Path, meta: dict) -> None:
+def _write_library_archive(path: str, payload: dict, segments: list[Segment], metadata_path: Path, meta: dict) -> dict:
     try:latest=json.loads(metadata_path.read_text(encoding='utf-8'))
     except (OSError,ValueError):latest={}
     if int(latest.get('nameRevision') or 0)>int(meta.get('nameRevision') or 0):
         meta.update({key:latest[key] for key in ('name','nameOrigin','nameRevision') if key in latest})
         payload['library']=copy.deepcopy(meta)
-    from .project_archive import ensure_project_reference_images
-    ensure_project_reference_images(payload, metadata_path.parent / "media" / str(meta["id"]) / "references")
+    directory = metadata_path.parent / "media" / str(meta["id"])
+    paths = localize_project_media(payload, directory, segments)
+    _remap_media_paths(meta, paths)
+    _remap_media_paths(payload.get('library'), paths)
     save_project_archive(path, payload, segments)
     metadata_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return paths
+
+
+def _remap_media_paths(value, paths):
+    if isinstance(value, Segment):
+        value.media_path = paths.get(value.media_path, value.media_path)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key in {'path', 'media_path', 'audio_path', 'previewVideoPath'} and isinstance(item, str):
+                value[key] = paths.get(item, item)
+            else:
+                _remap_media_paths(item, paths)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _remap_media_paths(item, paths)
 
 
 
@@ -477,10 +494,10 @@ def project_audio_clips(audio, cache_key):
     return audio_clips
 
 
-def read_project_groups(paths):
+def read_project_groups(paths, directory=None):
     result = []
     for path in paths:
-        payload = read_project(path)
+        payload = read_project(path, directory)
         if payload.get('app') not in {'ltx-director-director', 'ltx-prompt-director-python'}:
             raise ValueError(f'{Path(path).name} is not a Director project.')
         cache_key = uuid4().hex[:10]
@@ -491,12 +508,13 @@ def read_project_groups(paths):
     return result
 
 
-def _prepare_media_batch(paths: list[str]) -> tuple[list[tuple[str, str, str, int | None, int | None]], list[str]]:
+def _prepare_media_batch(paths: list[str], directory: Path) -> tuple[list[tuple[str, str, str, int | None, int | None, str]], list[str]]:
     prepared, errors = [], []
     for path in paths:
         try:
-            kind, preview, frames, trim = prepare_media(path)
-            prepared.append((path, kind, preview, frames, trim))
+            local = str(store_project_media(path, directory))
+            kind, preview, frames, trim = prepare_media(local)
+            prepared.append((local, kind, preview, frames, trim, Path(path).name))
         except Exception as error:
             errors.append(f"{Path(path).name}: {error}")
     return prepared, errors
@@ -6709,7 +6727,7 @@ class MainWindow(QMainWindow):
             self.refresh_timeline(row)
             self.statusBar().showMessage(f'Inserted one group with {len(imported)} clips', 6000)
 
-        self.start_disk_job(read_project_groups, (paths,), ready,
+        self.start_disk_job(read_project_groups, (paths, self.project_media_directory()), ready,
                             lambda error: QMessageBox.warning(self, 'Insert project group', str(error)))
 
     def library_records(self) -> list[dict]:
@@ -6932,7 +6950,7 @@ class MainWindow(QMainWindow):
             committed=ready(shots)
             if after_attach and committed and self.current_project_id==project_id:after_attach()
         if imported_shots is not None:attached(imported_shots)
-        else:self.start_disk_job(import_shots,([str(source_path)],project_library_path()/'previews'),attached,
+        else:self.start_disk_job(import_shots,([str(source_path)],project_library_path()/'media'/str(project_id)/'videos'),attached,
             lambda message:self.statusBar().showMessage('Video attachment failed: '+str(message),12000),serialized=True)
 
     def choose_project_video(self) -> None:
@@ -6949,11 +6967,9 @@ class MainWindow(QMainWindow):
         metadata_path=project_library_path()/f'{project_id}.meta.json'
         if not project_id or not metadata_path.is_file():return
         source = Path(source_path)
-        destination = project_library_path() / "previews" / f"{project_id}_{uuid4().hex}_generated.mp4"
+        media_directory = project_library_path() / 'media' / str(project_id) / 'videos'
         def copy_render():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
-            return str(destination)
+            return str(store_project_media(source, media_directory))
         def ready(path):
             try:latest=json.loads(metadata_path.read_text(encoding='utf-8'))
             except (OSError,ValueError):return
@@ -6983,25 +6999,23 @@ class MainWindow(QMainWindow):
         if not source.is_file() or source.suffix.lower() not in ProjectVideoWidget.VIDEO_SUFFIXES:
             QMessageBox.warning(self, "Unsupported video", "Choose an MP4, WebM, MOV, MKV, AVI, or M4V video.")
             return
-        preview_dir = project_library_path() / "previews"
-        preview_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = safe_media_filename(source.name, "project_preview")
-        destination = preview_dir / f"{meta['id']}_{safe_name}"
-        previous = Path(str(meta.get("previewVideoPath", "")))
-        try:
-            if source.resolve() != destination.resolve():
-                shutil.copy2(source, destination)
-            if previous.is_file() and previous.resolve() != destination.resolve() and previous.parent == preview_dir:
-                previous.unlink()
-        except OSError as error:
-            QMessageBox.critical(self, "Video import failed", str(error))
-            return
-        meta["previewVideoPath"] = str(destination)
-        meta["previewVideoName"] = source.name
-        self.persist_library_metadata(meta)
-        self.project_preview_panel.set_project(str(meta.get("name") or "Untitled project"), str(destination))
-        self.project_preview_dock.show()
-        self.statusBar().showMessage(f"Rendered video saved to project: {meta.get('name', 'Untitled project')}")
+        project_id = self.current_project_id
+        directory = self.project_media_directory() / "videos"
+        def attached(destination):
+            if self.current_project_id != project_id:
+                return
+            latest = self.current_library_metadata()
+            if not latest:
+                return
+            latest["previewVideoPath"] = str(destination)
+            latest["previewVideoName"] = source.name
+            self.persist_library_metadata(latest)
+            self.project_preview_panel.set_project(str(latest.get("name") or "Untitled project"), str(destination))
+            self.project_preview_dock.show()
+            self.statusBar().showMessage(f"Rendered video saved to project: {latest.get('name', 'Untitled project')}")
+        self.start_disk_job(store_project_media, (source, directory), attached,
+                            lambda message: QMessageBox.critical(self, "Video import failed", message),
+                            serialized=True)
 
     def cast_display_position(self, position):
         if getattr(self, '_editing_preview', False) and not self.shot_sequence_panel.owns_preview:
@@ -7660,17 +7674,30 @@ class MainWindow(QMainWindow):
         workspace = copy.deepcopy(workspace)
         self.statusBar().showMessage(f"Saving project in background: {meta['name']}…")
 
-        def saved(_result):
+        def saved(paths):
+            paths = paths or {}
             if self._latest_save_id.get(project_id) != save_id:
                 if done:done(True,meta["name"])
                 return
             if self.current_project_id == project_id and self._edit_serial == edit_serial and self.current_project_name == meta["name"] and self.capture_workspace_state() == workspace:
                 self.project_dirty = False
+                _remap_media_paths(workspace, paths)
                 self.project_sessions[project_id] = {"name": meta["name"], "dirty": False, "state": workspace}
             elif self.current_project_id != project_id:
                 session = self.project_sessions.get(project_id)
                 if session and session.get("state") == workspace:
                     session["dirty"] = False
+                    _remap_media_paths(session['state'], paths)
+            if self.current_project_id == project_id and paths:
+                _remap_media_paths(self.segments, paths)
+                _remap_media_paths(self.render_group_options, paths)
+                _remap_media_paths(self.grouped_sequence.data, paths)
+                _remap_media_paths(self.video_render_cache, paths)
+                current_references = copy.deepcopy(self.minimax_reference_images)
+                _remap_media_paths(self.minimax_reference_images, paths)
+                _remap_media_paths(self.minimax_drafts, paths)
+                if current_references != self.minimax_reference_images:
+                    self.minimax_panel.refresh_references()
             self.refresh_project_library(self.current_project_id)
             if self.current_project_id == project_id:
                 self.update_project_preview()
@@ -7763,6 +7790,10 @@ class MainWindow(QMainWindow):
                     dirty = bool(session.get("dirty"))
                 else:
                     self.load_project_payload(payload)
+                    preview = payload.get('library', {}).get('previewVideoPath')
+                    if preview and meta.get('previewVideoPath') and preview != meta['previewVideoPath']:
+                        meta['previewVideoPath'] = preview
+                        self.persist_library_metadata(meta)
                     dirty = False
                 self.download_directory = str(meta.get("downloadDirectory", self.download_directory))
                 self.current_project_id = project_id
@@ -7793,7 +7824,7 @@ class MainWindow(QMainWindow):
             apply_project()
             return
         self.statusBar().showMessage(f"Opening project in background: {meta['name']}…")
-        self.start_disk_job(read_project, (meta["projectPath"],), apply_project,
+        self.start_disk_job(read_project, (meta["projectPath"], project_library_path() / 'media' / project_id), apply_project,
                             lambda message: QMessageBox.critical(self, "Project open failed", message))
 
     def delete_library_project(self) -> None:
@@ -8742,7 +8773,7 @@ class MainWindow(QMainWindow):
                     'Refining the 3-second video bridge from boundary frames…',
                     lambda result:self.refine_prompt_finished(result,preserve_timing=True),refinement_scope='segment')
             self.attach_group_video(path,video_group,imported_shots=shots,after_attach=refine)
-        self.start_disk_job(import_shots,([path],project_library_path()/'previews'),imported,failed,serialized=True)
+        self.start_disk_job(import_shots,([path],self.project_media_directory()/'videos'),imported,failed,serialized=True)
 
     def add_video_extension(self) -> None:
         if not self.workspace_engine.startswith('minimax') or not self.segments:return
@@ -8818,9 +8849,9 @@ class MainWindow(QMainWindow):
             if not self.timeline_count_allowed(len(self.segments) + len(prepared)):
                 return
             index = next((i for i, segment in enumerate(self.segments) if segment.id == before_id), len(self.segments))
-            for path, kind, preview, frames, trim in prepared:
+            for path, kind, preview, frames, trim, name in prepared:
                 duration = 1.0 if kind == "video" else 5.0
-                self.segments.insert(index, Segment(Path(path).name, path, preview, kind, "end" if index % 2 else "start", duration=duration, media_duration_frames=frames, trim_start=trim, render_group=target_group))
+                self.segments.insert(index, Segment(name, path, preview, kind, "end" if index % 2 else "start", duration=duration, media_duration_frames=frames, trim_start=trim, render_group=target_group))
                 index += 1
             if prepared:
                 self.mark_dirty()
@@ -8829,7 +8860,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Media error", "\n".join(errors))
             self.statusBar().showMessage(f"Added {len(prepared)} media file{'s' if len(prepared) != 1 else ''}")
 
-        self.start_disk_job(_prepare_media_batch, (paths,), ready,
+        self.start_disk_job(_prepare_media_batch, (paths, self.project_media_directory()), ready,
                             lambda message: QMessageBox.warning(self, "Media error", message))
 
     def conditioning_encoder_size(self):
@@ -9492,7 +9523,9 @@ class MainWindow(QMainWindow):
         if image.isNull():
             QMessageBox.information(self, "No clipboard image", "Copy an image to the clipboard first.")
             return
-        destination = APP_CACHE / f"clipboard-{uuid4().hex}.png"
+        folder = self.project_media_directory() / "clipboard"
+        folder.mkdir(parents=True, exist_ok=True)
+        destination = folder / f"clipboard-{uuid4().hex}.png"
         if not image.save(str(destination), "PNG"):
             QMessageBox.warning(self, "Paste failed", "The clipboard image could not be saved.")
             return
@@ -9515,27 +9548,8 @@ class MainWindow(QMainWindow):
         path = choose_document_open(self, "Choose image for text segment", initial, "Images (*.png *.jpg *.jpeg *.webp *.gif)")
         if not path:
             return
-        try:
-            kind, preview, frames, trim = prepare_media(path)
-        except Exception as error:
-            QMessageBox.warning(self, "Image error", f"{Path(path).name}: {error}")
-            return
-        if kind != "image":
-            QMessageBox.warning(self, "Image required", "Choose a PNG, JPEG, WebP, or GIF image.")
-            return
-        row = self.timeline.currentRow()
-        segment.name = Path(path).name
-        segment.media_path = path
-        segment.preview_path = preview
-        segment.kind = "image"
-        segment.role = "end" if row % 2 else "start"
-        segment.media_duration_frames = frames
-        segment.trim_start = trim
-        clear_archived_source(segment)
         self.settings.setValue("last_media_dir", str(Path(path).parent))
-        self.mark_dirty()
-        self.refresh_timeline(row)
-        self.statusBar().showMessage(f"Text segment converted to image: {segment.name}; prompt preserved")
+        self.replace_timeline_media([path], self.timeline.currentRow(), convert_text=True)
 
     def convert_selected_segment_to_text(self) -> None:
         segment = self.current_segment()
@@ -9578,16 +9592,7 @@ class MainWindow(QMainWindow):
             return
         path = paths[0]
         self.settings.setValue("last_media_dir", str(Path(path).parent))
-        try:
-            kind, preview, frames, trim = prepare_media(path)
-            segment.name, segment.media_path, segment.preview_path, segment.kind = Path(path).name, path, preview, kind
-            segment.media_duration_frames, segment.trim_start = frames, trim
-            clear_archived_source(segment)
-            self.mark_dirty()
-            self.refresh_timeline(self.timeline.currentRow())
-            self.statusBar().showMessage("Media replaced; timing, role and prompt preserved")
-        except Exception as error:
-            QMessageBox.critical(self, "Replace failed", str(error))
+        self.replace_timeline_media([path], self.timeline.currentRow())
 
     def delete_selected(self) -> None:
         if self.prompt_only_workspace:
@@ -11722,10 +11727,15 @@ class MainWindow(QMainWindow):
         self.update_refine_prompt_enabled()
         self.mark_dirty()
 
-    def project_reference_directory(self):
+    def project_media_directory(self):
         if self.current_project_id:
-            return project_library_path() / 'media' / str(self.current_project_id) / 'references'
-        return None
+            return project_library_path() / 'media' / str(self.current_project_id)
+        if not getattr(self, '_draft_media_id', None):
+            self._draft_media_id = uuid4().hex
+        return project_library_path() / 'media' / 'drafts' / self._draft_media_id
+
+    def project_reference_directory(self):
+        return self.project_media_directory() / 'references'
 
     def active_reference_images(self) -> list:
         options = self.workspace_definition.get("references", {})
@@ -11795,7 +11805,7 @@ class MainWindow(QMainWindow):
 
 
 
-    def replace_timeline_media(self, paths: list[str], index: int) -> None:
+    def replace_timeline_media(self, paths: list[str], index: int, *, convert_text=False) -> None:
         paths = [path for path in paths if Path(path).is_file()]
         if not paths or not 0 <= index < len(self.segments):
             return
@@ -11808,9 +11818,13 @@ class MainWindow(QMainWindow):
             location = next((i for i, item in enumerate(self.segments) if item.id == target_id), -1)
             if prepared and location >= 0:
                 old = self.segments[location]
-                path, kind, preview, frames, trim = prepared[0]
+                path, kind, preview, frames, trim, name = prepared[0]
                 replacement=copy.deepcopy(old)
-                replacement.name=Path(path).name;replacement.media_path=path;replacement.preview_path=preview
+                replacement.name=name;replacement.media_path=path;replacement.preview_path=preview
+                if convert_text:
+                    if kind != "image" or old.kind != "text":
+                        return
+                    replacement.role = "end" if location % 2 else "start"
                 replacement.kind=kind;replacement.media_duration_frames=frames;replacement.trim_start=trim
                 replacement.prompt_detached=False;clear_archived_source(replacement)
                 self.segments[location]=replacement
@@ -11820,7 +11834,7 @@ class MainWindow(QMainWindow):
                     self.add_media_paths(paths[1:], location + 1)
             if errors:
                 QMessageBox.warning(self, "Media error", "\n".join(errors))
-        self.start_disk_job(_prepare_media_batch, (paths,), ready,
+        self.start_disk_job(_prepare_media_batch, (paths, self.project_media_directory()), ready,
                             lambda message: QMessageBox.warning(self, "Media error", message))
 
     def stage_current_workspace(self) -> None:
@@ -13327,6 +13341,7 @@ class MainWindow(QMainWindow):
             try:
                 self.load_project_payload(payload)
                 self.current_project_id = None
+                self._draft_media_id = draft_id
                 self.current_project_name = display_name or Path(path).stem
                 self.update_window_title()
                 self.project_dirty = False
@@ -13336,5 +13351,6 @@ class MainWindow(QMainWindow):
                 self._loading = False
                 QMessageBox.critical(self, "Open project failed", str(error))
 
-        self.start_disk_job(read_project, (path,), opened,
+        draft_id = uuid4().hex
+        self.start_disk_job(read_project, (path, project_library_path() / 'media' / 'drafts' / draft_id), opened,
                             lambda message: QMessageBox.critical(self, "Open project failed", message))

@@ -4,6 +4,7 @@ from .file_dialogs import choose_document_open
 
 import base64
 import hashlib
+from io import BytesIO
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QStandardPaths, QUrl, Qt, Signal
@@ -12,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QFrame, QHBoxL
 
 from .minimax_reference import REFERENCE_ROLES
 from .reference_media import AUDIO_SUFFIXES, import_reference
-from .media import TIMELINE_VIDEO_SUFFIXES
+from .media import TIMELINE_VIDEO_SUFFIXES, store_project_media_stream
 
 
 class MiniMaxReferenceSlot(QFrame):
@@ -150,10 +151,24 @@ class MiniMaxReferenceSlot(QFrame):
         if not image.save(buffer, "PNG"):
             self.error.emit("Could not store the reference image.")
             return False
-        value = {"name": name, "image": "data:image/png;base64," + base64.b64encode(bytes(buffer.data())).decode(),
+        data = bytes(buffer.data())
+        value = {"name": name, "image": "data:image/png;base64," + base64.b64encode(data).decode(),
                  "role": self.role.currentData(), "notes": self.notes.text()}
-        self.set_value(value)
-        self.changed.emit(value)
+        if self.owner:
+            serial, revision = self._import_serial, self.owner.workspace_revision
+            project_id = self.owner.current_project_id
+            def imported(path):
+                if (serial == self._import_serial and revision == self.owner.workspace_revision
+                        and project_id == self.owner.current_project_id):
+                    updated = {**value, "path": str(path)}
+                    self.set_value(updated)
+                    self.changed.emit(updated)
+            self.owner.start_disk_job(store_project_media_stream,
+                                      (BytesIO(data), self.owner.project_reference_directory(), name),
+                                      imported, lambda error: self.error.emit(str(error)))
+        else:
+            self.set_value(value)
+            self.changed.emit(value)
         return True
 
     def load_path(self, path: str) -> bool:

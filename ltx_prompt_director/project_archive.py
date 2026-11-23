@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from contextlib import ExitStack
 import hashlib
+from io import BytesIO
 import json
 import os
 import shutil
@@ -13,7 +14,8 @@ import zipfile
 from pathlib import Path
 
 from .media import (APP_CACHE, MEDIA_SUFFIXES, media_mime_from_header,
-                    safe_media_filename, video_source_dimensions, probe_video_source_dimensions)
+                    safe_media_filename, video_source_dimensions, probe_video_source_dimensions,
+                    store_project_media, store_project_media_stream)
 
 from .missing_media import audio_source, placeholder
 
@@ -97,6 +99,11 @@ def _grouped_media(payload):
 def reference_image_bytes(ref):
     from .media import data_url
     source = Path(ref.get('path') or '')
+    if ref.get('kind', 'image') == 'image' and source.is_file():
+        data = source.read_bytes()
+        mime = media_mime_from_header(data[:4096], source.suffix)
+        if mime.startswith('image/'):
+            return mime, data
     value = ref.get('image') or data_url(str(source if source.is_file() else placeholder('image')))
     try:
         header, encoded = value.split(',', 1)
@@ -116,7 +123,8 @@ def ensure_project_reference_images(payload, directory):
         if ref.get('kind', 'image') != 'image':
             continue
         source = Path(ref.get('path') or '')
-        if source.is_file() and source.is_relative_to(Path(directory)) and ref.get('image'):
+        if source.is_file():
+            ref['path'] = str(store_project_media(source, directory))
             continue
         mime, data = reference_image_bytes(ref)
         suffix = MEDIA_SUFFIXES.get(mime, '.png')
@@ -132,6 +140,110 @@ def ensure_project_reference_images(payload, directory):
             finally:
                 temporary.unlink(missing_ok=True)
         ref['path'] = str(destination)
+
+
+def localize_project_media(payload, directory, segments=None):
+    """Resolve portable and external originals into the project's working folder."""
+    directory = Path(directory)
+    paths = {}
+    directory = directory.resolve()
+
+    def copy_path(file):
+        if file and file not in paths and Path(file).is_file():
+            paths[file] = str(store_project_media(file, directory))
+        return paths.get(file, file)
+
+    def copy_segment(segment):
+        original = segment.media_path
+        if Path(original).is_file():
+            return copy_path(original)
+        if not getattr(segment, '_archive_source', None):
+            return original
+        try:
+            original_stream = _source_stream(segment)
+        except (FileNotFoundError, KeyError, zipfile.BadZipFile):
+            return original
+        with ExitStack() as stack:
+            if isinstance(original_stream, tuple):
+                archive, stream = original_stream
+                stack.enter_context(archive)
+            else:
+                stream = original_stream
+            with stack.enter_context(stream):
+                return str(store_project_media_stream(stream, directory, segment.name,
+                                                      getattr(segment, '_media_digest', '')))
+
+    from .models import Segment
+
+    for index, frame in enumerate(payload.get('frames', [])):
+        if frame.get('kind') not in {'image', 'video'}:
+            continue
+        if segments is not None and index < len(segments):
+            segment = segments[index]
+        elif frame.get('_archivePath'):
+            segment = Segment.from_dict(frame)
+            stored = Path(frame.get('media_path') or '').resolve()
+            segment.media_path = (str(stored) if stored.is_relative_to(directory) and stored.is_file()
+                                  else frame['_archiveMediaPath'])
+            segment._archive_source = (frame['_archivePath'], frame['archiveSource'])
+            segment._media_digest = frame.get('mediaDigest', '')
+        else:
+            embedded = frame.get('sourceData') or (
+                frame.get('previewData') if frame.get('kind') == 'image' else None)
+            if embedded:
+                data = base64.b64decode(embedded.split(',', 1)[1])
+                suffix = MEDIA_SUFFIXES.get(media_mime_from_header(data[:4096], Path(frame.get('name', '')).suffix),
+                                            '.png' if frame['kind'] == 'image' else '.webm')
+                name = safe_media_filename(frame.get('name', ''), 'media', suffix=suffix)
+                source = str(store_project_media_stream(BytesIO(data), directory, name))
+                frame.pop('sourceData', None)
+                if frame['kind'] == 'image':
+                    from .media import thumbnail_for_image
+                    frame['_archivePreviewPath'] = thumbnail_for_image(source)
+                elif frame.get('previewData'):
+                    image = base64.b64decode(frame['previewData'].split(',', 1)[1])
+                    frame['_archivePreviewPath'] = str(store_project_media_stream(
+                        BytesIO(image), directory / 'previews', 'preview.jpg'))
+            else:
+                source = frame.get('_recoveredMediaPath') or frame.get('media_path')
+            if source:
+                frame['_recoveredMediaPath'] = copy_path(source)
+                frame.setdefault('_archivePreviewPath', frame.get('preview_path') or str(placeholder('preview')))
+            continue
+        original = segment.media_path
+        segment.media_path = copy_segment(segment)
+        if segment.media_path != original and original:
+            paths[original] = segment.media_path
+        frame['media_path'] = segment.media_path
+        if frame.get('_archivePath'):
+            frame['_archiveMediaPath'] = segment.media_path
+
+    for record, key in _grouped_media(payload):
+        if key == 'preview_path':
+            continue
+        record[key] = copy_path(record[key])
+    for ref in _reference_records(payload):
+        for key in ('path', 'audio_path'):
+            file = ref.get(key)
+            if file and Path(file).is_file():
+                local = str(store_project_media(file, directory / 'references'))
+                ref[key] = local
+                paths.setdefault(file, local)
+    library = payload.get('library') or {}
+    if library.get('previewVideoPath'):
+        library['previewVideoPath'] = copy_path(library['previewVideoPath'])
+    for entry in (library.get('groupAttachments') or {}).values():
+        clip = entry.get('clip') or {}
+        if clip.get('path'):
+            clip['path'] = copy_path(clip['path'])
+    for records in (payload.get('videoRenderCache'), library.get('videoRenderCache')):
+        if isinstance(records, dict):
+            for entry in records.values():
+                result = entry.get('result') if isinstance(entry, dict) else None
+                if isinstance(result, dict) and result.get('path'):
+                    result['path'] = copy_path(result['path'])
+    ensure_project_reference_images(payload, directory / 'references')
+    return paths
 
 
 def save_project_archive(path: str | Path, payload: dict, segments: list) -> None:
@@ -313,7 +425,7 @@ def _cached_member(archive: zipfile.ZipFile, name: str, source_path: Path) -> Pa
     return path
 
 
-def load_project_archive(path: str | Path) -> dict:
+def load_project_archive(path: str | Path, media_directory=None) -> dict:
     source = Path(path)
     with zipfile.ZipFile(source) as archive:
         payload = json.loads(archive.read(MANIFEST))
@@ -342,6 +454,11 @@ def load_project_archive(path: str | Path) -> dict:
             frame["_archiveSourceSize"] = info.file_size
         for record,key in _grouped_media(payload):
             if record.get('groupArchive_'+key):
+                if media_directory is not None and key != 'preview_path':
+                    stored = Path(record.get(key) or '').resolve()
+                    if stored.is_relative_to(Path(media_directory).resolve()) and stored.is_file():
+                        record.pop('archiveOriginal', None)
+                        continue
                 try:
                     record[key]=str(_cached_member(archive,record['groupArchive_'+key],source))
                 except (KeyError, zipfile.BadZipFile):
@@ -445,9 +562,12 @@ def source_dimensions(segment):
         return None
 
 
-def read_project(path: str | Path) -> dict:
+def read_project(path: str | Path, media_directory=None) -> dict:
     if zipfile.is_zipfile(path):
-        return load_project_archive(path)
+        payload = load_project_archive(path, media_directory)
+        if media_directory is not None:
+            localize_project_media(payload, media_directory)
+        return payload
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
     from .media import data_url
     for frame in payload.get('frames', []):
@@ -471,6 +591,8 @@ def read_project(path: str | Path) -> dict:
             ref['image'] = data_url(str(source if source.is_file() else placeholder('image')))
         elif kind in {'video', 'audio'} and not Path(ref.get('path') or '').is_file():
             ref['path'] = str(placeholder(kind, ref.get('frame_count') or 24))
+    if media_directory is not None:
+        localize_project_media(payload, media_directory)
     return payload
 
 

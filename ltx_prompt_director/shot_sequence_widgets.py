@@ -393,7 +393,6 @@ class ShotSequencePanel(QWidget):
         snapshots={str(r['id']):copy.deepcopy(self.owner.project_sessions[str(r['id'])]['state']) for r in records
                    if self.owner.project_sessions.get(str(r['id']),{}).get('dirty')}
         from .collection_combine import import_collection_projects
-        from .media import APP_CACHE
         def ready(result):
             if project!=(self.owner.current_project_id,self.owner.workspace_revision):return
             shots,sources=result
@@ -401,7 +400,7 @@ class ShotSequencePanel(QWidget):
             self.owner.combined_sources.extend(sources)
             self.owner.shot_sequence_settings=inherit_transitions([shot.id for shot in shots],self.owner.shot_sequence_settings)
             self.owner.refresh_timeline();self.refresh();self.owner.mark_dirty()
-        self.owner.start_disk_job(import_collection_projects,(copy.deepcopy(records),APP_CACHE/'collection-imports',snapshots),ready,
+        self.owner.start_disk_job(import_collection_projects,(copy.deepcopy(records),self.owner.project_media_directory()/'collection-imports',snapshots),ready,
                                   lambda error:QMessageBox.warning(self,'Add collection previews',str(error)))
 
     def add_paths(self,paths,index=None):
@@ -409,7 +408,6 @@ class ShotSequencePanel(QWidget):
         project=(self.owner.current_project_id,self.owner.workspace_revision)
         index=len(self.sequence_shots) if index is None or index<0 else min(index,len(self.sequence_shots))
         anchor=self.sequence_shots[index].id if index<len(self.sequence_shots) else None
-        from .ui import project_library_path
         def imported(shots):
             if project!=(self.owner.current_project_id,self.owner.workspace_revision):
                 for shot in shots:Path(shot.media_path).unlink(missing_ok=True)
@@ -420,13 +418,12 @@ class ShotSequencePanel(QWidget):
             self.sequence_shots[position:position]=shots
             self.owner.refresh_timeline();self.refresh();self.owner.mark_dirty()
             if shots:self.shots.setCurrentRow(position)
-        self.owner.start_disk_job(import_shots,(list(paths),project_library_path()/'shot_sources'),imported,
+        self.owner.start_disk_job(import_shots,(list(paths),self.owner.project_media_directory()/'videos'),imported,
                                  lambda message:QMessageBox.warning(self,'Shot import failed',message))
 
     def replace_paths(self,paths,target_id):
         if not paths:return
         project=(self.owner.current_project_id,self.owner.workspace_revision)
-        from .ui import project_library_path
         def imported(shots):
             location=next((i for i,s in enumerate(self.sequence_shots) if s.id==target_id),-1)
             if project!=(self.owner.current_project_id,self.owner.workspace_revision) or location<0:
@@ -439,7 +436,7 @@ class ShotSequencePanel(QWidget):
             self.owner.shot_sequence_settings=inherit_transitions([shot.id for shot in shots[1:]],self.owner.shot_sequence_settings,target_id)
             self.sequence_shots[location:location+1]=shots
             self.owner.refresh_timeline();self.shots.setCurrentRow(location);self.owner.mark_dirty()
-        self.owner.start_disk_job(import_shots,(list(paths),project_library_path()/'shot_sources'),imported,
+        self.owner.start_disk_job(import_shots,(list(paths),self.owner.project_media_directory()/'videos'),imported,
                                  lambda message:QMessageBox.warning(self,'Shot replacement failed',message))
 
     def set_shot_status(self,ids,status):

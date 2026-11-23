@@ -85,6 +85,41 @@ def unique_media_filename(filename: str, used_names: set[str]) -> str:
     return candidate
 
 
+def store_project_media_stream(stream, directory: Path, name: str, digest: str = "") -> Path:
+    """Write an original into the project's media store without changing its bytes."""
+    directory = Path(directory)
+    name = safe_media_filename(name, 'media')
+    if re.fullmatch(r'[0-9a-f]{64}', digest or ''):
+        existing = directory / digest / name
+        if existing.is_file():
+            return existing
+    directory.mkdir(parents=True, exist_ok=True)
+    hasher = hashlib.sha256()
+    with tempfile.NamedTemporaryFile(dir=directory, prefix='.import-', delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            while chunk := stream.read(1024 * 1024):
+                output.write(chunk)
+                hasher.update(chunk)
+            output.close()
+            target = directory / hasher.hexdigest() / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.is_file():
+                os.replace(temporary, target)
+            return target
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def store_project_media(path: str | Path, directory: Path) -> Path:
+    source = Path(path).resolve(strict=True)
+    directory = Path(directory).resolve()
+    if source.is_relative_to(directory):
+        return source
+    with source.open('rb') as stream:
+        return store_project_media_stream(stream, directory, source.name)
+
+
 def copy_media_for_export(source_path: str, display_name: str, destination: Path, used_names: set[str], fallback_stem: str) -> Path:
     """Copy media into ComfyUI with a safe, collision-free filename."""
     source = Path(source_path)
