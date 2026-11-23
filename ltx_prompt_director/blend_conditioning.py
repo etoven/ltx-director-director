@@ -1,4 +1,5 @@
 """Request-scoped conditioning from neighboring group clips."""
+import math
 from pathlib import Path
 from .blend_timing import blend_frames,FPS
 
@@ -11,36 +12,89 @@ def accepts_incoming_tail(segments):
     return first.kind == 'text' or (first.kind == 'image' and first.role == 'end')
 
 
-def outgoing_spec(owner,group,segments):
-    if not segments or segments[-1].kind!='text':return None
-    groups=list(owner.render_groups())
-    position=groups.index(group)
-    if position+1==len(groups):return None
-    following=groups[position+1];join=owner.extension_transition(following)
-    if join.get('blend')=='cut' or join.get('overlap',0)<=0:return None
-    options=owner.render_group_options.get(str(following),{});clip=options.get('clip',{})
-    if not clip.get('path') or not Path(clip['path']).is_file():return None
-    return dict(path=clip['path'],duration=float(clip.get('duration') or owner.render_group_duration(following)),
-        trim_start=float(clip.get('trim_start') or 0),overlap=join['overlap'],side=join.get('side','source'),
-        source_group=following,attachment_revision=options.get('attachmentRevision',0))
+def outgoing_spec(owner, group, segments, variant=None):
+    if not segments:
+        return None
+    final = segments[-1]
+    keyframes = variant == 'fl2va'
+    if final.kind != 'text' and not (keyframes and final.kind == 'image'):
+        return None
+    groups = list(owner.render_groups().items())
+    position = next(index for index, (key, _) in enumerate(groups) if key == group)
+    if position + 1 == len(groups):
+        return None
+    following, following_segments = groups[position + 1]
+    join = owner.extension_transition(following)
+    if join.get('blend') == 'cut' or join.get('overlap', 0) <= 0:
+        return None
+    options = owner.render_group_options.get(str(following), {})
+    clip = options.get('clip', {})
+    side = join.get('side', 'source')
+    join_fields = dict(overlap=join['overlap'], side=side,
+                       source_group=following, attachment_revision=options.get('attachmentRevision', 0))
+    if keyframes and final.kind == 'image':
+        if side == 'source':
+            join_fields['source_half'] = True
+        if final.role == 'end':
+            join_fields['replace_end_index'] = len(segments) - 1
+    if clip.get('path') and Path(clip['path']).is_file():
+        return dict(path=clip['path'], duration=float(clip.get('duration') or owner.render_group_duration(following)),
+                    trim_start=int(clip.get('trim_start') or 0), **join_fields)
+
+    if not keyframes or not following_segments:
+        return None
+    opening = following_segments[0]
+    if opening.kind != 'video' and not (opening.kind == 'image' and opening.role == 'start'):
+        return None
+    archive = getattr(opening, '_archive_source', None)
+    if not archive and not (opening.media_path and Path(opening.media_path).is_file()):
+        return None
+    spec = dict(kind=opening.kind, path=opening.media_path, duration=opening.duration,
+                trim_start=int(opening.trim_start or 0), **join_fields)
+    if archive:
+        spec['segment'] = opening.to_dict()
+        spec['archive_source'] = list(archive)
+    return spec
 
 
-def outgoing_reference(spec,target_duration):
-    from .video_extensions import duration
-    import av
+def outgoing_reference(spec, target_duration):
     from .local_generation import align_h3_frames
-    target_duration=align_h3_frames(target_duration)/FPS
-    available=max(0,duration(spec['path'])-spec.get('trim_start',0)/FPS)
-    frames=blend_frames(spec['overlap'],min(available,spec['duration'],target_duration))
-    if not frames:return None
-    length=frames/FPS;start=max(0,float(target_duration)-length)
-    result=dict(kind='video',name='Outgoing blend conditioning',path=spec['path'],
-        start=spec.get('trim_start',0)/FPS,duration=length,timeline_time=start,
-        timeline_start=start,timeline_end=float(target_duration),continuation=True,
-        boundary='outgoing',blend_frames=frames,blend_side=spec.get('side','source'),
-        source_group=spec.get('source_group'),attachment_revision=spec.get('attachment_revision',0))
-    with av.open(str(spec['path'])) as media:
-        if media.streams.audio:result['audio_path']=str(spec['path'])
+
+    count = align_h3_frames(target_duration)
+    target_duration = count / FPS
+    path = spec['path']
+    if spec.get('archive_source'):
+        from .models import Segment
+        from .project_archive import materialize_source
+        segment = Segment.from_dict(spec['segment'])
+        segment._archive_source = tuple(spec['archive_source'])
+        path = materialize_source(segment)
+    fields = dict(path=path, boundary='outgoing', blend_side=spec.get('side', 'source'),
+                  source_group=spec.get('source_group'), attachment_revision=spec.get('attachment_revision', 0))
+    if spec.get('kind') == 'image':
+        return dict(kind='image', name='Outgoing blend keyframe', role='end',
+                    timeline_time=(count - 1) / FPS, **fields)
+
+    import av
+    from .video_extensions import duration
+
+    source_start = spec.get('trim_start', 0) / FPS
+    available = max(0, duration(path) - source_start)
+    limit = min(available, spec['duration'], target_duration)
+    if spec.get('source_half'):
+        frames = min(blend_frames(spec['overlap']) // 2, math.floor(limit * FPS + 1e-6))
+    else:
+        frames = blend_frames(spec['overlap'], limit)
+    if not frames:
+        return None
+    length = frames / FPS
+    start = (count - frames) / FPS
+    result = dict(kind='video', name='Outgoing blend conditioning', start=source_start, duration=length,
+                  timeline_time=start, timeline_start=start, timeline_end=target_duration,
+                  continuation=True, blend_frames=frames, **fields)
+    with av.open(str(path)) as media:
+        if media.streams.audio:
+            result['audio_path'] = str(path)
     return result
 
 
@@ -49,5 +103,10 @@ def append_outgoing(conditioning,spec,target_duration,variant):
     reference=outgoing_reference(spec,target_duration)
     if reference:
         if variant!='ref2va':reference.pop('audio_path',None)
+        replace_end_index = spec.get('replace_end_index')
+        if replace_end_index is not None:
+            conditioning[:] = [item for item in conditioning if not (
+                item.get('kind') == 'image' and item.get('role') == 'end'
+                and item.get('timeline_index') == replace_end_index)]
         conditioning.append(reference)
     return conditioning

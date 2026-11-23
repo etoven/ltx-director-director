@@ -21,7 +21,10 @@ def test_text_edges_use_asymmetric_trimmed_windows_and_survive_queue_spec(tmp_pa
     spec=outgoing_spec(owner,1,groups[1]);outgoing=outgoing_reference(spec,4)
     assert incoming['start']==pytest.approx(.5+3-22/24) and incoming['timeline_time']==0
     assert outgoing['start']==.5 and outgoing['duration']==39/24
-    assert outgoing['timeline_time']==4-39/24 and outgoing['timeline_end']==4
+    from ltx_prompt_director.local_generation import align_h3_frames
+    target_length = align_h3_frames(4) / 24
+    assert outgoing['timeline_time'] == pytest.approx(target_length - 39 / 24)
+    assert outgoing['timeline_end'] == target_length
     assert outgoing['blend_frames']==39 and outgoing['blend_side']=='destination'
     assert 'audio_path' not in outgoing
     assert outgoing_spec(owner,2,groups[2]) is None
@@ -32,7 +35,7 @@ def test_text_edges_use_asymmetric_trimmed_windows_and_survive_queue_spec(tmp_pa
     assert outgoing_spec(owner,1,groups[1]) is None
     persisted=json.loads(json.dumps(video_spec(dict(kind='video',duration=4),groups[1],[],outgoing=spec)))
     restored=append_outgoing([],persisted['outgoing'],4,'fl2va')
-    assert restored[0]['timeline_time']==4-39/24
+    assert restored[0]['timeline_time'] == pytest.approx(target_length - 39 / 24)
     with_audio={**outgoing,'audio_path':str(movie)}
     assert 'audio_path' not in render_conditioning_inputs([with_audio],[],'fl2va')[0]
     assert render_conditioning_inputs([with_audio],[],'ref2va')[0]['audio_path']==str(movie)
@@ -96,3 +99,63 @@ def test_ref2va_uses_native_video_audio_masks_without_reference_blocks():
         assert set(sound)=={'input_latents_audio','denoise_mask_audio'}
         assert encoded==[22,22]
     assert video.process==old_video and audio.process==old_audio
+
+
+def test_keyframes_start_image_in_last_segment_keeps_following_blend(tmp_path):
+    from PIL import Image
+    from test_group_prompt_context import owner_fixture
+    from ltx_prompt_director.local_conditioning import align_conditioning_timeline, video_references
+    from ltx_prompt_director.local_generation import align_h3_frames
+    from ltx_prompt_director.local_worker import read_reference_video
+
+    owner, groups, movie = owner_fixture(tmp_path)
+    owner.render_group_duration = lambda group: 4
+    group_two_start = tmp_path / 'group-two-start.png'
+    group_three_start = tmp_path / 'group-three-start.png'
+    Image.new('RGB', (32, 32), 'blue').save(group_two_start)
+    Image.new('RGB', (32, 32), 'red').save(group_three_start)
+    groups[1] = [
+        Segment('Lead', '', '', 'text', 'text', '', 3, render_group=1),
+        Segment('Late start anchor', str(group_two_start), str(group_two_start), 'image', 'start',
+                '', 1, render_group=1),
+    ]
+    groups[2] = [Segment('Opening anchor', str(group_three_start), str(group_three_start),
+                         'image', 'start', '', 4, render_group=2)]
+
+    def conditions():
+        spec = outgoing_spec(owner, 1, groups[1], 'fl2va')
+        saved = json.loads(json.dumps(video_spec(dict(kind='video', duration=4), groups[1], [], outgoing=spec)))
+        return append_outgoing(video_references(groups[1], [], 4), saved['outgoing'], 4, 'fl2va')
+
+    own, end = align_conditioning_timeline(conditions(), 4)
+    assert own['path'] == str(group_two_start) and own['timeline_time'] < 4
+    assert end['path'] == str(group_three_start) and end['kind'] == 'image'
+    assert round(end['timeline_time'] * 24) == align_h3_frames(4) - 1
+
+    # A source-side join uses the first half of the configured overlap.
+    owner.render_group_options['2'] = {'clip': dict(path=str(movie), duration=3, trim_start=12)}
+    own, outgoing = conditions()
+    assert own['path'] == str(group_two_start)
+    assert outgoing['path'] == str(movie) and outgoing['boundary'] == 'outgoing'
+    assert outgoing['timeline_start'] == pytest.approx(align_h3_frames(4) / 24 - 11 / 24)
+    aligned_out = align_conditioning_timeline([outgoing], 4)[0]
+    assert aligned_out['duration'] == 11 / 24
+    assert aligned_out['timeline_time'] == outgoing['timeline_start']
+    frames = read_reference_video(outgoing['path'], start=outgoing['start'],
+                                  duration=outgoing['duration'], width=64, height=48)
+    assert len(frames) == outgoing['blend_frames'] == 11
+    assert all(frame.getpixel((32, 24))[0] < 40 for frame in frames)
+    assert 'audio_path' not in outgoing
+
+    groups[1][-1].role = 'end'
+    replaced, = conditions()
+    assert replaced['path'] == str(movie) and replaced['blend_frames'] == 11
+    blend = owner.extension_transition
+    owner.extension_transition = lambda group: {'blend': 'cut', 'overlap': 0, 'side': 'source'}
+    kept, = conditions()
+    assert kept['path'] == str(group_two_start) and kept['role'] == 'end'
+    owner.extension_transition = blend
+    owner.render_group_options.pop('2')
+    groups[2][0].role = 'end'
+    kept, = conditions()
+    assert kept['path'] == str(group_two_start)

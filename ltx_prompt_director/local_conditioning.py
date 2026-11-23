@@ -29,15 +29,17 @@ def align_conditioning_timeline(conditioning, duration):
     for ref in result:
         if 'timeline_time' not in ref:continue
         time=float(ref['timeline_time'])
-        if ref.get('boundary')=='outgoing':
+        if ref.get('kind', 'image') != 'image' and ref.get('boundary') == 'outgoing':
             from .blend_timing import blend_frames
-            length=blend_frames(ref.get('duration',0),count/24)
+            length = ref.get('blend_frames')
+            length = min(count, int(length)) if length is not None else blend_frames(ref.get('duration', 0), count / 24)
             if length:
                 ref.update(timeline_time=(count-length)/24,timeline_start=(count-length)/24,
                            timeline_end=count/24,duration=length/24,blend_frames=length)
             continue
         if ref.get('kind','image')=='image':
-            terminal=ref.get('role')=='end' and abs(time-float(duration))<=1/24+1e-6
+            terminal = (ref.get('boundary') == 'outgoing'
+                        or ref.get('role') == 'end' and abs(time - float(duration)) <= 1 / 24 + 1e-6)
             ref['timeline_time']=((count-1) if terminal else h3_checkpoint_frame(time*24,count))/24
         else:
             ref['timeline_time']=h3_checkpoint_frame(time*24,count)/24
@@ -115,7 +117,16 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
                 rows = amount * rows + (1.0 - amount) * patchify_video(noise)
             anchors.append(rows)
             times = builder._video_t_grid(int(latents.shape[2]), 0)
-            times.clamp_(max=(len(frames)-1)*builder._FRAME_RESCALE)
+            last_time = (len(frames) - 1) * builder._FRAME_RESCALE
+            if segment.get('boundary') == 'outgoing':
+                # Temporal padding satisfies the VAE grid. Its synthetic tail
+                # must not add conditioning tokens outside the authored window.
+                real_slices = int((times <= last_time + 1e-6).sum())
+                times = times[:real_slices]
+                frame_rows = (latents.shape[3] // 2) * (latents.shape[4] // 2)
+                anchors[-1] = rows[:real_slices * frame_rows]
+            else:
+                times.clamp_(max=last_time)
             times += float(segment.get('timeline_time', 0)) * 24 * builder._FRAME_RESCALE
             condition_times.extend(times.tolist())
             indices.extend([0] * len(times))

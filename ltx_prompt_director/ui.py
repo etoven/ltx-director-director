@@ -5271,7 +5271,8 @@ class MainWindow(QMainWindow):
         elif not extensions and self.workspace_engine.startswith('minimax') and self.requested_length.value()>0:
             request['duration']=self.requested_length.value()
         from .blend_conditioning import accepts_incoming_tail, outgoing_spec,append_outgoing
-        outgoing_specs={group:outgoing_spec(self,group,items) for group,items in grouped_segments}
+        outgoing_specs = {group: outgoing_spec(self, group, items, profile['video_variant'])
+                          for (group, items), profile in zip(grouped_segments, group_profiles)}
         selected_incoming_side=self.extension_transition(selected_group).get('side','source') if selected_group is not None else 'source'
         selected_continuation=None
         continuation_job=None
