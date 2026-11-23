@@ -127,3 +127,91 @@ def test_group_length_resizes_authoring_cards_at_fixed_zoom(tmp_path):
             w.shot_sequence_panel.deactivate()
             w.render_queue.shutdown()
             w.close()
+
+
+def test_project_drop_inserts_one_group_at_middle_boundary_and_opens_at_top(tmp_path):
+    from PySide6.QtCore import QMimeData, QPointF, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
+    from ltx_prompt_director.project_archive import save_project_archive
+    import time
+
+    source = tmp_path / 'source.LTXD'
+    clips = [
+        Segment('Source A', '', '', 'text', 'text', 'First source prompt.', 2, render_group=0),
+        Segment('Source B', '', '', 'text', 'text', 'Second source prompt.', 3, render_group=1),
+        Segment('Source C', '', '', 'text', 'text', 'Third source prompt.', 4, render_group=1),
+    ]
+    save_project_archive(source, {'app': 'ltx-director-director',
+                                  'frames': [clip.to_dict() for clip in clips]}, clips)
+    settings = QSettings(str(tmp_path / 'drop.ini'), QSettings.Format.IniFormat)
+    with (patch('ltx_prompt_director.ui.QSettings', return_value=settings),
+          patch.object(MainWindow, 'restore_startup_workspace'), patch.object(GroupedSequence, 'changed')):
+        window = MainWindow()
+    window._close_saves_queued = True
+    try:
+        window.set_project_type('minimax_frames')
+        window.segments = [
+            Segment('Keep A', '', '', 'text', 'text', 'Keep A.', 2, render_group=0),
+            Segment('Keep B', '', '', 'text', 'text', 'Keep B.', 2, render_group=0),
+            Segment('Keep C', '', '', 'text', 'text', 'Keep C.', 3, render_group=1),
+        ]
+        existing = [clip.to_dict() for clip in window.segments]
+        window.refresh_timeline()
+        window.resize(1200, 760)
+        window.show()
+        window.timeline_dock.raise_()
+        APP.processEvents()
+        window.autofit_timeline()
+        APP.processEvents()
+
+        area = window.timeline_dock.widget()
+        timeline = window.timeline
+        boundary_x = timeline.visualItemRect(timeline.item(2)).left()
+        boundary = timeline.viewport().mapTo(area, QPoint(boundary_x, 10))
+        below_cards = window.studio.dialogue.mapTo(area, QPoint(0, 10)).y()
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(source))])
+        args = (Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+
+        def drag_to(point, expected_index):
+            enter = QDragEnterEvent(point, *args)
+            APP.sendEvent(area, enter)
+            assert enter.isAccepted()
+            move = QDragMoveEvent(point, *args)
+            APP.sendEvent(area, move)
+            assert move.isAccepted()
+            opens = expected_index == -1
+            assert window.studio.project_open_zone.isVisible() == opens
+            assert window.studio.project_drop_line.isVisible() != opens
+            if not opens:
+                line = window.studio.project_drop_line.geometry()
+                expected_x = timeline.viewport().mapTo(area, QPoint(timeline.drop_indicator_x(expected_index), 0)).x()
+                assert abs(line.center().x() - expected_x) <= 1
+            drop = QDropEvent(QPointF(point), *args)
+            APP.sendEvent(area, drop)
+            assert drop.isAccepted()
+            assert window.studio.project_drop_line.isHidden() and window.studio.project_open_zone.isHidden()
+
+        with patch.object(window, 'open_project') as opened:
+            drag_to(QPoint(boundary.x(), below_cards), 2)
+            opened.assert_not_called()
+            deadline = time.monotonic() + 8
+            while len(window.segments) != 6 and time.monotonic() < deadline:
+                APP.processEvents()
+                time.sleep(.01)
+            assert [clip.name for clip in window.segments] == [
+                'Keep A', 'Keep B', 'Source A', 'Source B', 'Source C', 'Keep C']
+            assert [clip.render_group for clip in window.segments] == [0, 0, 2, 2, 2, 1]
+            assert [clip.to_dict() for clip in (window.segments[0], window.segments[1], window.segments[-1])] == existing
+            assert [clip.prompt for clip in window.segments[2:5]] == [clip.prompt for clip in clips]
+            assert window.render_group_duration(2) == 9
+
+            top_edge = window.extension_brackets.mapTo(area, QPoint(0, 6)).y()
+            drag_to(QPoint(boundary.x(), top_edge), -1)
+            opened.assert_called_once_with(path=str(source))
+            assert len(window.segments) == 6
+    finally:
+        window.queue_store.frozen = True
+        window.grouped_sequence.timer.stop()
+        window.render_queue.shutdown()
+        window.close()

@@ -677,7 +677,7 @@ class TimelineListWidget(QListWidget):
             replacing = bool(getattr(event, "modifiers", lambda: Qt.KeyboardModifier.NoModifier)() & Qt.KeyboardModifier.ControlModifier)
             target = self.itemAt(event.position().toPoint()) if replacing else None
             if project_paths and all(Path(path).suffix.casefold() == '.ltxd' for path in project_paths):
-                self._drop_index = self.group_insertion_index(event.position().toPoint())
+                self._drop_index = self.project_insertion_index(event.position().toPoint())
             else:
                 self._drop_index = self.row(target) if target else self.insertion_index(event.position().toPoint()) if media_paths else -1
             self.viewport().update()
@@ -693,7 +693,7 @@ class TimelineListWidget(QListWidget):
         paths = self._media_paths(event)
         project_paths = self._project_paths(event)
         insertion_index = self.insertion_index(event.position().toPoint())
-        group_index = self.group_insertion_index(event.position().toPoint())
+        group_index = self.project_insertion_index(event.position().toPoint())
         self._clear_drop_state()
         if project_paths:
             if all(Path(path).suffix.casefold() == '.ltxd' for path in project_paths) and self.count():
@@ -727,28 +727,31 @@ class TimelineListWidget(QListWidget):
         rect = self.visualItemRect(item)
         return row + (1 if point.x() >= rect.center().x() else 0)
 
-    def group_insertion_index(self, point):
+    def project_insertion_index(self, point):
         if not self.count():
             return 0
         boundaries = [0] + [row for row in range(1, self.count())
                             if self.item(row - 1).data(Qt.ItemDataRole.UserRole + 1)
                             != self.item(row).data(Qt.ItemDataRole.UserRole + 1)] + [self.count()]
+
         def x(row):
             if row == self.count():
                 return self.visualItemRect(self.item(row - 1)).right() + 1
             return self.visualItemRect(self.item(row)).left()
         return min(boundaries, key=lambda row: abs(point.x() - x(row)))
 
+    def drop_indicator_x(self, index):
+        if index < self.count():
+            return self.visualItemRect(self.item(index)).left()
+        if self.count():
+            return self.visualItemRect(self.item(self.count() - 1)).right()
+        return 4
+
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
         if self._drop_index < 0:
             return
-        if self._drop_index < self.count():
-            x = self.visualItemRect(self.item(self._drop_index)).left()
-        elif self.count():
-            x = self.visualItemRect(self.item(self.count() - 1)).right()
-        else:
-            x = 4
+        x = self.drop_indicator_x(self._drop_index)
         painter = QPainter(self.viewport())
         painter.setPen(QPen(QColor("#68b9ee"), 4))
         painter.drawLine(x, 4, x, self.viewport().height() - 4)
@@ -4995,6 +4998,7 @@ class MainWindow(QMainWindow):
         self.timeline_dock.setObjectName('timelineDock')
         self.timeline_dock.setProperty('adobePanel', True)
         self.timeline_dock.setWidget(root)
+        root.setAcceptDrops(True)
         self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.timeline_dock)
         # Retain a centre column for Qt's side-dock sizing, without a visible
         # central surface competing with the timeline and prompt docks.
@@ -6593,35 +6597,47 @@ class MainWindow(QMainWindow):
         def ready(projects):
             if scope != (self.workspace_revision, self.current_project_id, self.project_type):
                 return
+            row = next((i for i, segment in enumerate(self.segments) if segment.id == before_id), None)
+            if before_id is not None and row is None:
+                self.statusBar().showMessage('The drop boundary changed. Drop the project again.', 6000)
+                return
+            if row is None:
+                row = len(self.segments)
             self.store_render_group()
-            row = next((i for i, segment in enumerate(self.segments) if segment.id == before_id), len(self.segments))
-            first = row
             group = max(self.render_groups()) + 1
+            payload = projects[0][0]
+            context = self.capture_render_group()
+            for name in ('globalPrompt', 'directorIntent', 'directionOptions', 'minimaxH3', 'magicBuild'):
+                if name in payload:
+                    context[name] = copy.deepcopy(payload[name])
+            imported = []
             audio = [clip.to_dict() for clip in self.audio_panel.clips]
+            audio_offsets = []
+            elapsed = 0.0
             for payload, segments, imported_audio in projects:
-                length = sum(segment.duration for segment in segments)
-                context = self.capture_render_group()
-                for name in ('globalPrompt', 'directorIntent', 'directionOptions', 'minimaxH3', 'magicBuild'):
-                    if name in payload:
-                        context[name] = copy.deepcopy(payload[name])
-                context['directionOptions']['requestedLength'] = length
-                self.render_group_options[str(group)] = dict(
-                    context=context, requestedLength=length, importedAuthoring=True, timelineLengthEdited=True)
                 source_id = payload.get('library', {}).get('id', '')
                 for segment in segments:
                     segment.id = uuid4().hex
                     segment.render_group = group
                     segment.source_project_id = segment.source_project_id or source_id
-                self.segments[row:row] = segments
-                start = round(sum(self.grouped_sequence.display_durations()[:row]) * FPS)
-                for clip in imported_audio:
-                    audio.append({**clip, 'id': uuid4().hex, 'start_frame': start + int(clip.get('start_frame', 0))})
-                row += len(segments)
-                group += 1
+                imported.extend(segments)
+                audio_offsets.extend((clip, round(elapsed * FPS) + int(clip.get('start_frame', 0)))
+                                     for clip in imported_audio)
+                elapsed += sum(segment.duration for segment in segments)
+            context['directionOptions']['requestedLength'] = elapsed
+            self.render_group_options[str(group)] = dict(
+                context=context, requestedLength=elapsed, importedAuthoring=True, timelineLengthEdited=True)
+            self.segments[row:row] = imported
+            options = self.render_group_options
+            self.render_group_options = {str(key): options[str(key)] for key in self.render_groups() if str(key) in options}
+            self.render_group_options.update(options)
+            start = round(sum(self.grouped_sequence.display_durations()[:row]) * FPS)
+            audio.extend({**clip, 'id': uuid4().hex, 'start_frame': start + offset}
+                         for clip, offset in audio_offsets)
             self.audio_panel.set_project(audio, self.audio_panel.enabled.isChecked())
             self.mark_dirty()
-            self.refresh_timeline(first)
-            self.statusBar().showMessage(f'Inserted {len(projects)} project group(s)', 6000)
+            self.refresh_timeline(row)
+            self.statusBar().showMessage(f'Inserted one group with {len(imported)} clips', 6000)
 
         self.start_disk_job(read_project_groups, (paths,), ready,
                             lambda error: QMessageBox.warning(self, 'Insert project group', str(error)))

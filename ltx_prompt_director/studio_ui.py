@@ -381,6 +381,13 @@ class StudioController(QObject):
         owner.timeline_sections=TimelineSections(owner,outer,workspace,stack,stack_layout)
         self.transport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.pan_start = None
+        self.project_drop_line = QFrame(root)
+        self.project_drop_line.setStyleSheet('background:#68b9ee;border:0')
+        self.project_open_zone = QFrame(root)
+        self.project_open_zone.setStyleSheet('background:rgba(104,185,238,45);border:2px solid #68b9ee')
+        for feedback in (self.project_drop_line, self.project_open_zone):
+            feedback.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            feedback.hide()
         QApplication.instance().installEventFilter(self)
         self.update_metrics(owner.settings.value('ui_text_scale', 100, int) / 100)
         self.refresh()
@@ -438,6 +445,8 @@ class StudioController(QObject):
             self.fit_toolbar()
         if kind == QEvent.Type.Resize and widget is self.owner.sequence_options_scroll.viewport():
             self.owner.fit_sequence_options()
+        if kind in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.DragLeave, QEvent.Type.Drop):
+            return self.project_timeline_drop(widget, event)
         if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease):
             if self.owner.timeline_sections.resize_track(widget, event):
                 return True
@@ -453,6 +462,59 @@ class StudioController(QObject):
             event.accept()
             return True
         return False
+
+    def clear_project_drop_feedback(self):
+        self.project_drop_line.hide()
+        self.project_open_zone.hide()
+
+    def project_timeline_drop(self, widget, event):
+        owner = self.owner
+        area = owner.timeline_dock.widget()
+        timeline = owner.timeline
+        if (not isinstance(widget, QWidget) or (widget is not area and not area.isAncestorOf(widget))
+                or owner.workspace_engine == 'shot_sequence' or owner.prompt_only_workspace or not timeline.count()):
+            return False
+        if event.type() == QEvent.Type.DragLeave:
+            self.clear_project_drop_feedback()
+            timeline._clear_drop_state()
+            return False
+        paths = timeline._project_paths(event)
+        if not paths or not all(path.casefold().endswith('.ltxd') for path in paths):
+            return False
+        position = widget.mapToGlobal(event.position().toPoint())
+        brackets = owner.extension_brackets
+        ruler_bottom = owner.ruler.mapToGlobal(QPoint(0, owner.ruler.height())).y()
+        lane_top = brackets.mapToGlobal(QPoint(0, round(16 * self.scale))).y() if brackets.isVisible() else (
+            timeline.viewport().mapToGlobal(QPoint()).y())
+        top_edge = max(ruler_bottom, lane_top)
+        edge = area.mapFromGlobal(QPoint(position.x(), top_edge)).y()
+        opens_project = position.y() < top_edge
+        if event.type() == QEvent.Type.Drop:
+            self.clear_project_drop_feedback()
+            timeline._clear_drop_state()
+            if opens_project:
+                owner.project_files_dropped(paths)
+            else:
+                index = timeline.project_insertion_index(timeline.viewport().mapFromGlobal(position))
+                timeline.project_groups_dropped.emit(paths, index)
+        elif opens_project:
+            timeline._clear_drop_state()
+            self.project_drop_line.hide()
+            self.project_open_zone.setGeometry(0, 0, area.width(), max(1, edge))
+            self.project_open_zone.show()
+            self.project_open_zone.raise_()
+        else:
+            self.project_open_zone.hide()
+            viewport = timeline.viewport()
+            index = timeline.project_insertion_index(viewport.mapFromGlobal(position))
+            x = viewport.mapTo(area, QPoint(timeline.drop_indicator_x(index), 0)).x()
+            width = max(2, round(3 * self.scale))
+            bottom = owner.timeline_sections.viewport.mapTo(area, QPoint(0, owner.timeline_sections.viewport.height())).y()
+            self.project_drop_line.setGeometry(x - width // 2, edge, width, max(1, bottom - edge))
+            self.project_drop_line.show()
+            self.project_drop_line.raise_()
+        event.acceptProposedAction()
+        return True
 
     def pan_timeline(self, widget, event):
         kind = event.type()

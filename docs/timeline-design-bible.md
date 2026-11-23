@@ -25,7 +25,7 @@ Change Total Clip Length in Segment Prompt or drag the right edge of a group bra
 - Top-align lanes, properties, and preview content. Show the conditioning frame guide in Timeline overflow when a group has one. Open shot properties from the Shot Sequence toolbar. Continue the time grid and playhead below the last lane. Resize each track using the grip in its header. Store track and dock sizes by workspace.
 - Put conditioning audio controls in the toolbar’s Audio menu. Use one track filter and a monitor-volume menu. Open clip properties in a dialog for the selected strip.
 - Keep Segment Prompt timing, generation, and audio controls in one top row with controls of the same height. Use that row’s overflow when the dock is narrow. Keep rail icons centered with the same inset on both edges. Anchor Recent exports directly beneath the downloads button, within the window and screen.
-- Drop a Director project on the window frame to open it, or on a populated prompt timeline to insert it at a group boundary.
+- Drop a Director project on the highlighted top band to open it. Drop it on the timeline insertion line to add all of its clips as one group between existing groups.
 - Keep a working action reachable after moving it. This includes import, replace, reorder, trim, split, source project, pending edit approval, mute, solo, track filters, and generation options.
 
 ## Playback and preview conventions
