@@ -5336,7 +5336,7 @@ class MainWindow(QMainWindow):
         if selected_group is not None:request['duration']=self.render_group_duration(selected_group)
         elif not extensions and self.workspace_engine.startswith('minimax') and self.requested_length.value()>0:
             request['duration']=self.requested_length.value()
-        from .blend_conditioning import accepts_incoming_tail, append_incoming, append_outgoing, borrows_neighbor_frames, outgoing_spec
+        from .blend_conditioning import accepts_incoming_tail, append_incoming, append_outgoing, outgoing_spec, stored_group_clip
         outgoing_specs = {group: outgoing_spec(self, group, items, profile['video_variant'])
                           for (group, items), profile in zip(grouped_segments, group_profiles)}
         selected_incoming_side=self.extension_transition(selected_group).get('side','source') if selected_group is not None else 'source'
@@ -5346,12 +5346,10 @@ class MainWindow(QMainWindow):
             position=next(index for index,(group,items) in enumerate(all_groups) if group==selected_group)
             transition=self.extension_transition(selected_group)
             if (position and accepts_incoming_tail(conditioning_segments) and transition['blend'] != 'cut'
-                    and transition['overlap'] > 0
-                    and borrows_neighbor_frames(self.render_group_options, all_groups[position-1][0],
-                                                selected_group, profile['video_variant'])):
+                    and transition['overlap'] > 0):
                 previous=all_groups[position-1][0]
                 previous_options=self.render_group_options.get(str(previous),{})
-                clip=previous_options.get('clip',{})
+                clip=stored_group_clip(self.render_group_options, previous)
                 continuation_job=next((job for job in reversed(self.render_queue.jobs)
                     if job.kind=='Video' and job.render_group==str(previous)
                     and job.state in {'Waiting','Rendering'} and not job.cancel.is_set()
@@ -5361,11 +5359,9 @@ class MainWindow(QMainWindow):
                     # Resolve the output only when the queue has completed this
                     # dependency; attaching it to the preview is asynchronous.
                     selected_continuation=(None,self.render_group_duration(previous),transition['overlap'],profile['video_variant'],0)
-                elif clip.get('path') and Path(clip['path']).is_file():
+                elif clip:
                     previous_duration=float(clip.get('duration') or self.render_group_duration(previous))
                     selected_continuation=(clip['path'],previous_duration,transition['overlap'],profile['video_variant'],float(clip.get('trim_start') or 0))
-                elif profile['video_variant'] != 'fl2va':
-                    self.statusBar().showMessage('Attach or queue the preceding group first, or set this join to Cut.',10000);return
         block_durations = [self.render_group_duration(group) for group,items in grouped_segments] if extensions else [float(request['duration'])]
         if extensions and any(not 0<length<=362/24+1e-6 for length in block_durations):
             QMessageBox.information(self,'Video extensions','Set each generated block to a positive length up to 15 seconds using the timeline length control.')
@@ -5494,9 +5490,8 @@ class MainWindow(QMainWindow):
                 block_duration = block_durations[index]
                 block_cancel = threading.Event()
                 transition = blend_settings[index-1] if index else None
-                borrow_previous = bool(index and borrows_neighbor_frames(
-                    self.render_group_options, grouped_segments[index-1][0], grouped_segments[index][0],
-                    group_profiles[index]['video_variant']))
+                borrow_previous = bool(previous and accepts_incoming_tail(grouped_segments[index][1])
+                                       and transition['blend'] != 'cut' and transition['overlap'] > 0)
                 def render_block(previous=previous, block_duration=block_duration, previous_duration=block_durations[index-1], block_segments=grouped_segments[index][1], group=grouped_segments[index][0], previous_group=grouped_segments[index-1][0],block_prompt=prompts[index],block_refs=group_references[index],block_cancel=block_cancel,transition=transition,block_profile=group_profiles[index],borrow_previous=borrow_previous):
                     if previous is None:
                         result=operation(block_cancel)
@@ -5507,8 +5502,7 @@ class MainWindow(QMainWindow):
                     for segment in block_segments:
                         if segment.kind in ('image','video'):materialize_source(segment)
                     conditioning = video_references(block_segments,[],block_duration)
-                    if (borrow_previous and accepts_incoming_tail(block_segments)
-                            and transition['blend'] != 'cut' and transition['overlap'] > 0):
+                    if borrow_previous:
                         append_incoming(conditioning, previous.output_path, previous_duration, transition['overlap'],
                                         block_profile['video_variant'], 0, transition.get('side','source'))
                     from .render_cache import cached_render
@@ -5531,8 +5525,8 @@ class MainWindow(QMainWindow):
                     if current():
                         for diagram in self.timeline.findChildren(QWidget,'extensionBlendDiagram'):diagram.update()
                 from .queue_persistence import video_spec
-                continuation=(dict(path='',duration=block_durations[index-1],overlap=transition['overlap'],trim_start=0)
-                    if borrow_previous and transition['blend']!='cut' and transition['overlap']>0 else None)
+                continuation=(dict(path='',duration=block_durations[index-1],overlap=transition['overlap'],
+                                   trim_start=0,side=transition.get('side','source')) if borrow_previous else None)
                 portable=video_spec({**request,'profile':group_profiles[index],'prompt':prompts[index],'duration':block_duration},
                     grouped_segments[index][1],group_references[index],continuation=continuation,
                     previous_job=previous.id if previous is not None else '',workspace_type=self.project_type,
@@ -6848,10 +6842,8 @@ class MainWindow(QMainWindow):
         panel.clear_video.setVisible(has_attachment)
         if has_attachment:
             number = next((index for index, key in enumerate(self.render_groups(), 1) if key == group), group + 1)
-            effect = ('Remove this clip as a source of borrowed frames.' if self.workspace_engine == 'minimax_frames'
-                      else 'Skip borrowed boundary frames.')
             panel.clear_video.setToolTip(
-                f'Clear the stored video for Group {number}. {effect} '
+                f'Detach the stored video for Group {number}. '
                 'Keep authored images and let any running take finish.')
 
     def clear_preview_group_video(self):
@@ -6864,7 +6856,6 @@ class MainWindow(QMainWindow):
         showing_attachment = (not panel._rendering and not self._preview_is_pinned()
                               and panel.pending_preview_path == options['clip']['path'])
         options['clip'] = {}
-        options['skipNeighborFrames'] = True
         options['attachmentRevision'] = options.get('attachmentRevision', 0) + 1
         self.video_render_cache.pop(group, None)
         key = self.video_preview_key()
@@ -6875,7 +6866,7 @@ class MainWindow(QMainWindow):
         meta = self.current_library_metadata()
         if meta:
             meta.setdefault('groupAttachments', {})[group] = {
-                'clip': {}, 'revision': options['attachmentRevision'], 'skipNeighborFrames': True}
+                'clip': {}, 'revision': options['attachmentRevision']}
             meta['videoRenderCache'] = copy.deepcopy(self.video_render_cache)
             self.persist_library_metadata(meta)
         if showing_attachment:
@@ -6889,10 +6880,7 @@ class MainWindow(QMainWindow):
         self.mark_dirty()
         self.cache_current_workspace()
         self.save_library_project(automatic=True, quiet=True)
-        message = ('Group video cleared. This clip no longer supplies boundary frames.'
-                   if self.workspace_engine == 'minimax_frames'
-                   else 'Group video cleared. Neighbor references are skipped until a new video is attached.')
-        self.statusBar().showMessage(message, 8000)
+        self.statusBar().showMessage('Group video detached.', 8000)
 
     def attach_group_video(self,source_path,group,workspace=None,expected_revision=None,*,imported_shots=None,after_attach=None):
         from .shot_sequence_widgets import import_shots
@@ -6923,7 +6911,6 @@ class MainWindow(QMainWindow):
             if revision!=expected_revision:return
             if latest is not None:
                 latest['clip']=clip;latest['attachmentRevision']=expected_revision
-                latest.pop('skipNeighborFrames', None)
                 if active and self.workspace_engine=='shot_sequence':
                     for existing in self.segments:
                         if existing.render_group==group:
@@ -13176,16 +13163,16 @@ class MainWindow(QMainWindow):
         self.video_render_cache=copy.deepcopy(render_cache_from(payload.get('library',{}).get('videoRenderCache'),payload.get('videoRenderCache')))
         self.combined_sources = copy.deepcopy(payload.get("combinedSources",[]))
         self.restore_video_extensions(payload)
+        for options in self.render_group_options.values():
+            if options.pop('skipNeighborFrames', False) and not (options.get('clip') or {}).get('path'):
+                options['clip'] = {}
         for group,entry in payload.get('library',{}).get('groupAttachments',{}).items():
-            clip = entry.get('clip', {})
-            if entry.get('skipNeighborFrames') or (clip.get('path') and Path(clip['path']).is_file()):
+            clip = entry.get('clip')
+            path = (clip or {}).get('path')
+            if clip == {} or (entry.get('skipNeighborFrames') and not path) or (path and Path(path).is_file()):
                 options = self.render_group_options.setdefault(str(group), {})
                 if entry.get('revision', 0) >= options.get('attachmentRevision', 0):
-                    options.update(clip=copy.deepcopy(clip), attachmentRevision=entry.get('revision', 0))
-                    if entry.get('skipNeighborFrames'):
-                        options['skipNeighborFrames'] = True
-                    else:
-                        options.pop('skipNeighborFrames', None)
+                    options.update(clip=copy.deepcopy(clip) if path else {}, attachmentRevision=entry.get('revision', 0))
         self.shot_sequence_settings = shot_settings(payload.get("shotSequence"))
         if payload.get("app") not in {"ltx-director-director", "ltx-prompt-director-python"}:
             raise ValueError("This is not an Prompt Director project file.")

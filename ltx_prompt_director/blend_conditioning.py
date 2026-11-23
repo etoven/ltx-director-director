@@ -4,11 +4,10 @@ from pathlib import Path
 from .blend_timing import FPS, blend_frames, blend_frame_halves, conditioning_edge_frames
 
 
-def borrows_neighbor_frames(options, previous, following, variant=None):
-    # In Keyframes a detached clip is absent as a source. Its former attachment
-    # must not disable a real video or authored keyframe on the opposite group.
-    return variant == 'fl2va' or not any(options.get(str(group), {}).get('skipNeighborFrames')
-                   for group in (previous, following))
+def stored_group_clip(options, group):
+    clip = options.get(str(group), {}).get('clip') or {}
+    path = clip.get('path')
+    return clip if path and Path(path).is_file() else {}
 
 
 def accepts_incoming_tail(segments):
@@ -22,9 +21,9 @@ def accepts_incoming_tail(segments):
 def append_incoming(conditioning, path, duration, overlap, variant, trim_start, side):
     from .video_extensions import continuation_reference
 
+    if not path or not Path(path).is_file():
+        return
     if variant == 'fl2va':
-        if not path or not Path(path).is_file():
-            return
         frames = conditioning_edge_frames(overlap, 'incoming', side)
         ref = continuation_reference(path, duration, overlap, trim_start=trim_start, frame_limit=frames)
         if not ref:
@@ -49,20 +48,18 @@ def outgoing_spec(owner, group, segments, variant=None):
     if position + 1 == len(groups):
         return None
     following, following_segments = groups[position + 1]
-    if not borrows_neighbor_frames(owner.render_group_options, group, following, variant):
-        return None
     join = owner.extension_transition(following)
     if join.get('blend') == 'cut' or join.get('overlap', 0) <= 0:
         return None
     options = owner.render_group_options.get(str(following), {})
-    clip = options.get('clip', {})
+    clip = stored_group_clip(owner.render_group_options, following)
     side = join.get('side', 'source')
     join_fields = dict(overlap=join['overlap'], side=side,
                        source_group=following, attachment_revision=options.get('attachmentRevision', 0))
     if keyframes and final.kind == 'image':
         if final.role == 'end':
             join_fields['replace_end_index'] = len(segments) - 1
-    if clip.get('path') and Path(clip['path']).is_file():
+    if clip:
         return dict(path=clip['path'], duration=float(clip.get('duration') or owner.render_group_duration(following)),
                     trim_start=int(clip.get('trim_start') or 0), **join_fields)
 
@@ -128,10 +125,8 @@ def available_join_reference_counts(owner, following):
                         'trim_start': opening.trim_start}
             outgoing = count_video('outgoing', source_mode, clip_length(clip, spec['duration']))
 
-    clip = owner.render_group_options.get(str(previous), {}).get('clip') or {}
-    if (accepts_incoming_tail(destination_segments)
-            and borrows_neighbor_frames(owner.render_group_options, previous, following, destination_mode)
-            and clip.get('path') and Path(clip['path']).is_file()):
+    clip = stored_group_clip(owner.render_group_options, previous)
+    if clip and accepts_incoming_tail(destination_segments):
         incoming = count_video('incoming', destination_mode, clip_length(clip, owner.render_group_duration(previous)))
     return outgoing, incoming
 
