@@ -65,9 +65,9 @@ def block_signature(request,segments,previous_token=''):
     if profile.get('video_variant') == 'fl2va' and conditioning:
         value['conditioning_geometry'] = 'native-crop-to-output-aspect'
     if (profile.get('video_variant') == 'ref2va'
-            and any(ref.get('audio_path') and ref.get('boundary') in {'incoming', 'outgoing'}
+            and any(ref.get('kind') == 'video' and ref.get('boundary') in {'incoming', 'outgoing'}
                     for ref in conditioning)):
-        value['audio_blend_window'] = 'group-half'
+        value['av_blend_window'] = 'group-half'
     def canonical(item):
         if isinstance(item,float) and item.is_integer():return int(item)
         if isinstance(item,dict):return {key:canonical(value) for key,value in item.items()}

@@ -7,7 +7,7 @@ from ltx_prompt_director.models import Segment
 from ltx_prompt_director.blend_conditioning import outgoing_spec,outgoing_reference,append_outgoing
 from ltx_prompt_director.video_extensions import continuation_reference
 from ltx_prompt_director.queue_persistence import video_spec
-from ltx_prompt_director.local_conditioning import render_conditioning_inputs,install_ref2va_conditioning,ref2va_audio_window
+from ltx_prompt_director.local_conditioning import render_conditioning_inputs,install_ref2va_conditioning,ref2va_audio_window,ref2va_video_window
 
 
 def test_text_edges_use_asymmetric_trimmed_windows_and_survive_queue_spec(tmp_path,monkeypatch):
@@ -80,19 +80,20 @@ def test_ref2va_uses_native_video_audio_masks_without_reference_blocks():
     pipe.video_vae=SimpleNamespace(encode_video=encode)
     pipe.audio_vae=SimpleNamespace(sample_rate=32000,hop_length=800,
         encode_audio=lambda waveform,**kw:torch.full((2,32,math.ceil(waveform.shape[-1]/800)),.3))
-    frames=[Image.new('RGB',(64,64),'red') for _ in range(22)]
+    frames=[Image.new('RGB',(64,64),'red') for _ in range(11)]
     head=dict(kind='video',name='Incoming',duration=22/24,timeline_time=0,boundary='incoming')
     tail=dict(kind='video',name='Outgoing',duration=22/24,timeline_time=(362-22)/24,boundary='outgoing')
     trims = [ref2va_audio_window(ref) for ref in (head, tail)]
     wave = torch.ones(2, round(32000 * 11 / 24))
     old_video=video.process;old_audio=audio.process
     with patch.dict(sys.modules,{'diffsynth.utils.data.audio':audio_module}),job_scope(pipe):
-        install_ref2va_conditioning(pipe,[(head,frames),(tail,frames)],lambda *a,**k:None,
+        install_ref2va_conditioning(pipe,[(ref2va_video_window(head),frames),(ref2va_video_window(tail),frames)],
+                                    lambda *a,**k:None,
                                     audio_conditions=[(trim,wave,32000) for trim in trims])
         inputs=video.process(pipe,None,None,torch.zeros(1,24,107,4,4),64,64,362,True,128,64)
         sound=audio.process(pipe,None,None,torch.zeros(2,32,603))
         vm=inputs['denoise_mask_video'];am=sound['denoise_mask_audio']
-        assert vm[:,:,0].eq(0).all() and vm[:,:,15].eq(1).all() and vm[:,:,-4].eq(0).all()
+        assert vm[:,:,:4].eq(0).all() and vm[:,:,4:104].eq(1).all() and vm[:,:,104:].eq(0).all()
         assert am[...,:19].eq(0).all() and am[...,19:585].eq(1).all() and am[...,585:].eq(0).all()
         assert inputs['input_latents_video'][:,:,0].eq(.6).all()
         assert sound['input_latents_audio'][...,0].eq(.3).all()
@@ -284,3 +285,22 @@ def test_ref2va_audio_borrows_only_its_half_of_the_blend(overlap_frames):
     assert outgoing['duration'] == incoming['duration'] == overlap
     ordinary = dict(start=.5, timeline_time=2, duration=3)
     assert ref2va_audio_window(ordinary) == ordinary
+
+
+
+@pytest.mark.parametrize(("total", "side", "outgoing", "incoming"), [
+    (22, "source", 11, 11),
+    (39, "source", 20, 19),
+    (39, "destination", 19, 20),
+])
+def test_ref2va_video_reads_only_the_group_side_of_the_join(total, side, outgoing, incoming):
+    overlap = total / 24
+    head = ref2va_video_window(dict(boundary='incoming', blend_side=side, start=3,
+                                    timeline_time=0, duration=overlap))
+    tail = ref2va_video_window(dict(boundary='outgoing', blend_side=side, start=.5,
+                                    timeline_time=(362-total)/24, duration=overlap))
+    assert (tail['blend_frames'], head['blend_frames']) == (outgoing, incoming)
+    assert head['start'] == 3 and head['timeline_end'] == incoming / 24
+    assert tail['start'] == pytest.approx(.5 + incoming / 24)
+    assert tail['timeline_time'] == pytest.approx((362-outgoing) / 24)
+    assert tail['timeline_end'] == pytest.approx(362 / 24)

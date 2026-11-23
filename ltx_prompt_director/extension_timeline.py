@@ -50,6 +50,15 @@ class ExtensionBrackets(QWidget):
                 result.append([segment.render_group,rect.left()+gap,rect.right()])
         return result
 
+    def group_blend_counts(self, groups):
+        counts = {group: [None, None] for group in groups}
+        for previous, following in zip(groups, groups[1:]):
+            setting = self.owner.extension_transition(following)
+            outgoing, incoming = blend_frame_halves(setting['overlap'], setting['side'])
+            counts[previous][1] = outgoing
+            counts[following][0] = incoming
+        return counts
+
     def mouseMoveEvent(self, event):
         if self.group_resize is not None:
             origin, duration, scale = self.group_resize
@@ -62,7 +71,13 @@ class ExtensionBrackets(QWidget):
             if left <= event.position().x() <= right:
                 resize = right - event.position().x() < 10 and not self.owner.ai_busy
                 self.setCursor(Qt.CursorShape.SizeHorCursor if resize else Qt.CursorShape.ArrowCursor)
-                self.setToolTip('Drag to resize the group' if resize else f'Group {groups.index(group)+1} · {self.owner.render_group_duration(group):g} s')
+                incoming, outgoing = self.group_blend_counts(groups)[group]
+                details = [f'Group {groups.index(group)+1} · {self.owner.render_group_duration(group):g} s']
+                if incoming is not None:
+                    details.append(f'{incoming} incoming frames')
+                if outgoing is not None:
+                    details.append(f'{outgoing} outgoing frames')
+                self.setToolTip('Drag to resize the group' if resize else ' · '.join(details))
                 break
         else:
             self.unsetCursor()
@@ -96,6 +111,8 @@ class ExtensionBrackets(QWidget):
         painter.fillRect(self.rect(),QColor('#171f24'))
         painter.scale(1, self.height() / 42)
         selected=self.owner.current_segment()
+        groups = list(self.owner.render_groups())
+        counts = self.group_blend_counts(groups)
         for group,left,right in self.spans():
             if right<0 or left>self.width():continue
             active=selected and selected.render_group==group
@@ -106,7 +123,7 @@ class ExtensionBrackets(QWidget):
             if right - left > 16:
                 painter.drawLine(right-3,13,right-3,22)
             length=self.owner.render_group_duration(group)
-            group_label = f'Group {list(self.owner.render_groups()).index(group)+1}'
+            group_label = f'Group {groups.index(group)+1}'
             title = f'{group_label} · {length:g} s'
             visible_left=max(0,left);visible_right=min(self.width(),right)
             available = max(0, visible_right-visible_left-12)
@@ -116,15 +133,23 @@ class ExtensionBrackets(QWidget):
             width=painter.fontMetrics().horizontalAdvance(label)+10
             rect=QRectF((visible_left+visible_right-width)/2,0,width,19)
             painter.fillRect(rect,QColor('#171f24'));painter.drawText(rect,Qt.AlignmentFlag.AlignCenter,label)
-            if group:
-                painter.setPen(QColor('#a8bfc7'))
-                setting=self.owner.extension_transition(group)
-                left_frames, right_frames = blend_frame_halves(setting['overlap'], setting['side'])
-                label = ('Hard cut' if setting['blend'] == 'cut'
-                         else f'{left_frames}f + {right_frames}f · {setting["overlap"]:.3f} s')
-                width = max(0, visible_right-visible_left-10)
-                label = painter.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, width)
-                painter.drawText(QRectF(visible_left+5,22,width,18),Qt.AlignmentFlag.AlignLeft,label)
+            incoming, outgoing = counts[group]
+            shares = [(incoming, 'In', Qt.AlignmentFlag.AlignLeft, '#85ddd1'),
+                      (outgoing, 'Out', Qt.AlignmentFlag.AlignRight, '#f0b276')]
+            width = max(0, visible_right - visible_left - 10)
+            label_width = width / 2 if incoming is not None and outgoing is not None else width
+            for index, (count, direction, alignment, color) in enumerate(shares):
+                if count is None:
+                    continue
+                label = f'{direction} {count}f'
+                if metrics.horizontalAdvance(label) > label_width:
+                    label = f'{count}f'
+                if metrics.horizontalAdvance(label) > label_width:
+                    continue
+                x = visible_left + 5 + (width - label_width if index else 0)
+                painter.setPen(QColor(color))
+                painter.drawText(QRectF(x, 22, label_width, 18), alignment, label)
+
 
 
 class BlendEdgeHandle(QWidget):

@@ -102,6 +102,27 @@ def render_conditioning_inputs(conditioning, references, variant):
             for ref in conditioning if ref.get('kind', 'image') in ('image', 'video')]
 
 
+def ref2va_video_window(ref):
+    """Trim each timed video reference to its group's share of the overlap."""
+    from .blend_timing import FPS, blend_frame_halves
+
+    boundary = ref.get('boundary')
+    if boundary not in {'incoming', 'outgoing'}:
+        return ref
+    outgoing, incoming = blend_frame_halves(ref['duration'], ref.get('blend_side', 'source'))
+    frames, offset = (outgoing, incoming / FPS) if boundary == 'outgoing' else (incoming, 0)
+    start = float(ref.get('timeline_time', 0)) + offset
+    return {
+        **ref,
+        'start': float(ref.get('start', 0)) + offset,
+        'timeline_time': start,
+        'timeline_start': start,
+        'timeline_end': start + frames / FPS,
+        'duration': frames / FPS,
+        'blend_frames': frames,
+    }
+
+
 def ref2va_audio_window(ref):
     """Keep only this group's half of a neighboring clip's audio blend."""
     boundary = ref.get('boundary')

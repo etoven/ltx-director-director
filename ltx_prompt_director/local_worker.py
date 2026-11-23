@@ -224,13 +224,14 @@ def _center_crop_aspect(image, aspect):
 
 
 def read_reference_video(path, *, start=0, duration=15, width=832, height=480, fps=24,
-                         fill_tail=True, crop_matte=False, crop_aspect=None):
+                         fill_tail=True, crop_matte=False, crop_aspect=None, frame_locked=False):
     """Decode a bounded, trimmed silent reference without reading the full movie."""
     import av
     from PIL import Image, ImageOps
     start = max(0.0, float(start)); duration = min(15.0, max(0.0, float(duration)))
     if not math.isfinite(start) or not math.isfinite(duration) or duration<=0:raise ValueError('Video conditioning needs a positive finite trim.')
-    count = max(1, round(duration * fps) if crop_matte else math.ceil(duration * fps))
+    frame_locked = frame_locked or crop_matte
+    count = max(1, round(duration * fps) if frame_locked else math.ceil(duration * fps))
     output = []
     last_image = None
     last_sample = -1
@@ -251,7 +252,7 @@ def read_reference_video(path, *, start=0, duration=15, width=832, height=480, f
         target = start;end=start+duration
         for frame in container.decode(stream):
             stamp = float(frame.pts * frame.time_base)-origin if frame.pts is not None else target
-            if crop_matte:
+            if frame_locked:
                 # WebM can store 24 fps at millisecond precision. Assign its
                 # timestamps to the nearest frame instead of skipping frames
                 # whose timestamps round a fraction below the target time.
@@ -275,7 +276,7 @@ def read_reference_video(path, *, start=0, duration=15, width=832, height=480, f
             if probe is None:
                 image = fit(image)
             last_image = image
-            if crop_matte:
+            if frame_locked:
                 output.append(image)
             else:
                 while target<=stamp+1e-6 and len(output)<count:
@@ -372,7 +373,7 @@ def video_generation(request):
     conditioning = align_conditioning_timeline(request.get('conditioning', []),request.get('duration',5))
     profile = request['profile']
     variant = profile.get('video_variant', 'ref2va' if 'ref2va' in Path(profile['video_model']).name.lower() else 'fl2va')
-    from .local_conditioning import ref2va_audio_window, render_conditioning_inputs
+    from .local_conditioning import ref2va_audio_window, ref2va_video_window, render_conditioning_inputs
     refs = render_conditioning_inputs(conditioning, request.get('references', []), variant)
     # Timeline inputs are generated-region conditions; panel inputs are references.
     condition_count=len(conditioning) if variant=='ref2va' else len(refs)
@@ -443,19 +444,25 @@ def video_generation(request):
         for ref_index,ref in enumerate(refs):
             is_condition=ref_index<condition_count
             if ref.get('kind') == 'video':
-                keyframes_blend = variant == 'fl2va' and ref.get('boundary') in {'incoming', 'outgoing'}
-                frames = read_reference_video(ref['path'], height=height, width=width,
-                    start=ref.get('start', 0), duration=ref.get('duration', 15), fps=24,
-                    fill_tail=not keyframes_blend, crop_matte=keyframes_blend, crop_aspect=crop_aspect)
-                if keyframes_blend and not frames:
+                blend_window = is_condition and ref.get('boundary') in {'incoming', 'outgoing'}
+                video_ref = ref2va_video_window(ref) if blend_window and variant == 'ref2va' else ref
+                frames = []
+                if video_ref.get('duration', 15) > 0:
+                    frames = read_reference_video(video_ref['path'], height=height, width=width,
+                        start=video_ref.get('start', 0), duration=video_ref.get('duration', 15), fps=24,
+                        fill_tail=not blend_window, crop_matte=blend_window and variant == 'fl2va',
+                        crop_aspect=crop_aspect, frame_locked=blend_window)
+                if blend_window and not frames:
                     progress(f'No stored blend frames for {ref.get("name", "the edge")}; leaving it unconditioned.')
                     continue
                 minimum=1 if 'timeline_time' in ref else 48
                 if len(frames)<minimum:
                     raise ValueError('Video conditioning has no frames in the selected trim.' if minimum==1 else 'H3 video references need at least two seconds of source footage.')
-                progress(f'Video conditioning: {ref.get("name","video")} · {len(frames)} frames · source trim {ref.get("start",0):g}s')
+                progress(f'Video conditioning: {ref.get("name","video")} · {len(frames)} frames · source trim {video_ref.get("start",0):g}s')
                 if is_condition:
-                    video_conditions.append((ref, frames))
+                    if blend_window and variant == 'ref2va':
+                        video_ref['duration'] = len(frames) / 24
+                    video_conditions.append((video_ref, frames))
                     if variant == 'ref2va' and ref.get('audio_path'):
                         audio_ref = ref2va_audio_window(ref)
                         audio, rate = read_reference_audio(
