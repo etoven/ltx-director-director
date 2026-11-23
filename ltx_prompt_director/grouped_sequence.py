@@ -179,6 +179,7 @@ class GroupedSequence(QObject):
         if self.timeline_active:o.audio_panel.transport.pause()
         self.timeline_active=False
         if clip.get('path'):
+            o.timeline_preview.restore_preview_audio()
             o.project_preview_panel.set_project(f'Group {o._active_render_group+1}',clip['path'])
     def play_group(self):
         o=self.owner

@@ -115,9 +115,19 @@ class TimelinePreviewController(QObject):
         self.serial+=1;self.epoch+=1;self.timer.stop();self.pending_seek=None;self.dragging=False;self.queued=False;self.scrubber.cancel()
         self.static_key=None;self.follow_playback=False;self.media_offset=None
         self.resolved_segment = None
-        if self.audio_muted_before is not None:
-            self.panel.audio.setMuted(self.audio_muted_before);self.audio_muted_before=None
+        self.restore_preview_audio()
         if self.owner.ruler._scrubbing:self.owner.ruler._scrubbing=False;self.owner.ruler.releaseMouse()
+
+    def restore_preview_audio(self):
+        if self.audio_muted_before is None:
+            return
+        cast = getattr(self.owner, 'cast_preview', None)
+        if cast is not None and cast.restore_mute is not None:
+            # Casting owns the active mute until the receiver disconnects.
+            cast.restore_mute = self.audio_muted_before
+        else:
+            self.panel.audio.setMuted(self.audio_muted_before)
+        self.audio_muted_before = None
 
     def begin_player(self):
         sequence = self.owner.shot_sequence_panel
@@ -168,8 +178,7 @@ class TimelinePreviewController(QObject):
             self.resolved_segment = None
             if self.follow_playback:self.panel.player.pause()
             self.follow_playback=False
-            if self.audio_muted_before is not None:
-                self.panel.audio.setMuted(self.audio_muted_before);self.audio_muted_before=None
+            self.restore_preview_audio()
 
     def audio_position(self,position):
         grouped=getattr(self.owner,'grouped_sequence',None)

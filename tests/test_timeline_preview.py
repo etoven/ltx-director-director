@@ -194,3 +194,28 @@ def test_click_during_sampling_switches_to_paused_timeline_at_requested_time(tmp
         assert not w.audio_panel.transport.playing
         assert 1.9 <= position <= 2.1 and w.ruler.playhead == position
         assert abs(w.audio_panel.transport.position / 1000 - position) <= .002
+
+
+def test_sequence_preview_restores_temporary_conditioning_mute(tmp_path):
+    from ltx_prompt_director.cast_preview import CastPreviewController
+    from ltx_prompt_director.network_render import NetworkRenderController
+
+    with (patch.object(CastPreviewController, 'discover'),
+          patch.object(NetworkRenderController, 'start'),
+          window(tmp_path) as w):
+        w.set_project_type('shot_sequence')
+        preview = w.project_preview_panel
+        with patch.object(preview, 'set_memory_video') as install:
+            w.timeline_preview.audio_muted_before = False
+            preview.audio.setMuted(True)
+            w.shot_sequence_panel.install_preview(b'video', 24, immediate=True)
+            assert not preview.audio.isMuted()
+            install.assert_called_once()
+
+            w.cast_preview.restore_mute = True
+            w.timeline_preview.audio_muted_before = False
+            preview.audio.setMuted(True)
+            w.shot_sequence_panel.install_preview(b'video', 24, immediate=True)
+            assert preview.audio.isMuted()
+            assert w.cast_preview.restore_mute is False
+            w.cast_preview.restore_mute = None

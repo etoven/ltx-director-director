@@ -131,7 +131,7 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
             incoming, ending = align_conditioning_timeline(request['conditioning'], request['duration'])
             assert incoming['path'] == str(movie) and incoming['boundary'] == 'incoming'
             assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 11
-            assert incoming['start'] == pytest.approx(.5 + 3.5 - 11/24)
+            assert incoming['start'] == pytest.approx(.5 + 3.5 - 22/24)
             frames = read_reference_video(incoming['path'], start=incoming['start'],
                                           duration=incoming['duration'], width=64, height=64)
             assert len(frames) == 11 and all(frame.getpixel((32, 32))[0] > 150 for frame in frames)

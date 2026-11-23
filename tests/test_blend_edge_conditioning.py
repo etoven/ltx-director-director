@@ -132,12 +132,14 @@ def test_keyframes_start_image_in_last_segment_keeps_following_blend(tmp_path):
     assert end['path'] == str(group_three_start) and end['kind'] == 'image'
     assert round(end['timeline_time'] * 24) == align_h3_frames(4) - 1
 
-    # A source-side join uses the first half of the configured overlap.
+    # The outgoing tail matches the second half of the following opening window.
     owner.render_group_options['2'] = {'clip': dict(path=str(movie), duration=3, trim_start=12)}
     own, outgoing = conditions()
     assert own['path'] == str(group_two_start)
     assert outgoing['path'] == str(movie) and outgoing['boundary'] == 'outgoing'
+    assert outgoing['start'] == pytest.approx(.5 + 11 / 24)
     assert outgoing['timeline_start'] == pytest.approx(align_h3_frames(4) / 24 - 11 / 24)
+    assert round(outgoing['timeline_end'] * 24) % 17 == 5
     aligned_out = align_conditioning_timeline([outgoing], 4)[0]
     assert aligned_out['duration'] == 11 / 24
     assert aligned_out['timeline_time'] == outgoing['timeline_start']
@@ -181,7 +183,16 @@ def test_keyframes_missing_edge_has_no_reference_and_short_source_is_not_filled(
     append_incoming(refs, movie, 4, 2, 'fl2va', 0, 'source')
     incoming, = refs
     assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 22
-    assert incoming['start'] == pytest.approx(4 - 22 / 24)
+    assert incoming['start'] == pytest.approx(2)
+    refs = []
+    append_incoming(refs, movie, 4, 22 / 24, 'fl2va', 0, 'source')
+    assert refs[0]['start'] == pytest.approx(4 - 22 / 24)
+    assert refs[0]['blend_frames'] == 11
+    # Project archives can round 1/24 seconds to six decimal places.
+    rounded_length = 3.333333
+    refs = []
+    append_incoming(refs, movie, rounded_length, 22 / 24, 'fl2va', 0, 'source')
+    assert refs[0]['start'] == pytest.approx(58 / 24)
 
 
 def test_keyframes_blend_overwrites_only_positions_with_real_frames():
@@ -203,3 +214,30 @@ def test_keyframes_blend_overwrites_only_positions_with_real_frames():
     assert keep_uncovered_images([leading, covered, final], [(edge, [object()] * 11)]) == [leading]
     assert keep_uncovered_images([leading, covered, final], [(edge, [object()] * 3)]) == [leading, final]
     assert keep_uncovered_images([leading, covered, final], [(edge, [])]) == [leading, covered, final]
+
+
+def test_borrowed_webm_frames_keep_order_and_are_center_cropped_in_memory(tmp_path):
+    import av
+    from PIL import Image
+    from ltx_prompt_director.local_worker import read_reference_video
+
+    path = tmp_path / 'bordered.webm'
+    with av.open(str(path), 'w') as movie:
+        stream = movie.add_stream('libvpx-vp9', rate=24)
+        stream.width, stream.height, stream.pix_fmt = 160, 80, 'yuv420p'
+        for index in range(24):
+            image = Image.new('RGB', (160, 80), 'black')
+            image.paste((32 + index * 8, 64, 128), (12, 0, 148, 80))
+            for packet in stream.encode(av.VideoFrame.from_image(image)):
+                movie.mux(packet)
+        for packet in stream.encode(None):
+            movie.mux(packet)
+
+    before = path.read_bytes()
+    frames = read_reference_video(path, start=2/24, duration=11/24,
+                                  width=96, height=64, fill_tail=False, crop_matte=True)
+    assert path.read_bytes() == before
+    assert len(frames) == 11 and all(frame.size == (96, 64) for frame in frames)
+    red = [frame.getpixel((0, 32))[0] for frame in frames]
+    assert red == pytest.approx([32 + index * 8 for index in range(2, 13)], abs=5)
+    assert all(frame.getpixel((95, 32))[2] >= 120 for frame in frames)

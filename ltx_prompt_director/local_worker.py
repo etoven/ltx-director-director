@@ -194,13 +194,45 @@ def image_generation(request):
         emit('result', path=str(path), media='image')
 
 
-def read_reference_video(path, *, start=0, duration=15, width=832, height=480, fps=24, fill_tail=True):
+def _blend_content_box(images):
+    """Find stable, symmetric matte bars in source-sized boundary frames."""
+    boxes = [image.convert('L').point(lambda value: 255 if value > 12 else 0).getbbox()
+             for image in images]
+    width, height = images[0].size
+    if any(box is None for box in boxes):
+        return None
+    left, top, right, bottom = zip(*boxes)
+    # Keep any area with visible content in any sampled frame. Only remove
+    # opposing bars of nearly equal thickness with stable inner edges.
+    def inset(a, b, extent):
+        leading, trailing = min(a), extent - max(b)
+        if (4 <= min(leading, trailing) <= max(leading, trailing) <= extent // 4
+                and abs(leading - trailing) <= 3
+                and max(a) - leading <= 3 and max(b) - min(b) <= 3):
+            return min(leading, trailing)
+        return 0
+
+    x, y = inset(left, right, width), inset(top, bottom, height)
+    return (x, y, width - x, height - y) if x or y else None
+
+
+def read_reference_video(path, *, start=0, duration=15, width=832, height=480, fps=24,
+                         fill_tail=True, crop_matte=False):
     """Decode a bounded, trimmed silent reference without reading the full movie."""
     import av
-    from PIL import ImageOps
+    from PIL import Image, ImageOps
     start = max(0.0, float(start)); duration = min(15.0, max(0.0, float(duration)))
     if not math.isfinite(start) or not math.isfinite(duration) or duration<=0:raise ValueError('Video conditioning needs a positive finite trim.')
-    count = max(1, math.ceil(duration * fps)); output = [];last_image=None
+    count = max(1, round(duration * fps) if crop_matte else math.ceil(duration * fps))
+    output = []
+    last_image = None
+    last_sample = -1
+    probe = [] if crop_matte else None
+    content_box = None
+
+    def fit(image):
+        return ImageOps.fit(image.crop(content_box) if content_box else image,
+                            (width, height), Image.Resampling.LANCZOS)
     with av.open(str(path)) as container:
         if not container.streams.video: raise ValueError('Reference has no video stream.')
         stream = container.streams.video[0]
@@ -209,17 +241,43 @@ def read_reference_video(path, *, start=0, duration=15, width=832, height=480, f
         target = start;end=start+duration
         for frame in container.decode(stream):
             stamp = float(frame.pts * frame.time_base)-origin if frame.pts is not None else target
-            if stamp>=end-1e-6:break
-            if stamp+1e-6<start:continue
-            if stamp+1e-6<target:continue
-            image=ImageOps.fit(frame.to_image().convert('RGB'),(width,height));last_image=image
-            while target<=stamp+1e-6 and len(output)<count:
-                output.append(image.copy());target=start+len(output)/fps
+            if crop_matte:
+                # WebM can store 24 fps at millisecond precision. Assign its
+                # timestamps to the nearest frame instead of skipping frames
+                # whose timestamps round a fraction below the target time.
+                sample = round((stamp - start) * fps)
+                if sample >= count:
+                    break
+                if sample <= last_sample:
+                    continue
+                last_sample = sample
+            else:
+                if stamp>=end-1e-6:break
+                if stamp+1e-6<start:continue
+                if stamp+1e-6<target:continue
+            image = frame.to_image().convert('RGB')
+            if probe is not None:
+                probe.append(image)
+                if len(probe) == 3:
+                    content_box = _blend_content_box(probe)
+                    output[:] = [fit(sample) for sample in output]
+                    probe = None
+            if probe is None:
+                image = fit(image)
+            last_image = image
+            if crop_matte:
+                output.append(image)
+            else:
+                while target<=stamp+1e-6 and len(output)<count:
+                    output.append(image.copy());target=start+len(output)/fps
             if len(output)>=count:break
         # A low/variable-rate source may end between output sample points.
         # Repeat only an in-range frame; never import a frame beyond trim-out.
         while fill_tail and last_image is not None and len(output)<count:output.append(last_image.copy())
 
+    if probe:
+        content_box = _blend_content_box(probe)
+        output = [fit(sample) for sample in output]
     return output
 
 
@@ -365,7 +423,8 @@ def video_generation(request):
             if ref.get('kind') == 'video':
                 keyframes_blend = variant == 'fl2va' and ref.get('boundary') in {'incoming', 'outgoing'}
                 frames = read_reference_video(ref['path'], height=request['height'], width=request['width'],
-                    start=ref.get('start', 0), duration=ref.get('duration', 15), fps=24, fill_tail=not keyframes_blend)
+                    start=ref.get('start', 0), duration=ref.get('duration', 15), fps=24,
+                    fill_tail=not keyframes_blend, crop_matte=keyframes_blend)
                 if keyframes_blend and not frames:
                     progress(f'No stored blend frames for {ref.get("name", "the edge")}; leaving it unconditioned.')
                     continue
@@ -460,6 +519,8 @@ def video_generation(request):
         observe(request,'video/audio decoded',initial['allocated'] if initial else 0)
         progress('Encoding finished video…', 97)
         path = root / 'video.mp4'
+        if variant == 'fl2va' and len(video) != count:
+            raise ValueError(f'MiniMax decoded {len(video)} frames for a {count}-frame Keyframes render.')
         write_video_audio(video=video, audio=audio, output_path=str(path), fps=24, audio_sample_rate=32000)
         emit('result', path=str(path), media='video', duration=count / 24, seed=seed,
              completed_steps=completed_steps[0], sampling_steps=steps, diagnostic=bool(diagnostic_steps))

@@ -103,7 +103,11 @@ def outgoing_reference(spec, target_duration, variant=None):
     limit = min(available, spec['duration'], target_duration)
     if variant == 'fl2va':
         budget = conditioning_edge_frames(spec['overlap'], 'outgoing', fields['blend_side'])
-        frames = min(budget, math.floor(limit * FPS + 1e-6))
+        window_frames = min(round(spec['overlap'] * FPS), math.floor(limit * FPS + 1e-4))
+        frames = min(budget, window_frames)
+        # The outgoing target slice is at the end of the join, so sample the
+        # corresponding part of the following clip's opening window.
+        source_start += (window_frames - frames) / FPS
     else:
         frames = blend_frames(spec['overlap'], limit)
     if not frames:

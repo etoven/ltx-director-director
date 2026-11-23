@@ -746,6 +746,7 @@ class ShotSequencePanel(QWidget):
         self._waiting_position = False
         self._seek_target = self._pending_position
         self._installing=True
+        self.owner.timeline_preview.restore_preview_audio()
         self.playback_panel.set_memory_video('Shot Sequence · continuous preview',data,
                                       min(self._pending_position,max(0,round(frames/24*1000)-1)),
                                       autoplay=self._desired_playing)

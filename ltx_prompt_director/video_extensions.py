@@ -1,5 +1,6 @@
 """Sequential H3 continuation and cancellable, frame-blended assembly."""
 from pathlib import Path
+import math
 import os
 import subprocess
 import tempfile
@@ -24,19 +25,26 @@ def continuation_reference(path, marked_duration=None, overlap=OVERLAP_SECONDS, 
     length = duration(path) - trim_start/24
     if marked_duration is not None:length=min(length,float(marked_duration))
     if frame_limit is not None:
-        import math
-        overlap = min(frame_limit, math.floor(length * 24 + 1e-6)) / 24
-        if overlap <= 0:
+        available_frames = math.floor(length * 24 + 1e-4)
+        window_frames = min(round(overlap * 24), available_frames)
+        frames = min(frame_limit, window_frames)
+        if frames <= 0:
             return None
+        # The next group begins at the start of the full visual join. Keep its
+        # shorter conditioning slice aligned to the same source frame indices.
+        start = (trim_start + available_frames - window_frames) / 24
+        overlap = frames / 24
     else:
         overlap = blend_seconds(overlap, length)
+        start = trim_start / 24 + max(0, length - overlap)
     if overlap <= 0:
         raise ValueError('Continuation conditioning needs a positive blend duration.')
     if length + 1/24 < overlap:
         raise ValueError('The previous block is shorter than the continuation overlap.')
     with av.open(str(path)) as media:has_audio=bool(media.streams.audio)
-    reference = dict(kind='video', name=f'Previous block · trailing {overlap:g} s', path=str(path),
-                start=trim_start/24+max(0,length-overlap), duration=overlap,
+    label = 'incoming blend' if frame_limit is not None else 'trailing'
+    reference = dict(kind='video', name=f'Previous block · {label} {overlap:g} s', path=str(path),
+                start=start, duration=overlap,
                 timeline_time=0, timeline_start=0, timeline_end=overlap, continuation=True,boundary='incoming',blend_frames=round(overlap*24))
     if has_audio:reference['audio_path']=str(path)
     return reference
