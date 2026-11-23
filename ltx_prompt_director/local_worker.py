@@ -194,7 +194,7 @@ def image_generation(request):
         emit('result', path=str(path), media='image')
 
 
-def read_reference_video(path, *, start=0, duration=15, width=832, height=480, fps=24):
+def read_reference_video(path, *, start=0, duration=15, width=832, height=480, fps=24, fill_tail=True):
     """Decode a bounded, trimmed silent reference without reading the full movie."""
     import av
     from PIL import ImageOps
@@ -218,7 +218,7 @@ def read_reference_video(path, *, start=0, duration=15, width=832, height=480, f
             if len(output)>=count:break
         # A low/variable-rate source may end between output sample points.
         # Repeat only an in-range frame; never import a frame beyond trim-out.
-        while last_image is not None and len(output)<count:output.append(last_image.copy())
+        while fill_tail and last_image is not None and len(output)<count:output.append(last_image.copy())
 
     return output
 
@@ -363,8 +363,12 @@ def video_generation(request):
         for ref_index,ref in enumerate(refs):
             is_condition=ref_index<condition_count
             if ref.get('kind') == 'video':
+                keyframes_blend = variant == 'fl2va' and ref.get('boundary') in {'incoming', 'outgoing'}
                 frames = read_reference_video(ref['path'], height=request['height'], width=request['width'],
-                    start=ref.get('start', 0), duration=ref.get('duration', 15), fps=24)
+                    start=ref.get('start', 0), duration=ref.get('duration', 15), fps=24, fill_tail=not keyframes_blend)
+                if keyframes_blend and not frames:
+                    progress(f'No stored blend frames for {ref.get("name", "the edge")}; leaving it unconditioned.')
+                    continue
                 minimum=1 if 'timeline_time' in ref else 48
                 if len(frames)<minimum:
                     raise ValueError('Video conditioning has no frames in the selected trim.' if minimum==1 else 'H3 video references need at least two seconds of source footage.')
@@ -396,6 +400,9 @@ def video_generation(request):
                     image_conditions.append((ref, image))
                 else:
                     references.append({'type': 'image', 'image': image})
+        if variant == 'fl2va':
+            from .local_conditioning import keep_uncovered_images
+            image_conditions = keep_uncovered_images(image_conditions, video_conditions)
         steps = int(request.get('steps', profile.get('video_steps', 20)))
         diagnostic_steps = max(0, int(request.get('diagnostic_steps', 0)))
         completed_steps = [0]

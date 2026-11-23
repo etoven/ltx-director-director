@@ -203,7 +203,9 @@ class GroupedSequence(QObject):
         self.timeline_active=True
         panel._active=True;panel._pending_position=round(seconds*1000);panel._desired_playing=playing
         if panel._plan is None:self.refresh()
-        if panel._plan is None:return
+        if panel._plan is None:
+            o.audio_panel.transport.seek(panel._pending_position)
+            return
         panel.seek_cached_position(panel._pending_position)
         if panel._available_frames and o.project_preview_panel._memory_preview:
             if playing and not panel._waiting_position and not panel._installing:

@@ -163,3 +163,34 @@ def test_continuous_scrubbing_is_throttled_instead_of_waiting_for_drag_to_stop(t
         with patch.object(controller.scrubber,'seek') as audible:
             controller.seek_player(0)
             audible.assert_not_called()
+
+
+def test_click_during_sampling_switches_to_paused_timeline_at_requested_time(tmp_path):
+    from ltx_prompt_director.cast_preview import CastPreviewController
+    from ltx_prompt_director.grouped_sequence import GroupedSequence
+    from ltx_prompt_director.network_render import NetworkRenderController
+
+    with (patch.object(CastPreviewController, 'discover'),
+          patch.object(NetworkRenderController, 'start'),
+          patch.object(GroupedSequence, 'refresh'),
+          window(tmp_path) as w):
+        w.set_project_type('minimax_frames')
+        w.segments = [Segment('First', '', '', 'text', 'text', 'First', 5),
+                      Segment('Next', '', '', 'text', 'text', 'Second', 5, render_group=1)]
+        w.refresh_timeline()
+        w.resize(1300, 850)
+        w.show()
+        w.timeline_dock.raise_()
+        w.autofit_timeline()
+        APP.processEvents()
+        panel = w.project_preview_panel
+        panel.set_rendering(True)
+        w.ruler.snapper = lambda seconds: seconds
+        requested = QPoint(round(2 * w.pixels_per_second), 12)
+        QTest.mouseClick(w.ruler, Qt.MouseButton.LeftButton, pos=requested)
+        position = w.ruler.playhead
+        QTest.qWait(240)
+        assert w._editing_preview and not panel._rendering
+        assert not w.audio_panel.transport.playing
+        assert 1.9 <= position <= 2.1 and w.ruler.playhead == position
+        assert abs(w.audio_panel.transport.position / 1000 - position) <= .002

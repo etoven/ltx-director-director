@@ -565,10 +565,7 @@ class ShotSequencePanel(QWidget):
             cast = getattr(self.owner, 'cast_preview', None)
             if self.owns_preview and cast and cast.command('seek', milliseconds / 1000):
                 return
-            was_sampling = self.preview._rendering
             self.owner.activate_editing_preview()
-            if was_sampling:
-                QTimer.singleShot(0, self.owner.play_editing_after_sampling)
             self.owner.project_preview_dock.show()
             self.owner.project_preview_dock.raise_()
             if not self.preview._memory_preview:

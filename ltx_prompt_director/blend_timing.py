@@ -19,3 +19,17 @@ def blend_frames(seconds, maximum=None, cut=False):
 
 def blend_seconds(seconds, maximum=None, cut=False):
     return blend_frames(seconds, maximum, cut) / FPS
+
+
+
+def conditioning_edge_frames(seconds, boundary, side):
+    """Share one blend's frame budget between its two Keyframes groups."""
+    total = max(0, round(float(seconds) * FPS))
+    half, extra = divmod(total, 2)
+    selected = 'outgoing' if side == 'source' else 'incoming'
+    budget = half + (extra if boundary == selected else 0)
+    # A short blend still uses its real frames. Longer windows fit complete
+    # H3 temporal blocks without extending past the available half-window.
+    if budget < DEFAULT_FRAMES:
+        return budget
+    return blend_frames(budget / FPS, budget / FPS)

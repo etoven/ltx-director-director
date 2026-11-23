@@ -46,6 +46,24 @@ def align_conditioning_timeline(conditioning, duration):
     return result
 
 
+def keep_uncovered_images(images, clips):
+    """Let actual blend frames own their positions on the output timeline."""
+    windows = []
+    for ref, frames in clips:
+        if not frames or ref.get('boundary') not in {'incoming', 'outgoing'}:
+            continue
+        first = round(ref['timeline_time'] * 24)
+        windows.append((first, first + len(frames)))
+
+    def uncovered(ref):
+        if 'timeline_time' not in ref:
+            return True
+        position = round(ref['timeline_time'] * 24)
+        return not any(first <= position < last for first, last in windows)
+
+    return [(ref, image) for ref, image in images if uncovered(ref)]
+
+
 def video_references(segments, references, duration):
     result=[];cursor=0.0
     for index,segment in enumerate(segments):
@@ -118,7 +136,7 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
             anchors.append(rows)
             times = builder._video_t_grid(int(latents.shape[2]), 0)
             last_time = (len(frames) - 1) * builder._FRAME_RESCALE
-            if segment.get('boundary') == 'outgoing':
+            if segment.get('boundary') in {'incoming', 'outgoing'}:
                 # Temporal padding satisfies the VAE grid. Its synthetic tail
                 # must not add conditioning tokens outside the authored window.
                 real_slices = int((times <= last_time + 1e-6).sum())

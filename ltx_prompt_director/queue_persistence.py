@@ -289,7 +289,7 @@ class QueueStore(QObject):
                 from .project_archive import materialize_source
                 from .local_conditioning import video_references
                 from .local_generation import run_request
-                from .blend_conditioning import accepts_incoming_tail, append_outgoing
+                from .blend_conditioning import accepts_incoming_tail, append_incoming, append_outgoing
                 segments=[]
                 for row in spec.get('segments',[]):
                     segment=Segment.from_dict(row)
@@ -300,14 +300,12 @@ class QueueStore(QObject):
                 conditioning=video_references(segments,[],request['duration'])
                 continuation=spec.get('continuation')
                 if continuation and (not segments or accepts_incoming_tail(segments)):
-                    from .video_extensions import continuation_reference
                     path=continuation.get('path','');previous=spec.get('previous_job')
                     parent=mapping.get(previous) or next((item for item in self.queue.jobs if item.id==previous),None)
                     if parent is not None:path=parent.output_path
-                    reference=continuation_reference(path,continuation['duration'],continuation['overlap'],continuation.get('trim_start',0))
-                    if request['profile'].get('video_variant')!='ref2va':reference.pop('audio_path',None)
-                    reference['blend_side']=continuation.get('side','source')
-                    conditioning.insert(0,reference)
+                    append_incoming(conditioning, path, continuation['duration'], continuation['overlap'],
+                                    request['profile'].get('video_variant'), continuation.get('trim_start', 0),
+                                    continuation.get('side', 'source'))
                 append_outgoing(conditioning,spec.get('outgoing'),request['duration'],request['profile'].get('video_variant'))
                 request.update(conditioning=conditioning,references=copy.deepcopy(spec.get('references',[])))
                 return run_request(request,cancel=cancel)

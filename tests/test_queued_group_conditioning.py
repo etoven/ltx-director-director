@@ -130,11 +130,11 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
             assert request['references'] == []
             incoming, ending = align_conditioning_timeline(request['conditioning'], request['duration'])
             assert incoming['path'] == str(movie) and incoming['boundary'] == 'incoming'
-            assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 22
-            assert incoming['start'] == pytest.approx(.5 + 3.5 - 22/24)
+            assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 11
+            assert incoming['start'] == pytest.approx(.5 + 3.5 - 11/24)
             frames = read_reference_video(incoming['path'], start=incoming['start'],
                                           duration=incoming['duration'], width=64, height=64)
-            assert len(frames) == 22 and all(frame.getpixel((32, 32))[0] > 150 for frame in frames)
+            assert len(frames) == 11 and all(frame.getpixel((32, 32))[0] > 150 for frame in frames)
             assert 'audio_path' not in incoming
             assert ending['path'] == str(end_path) and ending['role'] == 'end'
             assert ending['timeline_time'] * 24 == local_generation.align_h3_frames(4) - 1

@@ -35,7 +35,7 @@ def test_text_edges_use_asymmetric_trimmed_windows_and_survive_queue_spec(tmp_pa
     assert outgoing_spec(owner,1,groups[1]) is None
     persisted=json.loads(json.dumps(video_spec(dict(kind='video',duration=4),groups[1],[],outgoing=spec)))
     restored=append_outgoing([],persisted['outgoing'],4,'fl2va')
-    assert restored[0]['timeline_time'] == pytest.approx(target_length - 39 / 24)
+    assert restored[0]['timeline_time'] == pytest.approx(target_length - 19 / 24)
     with_audio={**outgoing,'audio_path':str(movie)}
     assert 'audio_path' not in render_conditioning_inputs([with_audio],[],'fl2va')[0]
     assert render_conditioning_inputs([with_audio],[],'ref2va')[0]['audio_path']==str(movie)
@@ -148,8 +148,9 @@ def test_keyframes_start_image_in_last_segment_keeps_following_blend(tmp_path):
     assert 'audio_path' not in outgoing
 
     groups[1][-1].role = 'end'
-    replaced, = conditions()
-    assert replaced['path'] == str(movie) and replaced['blend_frames'] == 11
+    pending_end, replacement = conditions()
+    assert pending_end['path'] == str(group_two_start)
+    assert replacement['path'] == str(movie) and replacement['blend_frames'] == 11
     blend = owner.extension_transition
     owner.extension_transition = lambda group: {'blend': 'cut', 'overlap': 0, 'side': 'source'}
     kept, = conditions()
@@ -159,3 +160,46 @@ def test_keyframes_start_image_in_last_segment_keeps_following_blend(tmp_path):
     groups[2][0].role = 'end'
     kept, = conditions()
     assert kept['path'] == str(group_two_start)
+
+
+def test_keyframes_missing_edge_has_no_reference_and_short_source_is_not_filled(tmp_path):
+    from test_group_prompt_context import owner_fixture
+    from ltx_prompt_director.blend_conditioning import append_incoming
+    from ltx_prompt_director.local_worker import read_reference_video
+
+    owner, groups, movie = owner_fixture(tmp_path)
+    groups[2][0].kind = 'image'
+    groups[2][0].role = 'end'
+    groups[2][0].media_path = str(tmp_path / 'reference.png')
+    assert read_reference_video(movie, start=4, duration=.5, fill_tail=False) == []
+    assert len(read_reference_video(movie, start=3.75, duration=.5, fill_tail=False)) == 6
+    assert len(read_reference_video(movie, start=3.75, duration=.5)) == 12
+    refs = []
+    append_incoming(refs, tmp_path / 'missing.mp4', 4, .5, 'fl2va', 0, 'source')
+    assert outgoing_spec(owner, 1, groups[1], 'fl2va') is None
+    assert refs == []
+    append_incoming(refs, movie, 4, 2, 'fl2va', 0, 'source')
+    incoming, = refs
+    assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 22
+    assert incoming['start'] == pytest.approx(4 - 22 / 24)
+
+
+def test_keyframes_blend_overwrites_only_positions_with_real_frames():
+    from ltx_prompt_director.blend_timing import conditioning_edge_frames
+    from ltx_prompt_director.local_conditioning import keep_uncovered_images
+
+    assert [conditioning_edge_frames(22 / 24, edge, 'source')
+            for edge in ('outgoing', 'incoming')] == [11, 11]
+    assert [conditioning_edge_frames(39 / 24, edge, 'destination')
+            for edge in ('outgoing', 'incoming')] == [19, 20]
+    assert [conditioning_edge_frames(2, edge, 'source')
+            for edge in ('outgoing', 'incoming')] == [22, 22]
+    assert [conditioning_edge_frames(78 / 24, edge, 'source')
+            for edge in ('outgoing', 'incoming')] == [39, 39]
+    leading = (dict(timeline_time=72/24, role='start', timeline_index=0), 'leading')
+    covered = (dict(timeline_time=97/24, role='start', timeline_index=1), 'covered')
+    final = (dict(timeline_time=106/24, role='end', timeline_index=2), 'end')
+    edge = dict(boundary='outgoing', timeline_time=96/24)
+    assert keep_uncovered_images([leading, covered, final], [(edge, [object()] * 11)]) == [leading]
+    assert keep_uncovered_images([leading, covered, final], [(edge, [object()] * 3)]) == [leading, final]
+    assert keep_uncovered_images([leading, covered, final], [(edge, [])]) == [leading, covered, final]

@@ -5270,7 +5270,7 @@ class MainWindow(QMainWindow):
         if selected_group is not None:request['duration']=self.render_group_duration(selected_group)
         elif not extensions and self.workspace_engine.startswith('minimax') and self.requested_length.value()>0:
             request['duration']=self.requested_length.value()
-        from .blend_conditioning import accepts_incoming_tail, outgoing_spec,append_outgoing
+        from .blend_conditioning import accepts_incoming_tail, append_incoming, append_outgoing, outgoing_spec
         outgoing_specs = {group: outgoing_spec(self, group, items, profile['video_variant'])
                           for (group, items), profile in zip(grouped_segments, group_profiles)}
         selected_incoming_side=self.extension_transition(selected_group).get('side','source') if selected_group is not None else 'source'
@@ -5293,7 +5293,7 @@ class MainWindow(QMainWindow):
                 elif clip.get('path') and Path(clip['path']).is_file():
                     previous_duration=float(clip.get('duration') or self.render_group_duration(previous))
                     selected_continuation=(clip['path'],previous_duration,transition['overlap'],profile['video_variant'],float(clip.get('trim_start') or 0))
-                else:
+                elif profile['video_variant'] != 'fl2va':
                     self.statusBar().showMessage('Attach or queue the preceding group first, or set this join to Cut.',10000);return
         block_durations = [self.render_group_duration(group) for group,items in grouped_segments] if extensions else [float(request['duration'])]
         if extensions and any(not 0<length<=362/24+1e-6 for length in block_durations):
@@ -5333,13 +5333,9 @@ class MainWindow(QMainWindow):
                 if segment.kind in ('image','video'):materialize_source(segment)
             conditioning = video_references(conditioning_segments, [], request['duration'])
             if selected_continuation:
-                from .video_extensions import continuation_reference
                 path,duration,overlap,mode,trim_start=selected_continuation
                 if continuation_job is not None:path=continuation_job.output_path
-                reference=continuation_reference(path,duration,overlap,trim_start=trim_start)
-                if mode!='ref2va':reference.pop('audio_path',None)
-                reference['blend_side']=selected_incoming_side
-                conditioning.insert(0,reference)
+                append_incoming(conditioning, path, duration, overlap, mode, trim_start, selected_incoming_side)
             from .render_cache import cached_render
             append_outgoing(conditioning,outgoing_specs.get(grouped_segments[0][0]),request['duration'],profile['video_variant'])
             prepared={**request,'conditioning':conditioning,'references':extra_references}
@@ -5411,7 +5407,7 @@ class MainWindow(QMainWindow):
                 dependencies=(continuation_job.id,) if continuation_job is not None else (),
                 replay_factory=lambda cancel,mapping:lambda:operation(cancel),portable=portable)
             return
-        from .video_extensions import continuation_reference, blend_blocks, add_block_thumbnails
+        from .video_extensions import blend_blocks, add_block_thumbnails
         from .local_generation import LOCAL_PROGRESS
         group_id = uuid4().hex
         group_title = (self.current_project_name or 'Untitled video') + f' · Generation {generation} · Extensions'
@@ -5435,10 +5431,8 @@ class MainWindow(QMainWindow):
                         if segment.kind in ('image','video'):materialize_source(segment)
                     conditioning = video_references(block_segments,[],block_duration)
                     if accepts_incoming_tail(block_segments) and transition['blend'] != 'cut' and transition['overlap'] > 0:
-                        continuation=continuation_reference(previous.output_path,previous_duration,transition['overlap'])
-                        if block_profile['video_variant']!='ref2va':continuation.pop('audio_path',None)
-                        continuation['blend_side']=transition.get('side','source')
-                        conditioning.insert(0,continuation)
+                        append_incoming(conditioning, previous.output_path, previous_duration, transition['overlap'],
+                                        block_profile['video_variant'], 0, transition.get('side','source'))
                     from .render_cache import cached_render
                     prepared={**request,'profile':block_profile,'prompt':block_prompt,'duration':block_duration,
                               'conditioning':conditioning,'references':block_refs,'transition':transition,'dependencyRevision':dependency_revisions[str(group)]}
@@ -6944,22 +6938,17 @@ class MainWindow(QMainWindow):
         self._queue_preview = False
         self._queue_preview_signature = None
         self._editing_preview = True
-        self.project_preview_panel.set_rendering(False)
+        panel = self.project_preview_panel
+        if panel._rendering:
+            self.audio_panel.transport.pause()
+            self.shot_sequence_panel._desired_playing = False
+            panel.clear_project()
+            panel.empty.setText('Seeking timeline preview…')
+        panel.set_rendering(False)
         sequence = self.workspace_engine == 'shot_sequence'
         if sequence:
             self.project_preview_panel.choose.hide()
         self.project_preview_panel.set_export_bake(sequence)
-
-    def play_editing_after_sampling(self):
-        if not getattr(self, '_editing_preview', False):
-            return
-        sequence = self.shot_sequence_panel
-        audio = self.audio_panel.transport
-        if self.workspace_engine == 'shot_sequence':
-            if not sequence._desired_playing:
-                sequence.build_preview()
-        elif self.segments and not audio.playing:
-            audio.play()
 
     def add_preview_video(self, path=None):
         if self.workspace_engine == 'shot_sequence' and self.shot_sequence_panel.owns_preview:

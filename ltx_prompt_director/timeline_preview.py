@@ -188,10 +188,7 @@ class TimelinePreviewController(QObject):
             if span is not None and span[0] <= position <= span[1]:
                 self.seek_player(position - span[0])
                 return
-        was_sampling = self.panel._rendering
         self.owner.activate_editing_preview()
-        if was_sampling:
-            QTimer.singleShot(0, self.owner.play_editing_after_sampling)
         cast = getattr(self.owner, 'cast_preview', None)
         if cast and not clock_tick and getattr(self, 'media_offset', None) is not None:
             target = seconds - self.media_offset / 1000

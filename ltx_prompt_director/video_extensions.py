@@ -19,11 +19,17 @@ def duration(path):
         return float(media.duration / av.time_base)
 
 
-def continuation_reference(path, marked_duration=None, overlap=OVERLAP_SECONDS, trim_start=0):
+def continuation_reference(path, marked_duration=None, overlap=OVERLAP_SECONDS, trim_start=0, *, frame_limit=None):
     from .blend_timing import blend_seconds
     length = duration(path) - trim_start/24
     if marked_duration is not None:length=min(length,float(marked_duration))
-    overlap = blend_seconds(overlap, length)
+    if frame_limit is not None:
+        import math
+        overlap = min(frame_limit, math.floor(length * 24 + 1e-6)) / 24
+        if overlap <= 0:
+            return None
+    else:
+        overlap = blend_seconds(overlap, length)
     if overlap <= 0:
         raise ValueError('Continuation conditioning needs a positive blend duration.')
     if length + 1/24 < overlap:
