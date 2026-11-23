@@ -4204,6 +4204,7 @@ class MainWindow(QMainWindow):
         ])
         from .queue_persistence import QueueStore
         self.queue_store=QueueStore(self,project_library_path()/"render-queue.json")
+        self.render_queue.prepare_video = self.prepare_queued_video
         self.panel_rails.buttons[self.render_queue_dock].clicked.connect(self.open_selected_render_preview)
         self.render_queue_panel.list.currentItemChanged.connect(self.render_preview_selection_changed)
         self.render_queue_panel.list.itemClicked.connect(lambda _: self.open_selected_render_preview())
@@ -5409,11 +5410,13 @@ class MainWindow(QMainWindow):
         def cancelled():
             finish()
             if current():self.grouped_sequence.show_group()
-        def attachment_is_current(group):
+        def attachment_revision(group, result):
+            return result.get('_timeline_attachment_revision', attachment_revisions[str(group)])
+        def attachment_is_current(group, result):
             return (workspace[1] != self.current_project_id
-                    or self.group_attachment_revision_matches(group, attachment_revisions[str(group)]))
+                    or self.group_attachment_revision_matches(group, attachment_revision(group, result)))
         def save_cache(group,result):
-            if not attachment_is_current(group):
+            if not attachment_is_current(group, result):
                 return
             record=result.get('_cache_record')
             if record:
@@ -5423,12 +5426,13 @@ class MainWindow(QMainWindow):
             active=self.render_queue.active
             if active and result.get('reused'):active.message='Reused completed block'
         def ready(result):
-            if any(not attachment_is_current(group) for group, _ in grouped_segments):
+            if any(not attachment_is_current(group, result) for group, _ in grouped_segments):
                 finish()
                 return
             if not extensions:
                 save_cache(grouped_segments[0][0],result)
-                self.attach_group_video(result['path'],grouped_segments[0][0],workspace,attachment_revisions[str(grouped_segments[0][0])])
+                group = grouped_segments[0][0]
+                self.attach_group_video(result['path'], group, workspace, attachment_revision(group, result))
             self._video_preview_cache[self.resolve_video_key(preview_key)] = {'kind':'final','path':result['path'],'generation':generation,'groupStamps':copy.deepcopy(stamps),'blendSettings':copy.deepcopy(blend_settings)}
             finish()
             key=self.resolve_video_key(preview_key)
@@ -5515,11 +5519,11 @@ class MainWindow(QMainWindow):
                         lambda:run_request(prepared,cancel=block_cancel),block_cancel,previous_token)
                     return add_block_thumbnails(result,block_duration,block_cancel)
                 def block_ready(result,group=grouped_segments[index][0]):
-                    if not attachment_is_current(group):
+                    if not attachment_is_current(group, result):
                         finish()
                         return
                     save_cache(group,result)
-                    self.attach_group_video(result['path'],group,workspace,attachment_revisions[str(group)])
+                    self.attach_group_video(result['path'], group, workspace, attachment_revision(group, result))
                     finish()
                     self._video_block_frames.setdefault(self.resolve_video_key(preview_key),{})[str(group)]={key:result.get(key,'') for key in ('first_frame','last_frame')}
                     if current():
@@ -5655,6 +5659,77 @@ class MainWindow(QMainWindow):
         session=self.project_sessions.get(workspace[1],{}) if workspace[1] else {}
         state=session.get('state',{})
         return state.get('segments',[]) if state.get('projectType')==workspace[2] else []
+
+    def prepare_queued_video(self, job):
+        """Capture current editor data before the worker reads media or encodes inputs."""
+        spec = copy.deepcopy(job.portable)
+        request = spec['request']
+        request['profile'] = {**load_profile(self.settings), **request.get('profile', {})}
+        group = int(job.render_group or 0)
+        project = project_library_path() / f'{job.project_id}.LTXD'
+        if job.project_id == self.current_project_id:
+            self.store_render_group()
+            state = dict(segments=self.segments, renderGroupOptions=self.render_group_options,
+                         groupedSequence=self.grouped_sequence.record(),
+                         shotSequenceMode=self.workspace_engine == 'shot_sequence')
+        else:
+            state = self.project_sessions.get(job.project_id, {}).get('state')
+        state = copy.deepcopy(state)
+        if state and 'shotSequenceMode' not in state:
+            state['shotSequenceMode'] = (state.get('workspaceDefinition') or {}).get('engine') == 'shot_sequence'
+        dependencies = {spec.get('previous_job'), *job.dependencies}
+        predecessors = [
+            (candidate.render_group, candidate.output_path, candidate.portable.get('attachment_revision', 0))
+            for candidate in reversed(self.render_queue.jobs)
+            if candidate.id in dependencies and candidate.output_path
+        ]
+        cache = copy.deepcopy(self.video_render_cache) if job.project_id == self.current_project_id else {}
+        intermediate = job.intermediate
+        cancel = job.cancel
+
+        def render():
+            from .local_conditioning import video_references
+            from .render_cache import cached_render
+            from .render_groups import queued_timeline_inputs
+
+            if cancel.is_set():
+                raise RuntimeError('Video render cancelled.')
+            timeline = state
+            if timeline is None:
+                payload = read_project(project, project.parent / 'media' / job.project_id)
+                project_options = payload.get('renderGroupOptions', {})
+                try:
+                    library = json.loads(project.with_suffix('.meta.json').read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    library = payload.get('library') or {}
+                for key, entry in library.get('groupAttachments', {}).items():
+                    options = project_options.setdefault(key, {})
+                    revision = entry.get('revision', 0)
+                    if revision >= options.get('attachmentRevision', 0) and 'clip' in entry:
+                        options.update(clip=entry['clip'], attachmentRevision=revision)
+                timeline = dict(segments=project_segments(payload, uuid4().hex), renderGroupOptions=project_options,
+                                groupedSequence=payload.get('groupedSequence', {}),
+                                shotSequenceMode=(payload.get('workspaceDefinition') or {}).get('engine') == 'shot_sequence')
+            items, duration, incoming, outgoing, revision = queued_timeline_inputs(
+                timeline, group, request, predecessors)
+            for segment in items:
+                if segment.kind in {'image', 'video'}:
+                    materialize_source(segment)
+            conditioning = video_references(items, [], duration)
+            from .blend_conditioning import append_incoming, append_outgoing
+            variant = request['profile']['video_variant']
+            if incoming:
+                append_incoming(conditioning, incoming['path'], incoming['duration'], incoming['overlap'],
+                                variant, incoming['trim_start'], incoming['side'])
+            append_outgoing(conditioning, outgoing, duration, variant)
+            prepared = {**request, 'duration': duration, 'conditioning': conditioning, 'references': spec.get('references', [])}
+            result = cached_render(cache, group, prepared, items, lambda: run_request(prepared, cancel=cancel), cancel)
+            if intermediate:
+                from .video_extensions import add_block_thumbnails
+                result = add_block_thumbnails(result, duration, cancel)
+            return {**result, '_timeline_attachment_revision': revision}
+
+        return render
 
     def start_render_job(self,operation,args,finished,failed,*,title,source,model,kind='Image',details='',progress=None,cancel=None,started=None,cancelled=None,project_id=None,**queue_options):
         keep_preview = (kind == 'Video' and not self.project_preview_dock.visibleRegion().isEmpty()
@@ -13163,13 +13238,10 @@ class MainWindow(QMainWindow):
         self.video_render_cache=copy.deepcopy(render_cache_from(payload.get('library',{}).get('videoRenderCache'),payload.get('videoRenderCache')))
         self.combined_sources = copy.deepcopy(payload.get("combinedSources",[]))
         self.restore_video_extensions(payload)
-        for options in self.render_group_options.values():
-            if options.pop('skipNeighborFrames', False) and not (options.get('clip') or {}).get('path'):
-                options['clip'] = {}
         for group,entry in payload.get('library',{}).get('groupAttachments',{}).items():
             clip = entry.get('clip')
             path = (clip or {}).get('path')
-            if clip == {} or (entry.get('skipNeighborFrames') and not path) or (path and Path(path).is_file()):
+            if clip == {} or (path and Path(path).is_file()):
                 options = self.render_group_options.setdefault(str(group), {})
                 if entry.get('revision', 0) >= options.get('attachmentRevision', 0):
                     options.update(clip=copy.deepcopy(clip) if path else {}, attachmentRevision=entry.get('revision', 0))

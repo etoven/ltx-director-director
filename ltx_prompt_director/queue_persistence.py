@@ -253,7 +253,7 @@ class QueueStore(QObject):
             if spec['type']=='video':
                 workspace=(owner.workspace_revision,job.project_id,spec.get('workspace_type',owner.project_type))
                 group = int(job.render_group or 0)
-                revision = spec.get('attachment_revision', 0)
+                revision = result.get('_timeline_attachment_revision', spec.get('attachment_revision', 0))
                 current_project = str(owner.current_project_id or '') == job.project_id
                 if current_project and not owner.group_attachment_revision_matches(group, revision):
                     return

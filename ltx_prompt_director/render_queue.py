@@ -71,6 +71,7 @@ class RenderQueue(QObject):
 
     def __init__(self,executor,parent=None):
         super().__init__(parent);self.executor=executor;self.jobs=[];self.active=None
+        self.prepare_video = None
         self.paused=False;self.closing=False
         self._removed_states = {}
         self._removed_outputs = {}
@@ -236,6 +237,8 @@ class RenderQueue(QObject):
                     path=result.get('path')
                     if not path and job.kind=='Image':path=next((value for value in result.values() if isinstance(value,str)), '')
                     job.output_path=str(path or '')
+                    if '_timeline_attachment_revision' in result:
+                        job.portable['attachment_revision'] = result['_timeline_attachment_revision']
             try:
                 if callback:
                     if job.state=='Cancelled':callback()
@@ -259,6 +262,9 @@ class RenderQueue(QObject):
                 self.changed.emit();QTimer.singleShot(0,self._advance)
         try:
             if job.started:job.started()
+            if self.prepare_video and job.kind == 'Video' and job.portable.get('type') == 'video' and not job.portable.get('remote_resume_only'):
+                job.operation = self.prepare_video(job)
+                job.args = ()
             def operation(*args):
                 from .local_generation import LOCAL_KEEP_LOADED
                 from .network_render import REMOTE_TARGET,REMOTE_JOB_RECORD,REMOTE_DETACH

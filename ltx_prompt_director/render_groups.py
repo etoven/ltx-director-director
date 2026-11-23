@@ -49,3 +49,66 @@ def production_prompt(context):
     mode=context.get('workspaceDefinition',{}).get('prompt_mode')
     unified=mode in {'unified','prompt_only'} or mode is None and str(context.get('projectType','')).startswith('minimax')
     return context.get('minimaxH3',{}).get('prompt','') if unified else context.get('globalPrompt','')
+
+
+def queued_timeline_inputs(timeline, group, request, predecessors):
+    """Resolve current media and joins for one job's original timeline group."""
+    from types import SimpleNamespace
+    from .blend_conditioning import accepts_incoming_tail, outgoing_spec, stored_group_clip
+    from .blend_timing import DEFAULT_SECONDS, blend_seconds
+    from .models import Segment
+
+    segments = timeline['segments']
+    if timeline.get('shotSequenceMode'):
+        authoring = (timeline.get('groupedSequence') or {}).get('authoring', [])
+        if authoring:
+            segments = []
+            for record in authoring:
+                segment = Segment.from_dict(record)
+                if record.get('archiveOriginal'):
+                    segment._archive_source = tuple(record['archiveOriginal'])
+                segments.append(segment)
+    groups = {}
+    for segment in segments:
+        groups.setdefault(segment.render_group, []).append(segment)
+    if group not in groups:
+        raise ValueError('The queued render group is no longer on the project timeline.')
+    order = list(groups)
+    options = timeline.get('renderGroupOptions') or {}
+
+    def length(key):
+        settings = options.get(str(key), {})
+        authored = sum(segment.duration for segment in groups[key])
+        if settings.get('timelineLengthEdited') and authored:
+            return authored
+        return float(settings.get('requestedLength') or authored or request['duration'])
+
+    def transition(key):
+        settings = options.get(str(key), {})
+        previous = order[order.index(key) - 1]
+        blend = settings.get('blend', 'perceptual_crossfade')
+        overlap = blend_seconds(settings.get('blendLength', DEFAULT_SECONDS), min(length(previous), length(key)),
+                                cut=blend == 'cut')
+        return dict(blend=blend, overlap=overlap, side=settings.get('blendSide', 'source'))
+
+    items = groups[group]
+    variant = request['profile']['video_variant']
+    owner = SimpleNamespace(render_groups=lambda: groups, render_group_options=options,
+                            render_group_duration=length, extension_transition=transition)
+    outgoing = outgoing_spec(owner, group, items, variant)
+    incoming = None
+    position = order.index(group)
+    if position and accepts_incoming_tail(items):
+        join = transition(group)
+        if join['overlap']:
+            previous = order[position - 1]
+            clip = stored_group_clip(options, previous)
+            if not clip:
+                revision = options.get(str(previous), {}).get('attachmentRevision', 0)
+                path = next((path for key, path, saved_revision in predecessors
+                             if key == str(previous) and saved_revision == revision), '')
+                clip = {'path': path} if path else {}
+            if clip:
+                incoming = dict(path=clip['path'], duration=clip.get('duration') or length(previous),
+                                trim_start=clip.get('trim_start') or 0, overlap=join['overlap'], side=join['side'])
+    return items, length(group), incoming, outgoing, options.get(str(group), {}).get('attachmentRevision', 0)
