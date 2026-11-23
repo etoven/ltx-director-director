@@ -8382,8 +8382,11 @@ class MainWindow(QMainWindow):
 
     def render_group_duration(self,group):
         options = self.render_group_options.get(str(group), {})
+        authored = sum(segment.duration for segment in self.segments if segment.render_group == group)
+        if authored and options.get('timelineLengthEdited'):
+            return authored
         requested = self.requested_length.value() if group==self._active_render_group else options.get('requestedLength',0)
-        return float(requested or sum(s.duration for s in self.segments if s.render_group==group) or load_profile(self.settings)['video_duration'])
+        return float(requested or authored or load_profile(self.settings)['video_duration'])
 
     def render_group_settings_changed(self,*_):
         if self._loading or not (self.workspace_engine.startswith('minimax') or self.video_extensions):
@@ -8968,7 +8971,24 @@ class MainWindow(QMainWindow):
         segment = next(item for item in self.segments if item.id == segment_id)
         value = min(max(MIN_DURATION, round(value, 2)), self.available_segment_duration(segment))
         self.preserve_timeline_scale_for_growth(sum(item.duration for item in self.segments) - segment.duration + value)
+        length_changed = value != segment.duration
         segment.duration = value
+        if (length_changed and self.workspace_engine != 'shot_sequence'
+                and (self.workspace_engine.startswith('minimax') or self.video_extensions)):
+            group = segment.render_group
+            options = self.render_group_options.setdefault(str(group), {})
+            options['timelineLengthEdited'] = True
+            active = group == self._active_render_group
+            requested = self.requested_length.value() if active else options.get('requestedLength', 0)
+            if requested:
+                length = round(self.render_group_duration(group), self.requested_length.decimals())
+                options['requestedLength'] = length
+                if active:
+                    previous = self.requested_length.blockSignals(True)
+                    self.requested_length.setValue(length)
+                    self.requested_length.blockSignals(previous)
+                if 'context' in options:
+                    options['context'].setdefault('directionOptions', {})['requestedLength'] = length
         self.retime_unified_prompt()
         self.mark_dirty()
         for row in range(self.timeline.count()):

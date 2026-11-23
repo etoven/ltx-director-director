@@ -98,6 +98,30 @@ def test_group_length_resizes_authoring_cards_at_fixed_zoom(tmp_path):
                 w.requested_length.setValue(8)
                 assert w.extension_brackets.spans()[1][2] < spans_after[1][2]
                 assert w.project_payload(False)['renderGroupOptions']['1']['requestedLength'] == 8
+                # An individual edit updates its group without retiming adjacent clips.
+                w.add_text_segment()
+                peer = w.segments[1]
+                original_peer_length = peer.duration
+                first_span = w.extension_brackets.spans()[0]
+                w.render_group_options['1'].pop('timelineLengthEdited', None)
+                w.duration_spin.setValue(4)
+                assert w.segments[2].duration == 4 and peer.duration == original_peer_length
+                assert w.requested_length.value() == original_peer_length + 4
+                assert w.render_group_duration(1) == original_peer_length + 4
+                _, left, right = w.extension_brackets.spans()[0]
+                assert right - left == first_span[2] - first_span[1]
+                assert w.grouped_sequence.project_shots()[1].duration == original_peer_length + 4
+                assert w.render_group_options['1']['clip'] == original_clip
+
+                w.begin_timeline_edge_drag(w.segments[2].id)
+                w.resize_timeline_edge(w.segments[2].id, 5)
+                w.finish_resize(w.segments[2].id)
+                assert w.render_group_duration(1) == original_peer_length + 5
+                assert w.requested_length.value() == original_peer_length + 5
+                payload = w.project_payload(False)
+                w.load_project_payload(payload)
+                assert w.render_group_duration(1) == original_peer_length + 5
+                assert w.segments[1].duration == original_peer_length
         finally:
             w.grouped_sequence.timer.stop()
             w.shot_sequence_panel.deactivate()
