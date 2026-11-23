@@ -22,12 +22,18 @@ def blend_seconds(seconds, maximum=None, cut=False):
 
 
 
+def blend_frame_halves(seconds, side):
+    """Return outgoing and incoming shares of one overlap."""
+    half, extra = divmod(max(0, round(float(seconds) * FPS)), 2)
+    if side == 'source':
+        return half + extra, half
+    return half, half + extra
+
+
 def conditioning_edge_frames(seconds, boundary, side):
     """Share one blend's frame budget between its two Keyframes groups."""
-    total = max(0, round(float(seconds) * FPS))
-    half, extra = divmod(total, 2)
-    selected = 'outgoing' if side == 'source' else 'incoming'
-    budget = half + (extra if boundary == selected else 0)
+    outgoing, incoming = blend_frame_halves(seconds, side)
+    budget = outgoing if boundary == 'outgoing' else incoming
     # A short blend still uses its real frames. Longer windows fit complete
     # H3 temporal blocks without extending past the available half-window.
     if budget < DEFAULT_FRAMES:

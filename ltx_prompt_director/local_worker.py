@@ -218,12 +218,9 @@ def _blend_content_box(images):
 
 def _center_crop_aspect(image, aspect):
     """Keep native pixels and crop only the dimension outside the target aspect."""
-    width, height = image.size
-    aspect_width, aspect_height = aspect
-    crop_width = max(1, min(width, round(height * aspect_width / aspect_height)))
-    crop_height = max(1, min(height, round(width * aspect_height / aspect_width)))
-    left, top = (width - crop_width) // 2, (height - crop_height) // 2
-    return image.crop((left, top, left + crop_width, top + crop_height))
+    from .local_conditioning import center_crop_box
+
+    return image.crop(center_crop_box(image.size, aspect))
 
 
 def read_reference_video(path, *, start=0, duration=15, width=832, height=480, fps=24,

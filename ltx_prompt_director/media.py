@@ -292,6 +292,20 @@ def video_source_dimensions(path: str) -> tuple[int, int] | None:
         return None
 
 
+def probe_video_source_dimensions(path: str) -> tuple[int, int] | None:
+    """Read original video dimensions from its stream header without decoding."""
+    import av
+
+    try:
+        with av.open(path) as media:
+            stream = next(iter(media.streams.video), None)
+            if stream and stream.width > 0 and stream.height > 0:
+                return stream.width, stream.height
+    except (OSError, ValueError, av.error.FFmpegError):
+        pass
+    return None
+
+
 def prepare_media(path: str) -> tuple[str, str, int | None, int | None]:
     source = Path(path)
     if source.suffix.lower() in TIMELINE_VIDEO_SUFFIXES:

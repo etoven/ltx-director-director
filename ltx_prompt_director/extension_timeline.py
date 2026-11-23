@@ -3,6 +3,8 @@ from PySide6.QtCore import Qt, QRectF, QSize
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget, QComboBox, QSizePolicy, QStylePainter, QStyleOptionComboBox, QStyle
 
+from .blend_timing import blend_frame_halves
+
 
 def preview_bounds(card,viewport):
     from PySide6.QtCore import QPoint
@@ -117,7 +119,9 @@ class ExtensionBrackets(QWidget):
             if group:
                 painter.setPen(QColor('#a8bfc7'))
                 setting=self.owner.extension_transition(group)
-                label='Hard cut' if setting['blend']=='cut' else f'↔ {setting["overlap"]:.3f} s blend included'
+                left_frames, right_frames = blend_frame_halves(setting['overlap'], setting['side'])
+                label = ('Hard cut' if setting['blend'] == 'cut'
+                         else f'{left_frames}f + {right_frames}f · {setting["overlap"]:.3f} s')
                 width = max(0, visible_right-visible_left-10)
                 label = painter.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, width)
                 painter.drawText(QRectF(visible_left+5,22,width,18),Qt.AlignmentFlag.AlignLeft,label)
@@ -198,10 +202,12 @@ class BlendControl(QWidget):
                 self._last_blend_length=self.length.value()
             self.length.setEnabled(not cut);self.left_handle.setEnabled(not cut);self.right_handle.setEnabled(not cut)
             owner.set_extension_transition(group,self._last_blend_length if cut else self.length.value(),self.mode.currentData())
-            title();self.diagram.update()
+            title();self.diagram.update_details()
         self.length.valueChanged.connect(update);self.mode.currentIndexChanged.connect(update)
         def side_changed():
-            owner.set_extension_side(group,self.side.currentData());self.diagram.update()
+            owner.set_extension_side(group,self.side.currentData())
+            owner.extension_brackets.update()
+            self.diagram.update_details()
         self.side.currentIndexChanged.connect(side_changed)
         title()
         for control in (self.length,self.left_handle,self.right_handle):control.setEnabled(setting['blend']!='cut')
@@ -265,7 +271,19 @@ class BlendDiagram(QWidget):
         super().__init__();self.owner=owner;self.group=group
         self.setObjectName("extensionBlendDiagram")
         self.setMinimumHeight(36)
-        self.setToolTip('Outgoing (gold) and incoming (mint) blend. Image segments show edge frames when available; text sequences show the curve. Curves illustrate the selected blend type.')
+        self.update_details()
+
+    def update_details(self):
+        setting = self.owner.extension_transition(self.group)
+        outgoing, incoming = blend_frame_halves(setting['overlap'], setting['side'])
+        if setting['blend'] == 'cut':
+            details = 'Hard cut · 0 outgoing frames · 0 incoming frames'
+        else:
+            details = (f'{outgoing} outgoing frames · {incoming} incoming frames'
+                       f' · {outgoing + incoming} total · {setting["overlap"]:.3f} s')
+        self.setToolTip(details)
+        self.setAccessibleName(details)
+        self.update()
 
     def edge_paths(self):
         groups=list(self.owner.render_groups().items())
@@ -287,12 +305,27 @@ class BlendDiagram(QWidget):
             area=QRectF(index*self.width()/2,0,self.width()/2,self.height())
             painter.drawPixmap(area.toRect(),image.scaled(area.size().toSize(),Qt.AspectRatioMode.KeepAspectRatioByExpanding,Qt.TransformationMode.SmoothTransformation))
             painter.fillRect(area,QColor(0,0,0,90))
-        mode=self.owner.extension_transition(self.group)['blend']
+        setting = self.owner.extension_transition(self.group)
+        mode = setting['blend']
         draw_blend_curves(painter,QRectF(5,5,max(1,self.width()-10),max(1,self.height()-10)),mode)
-        length=0 if mode=='cut' else self.owner.extension_transition(self.group)['overlap']
-        text=f'{length:.3f} s'
-        width=painter.fontMetrics().horizontalAdvance(text)+8
-        if self.width() < width + 4:
-            return
-        label=QRectF(self.width()-width-2,1,width,painter.fontMetrics().height()+2)
-        painter.fillRect(label,QColor(0,0,0,175));painter.setPen(QColor('#d3e6e8'));painter.drawText(label,Qt.AlignmentFlag.AlignCenter,text)
+        outgoing, incoming = blend_frame_halves(setting['overlap'], setting['side'])
+        metrics = painter.fontMetrics()
+        labels = (f'{outgoing}f', f'{incoming}f')
+        widths = [metrics.horizontalAdvance(text) + 8 for text in labels]
+        height = metrics.height() + 2
+        if sum(widths) + 6 <= self.width():
+            for text, width, x, color in (
+                    (labels[0], widths[0], 2, '#f0b276'),
+                    (labels[1], widths[1], self.width() - widths[1] - 2, '#85ddd1')):
+                badge = QRectF(x, 1, width, height)
+                painter.fillRect(badge, QColor(0, 0, 0, 175))
+                painter.setPen(QColor(color))
+                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
+        elif outgoing + incoming:
+            text = f'{outgoing + incoming}f'
+            width = metrics.horizontalAdvance(text) + 4
+            if width <= self.width():
+                badge = QRectF((self.width() - width) / 2, 1, width, height)
+                painter.fillRect(badge, QColor(0, 0, 0, 175))
+                painter.setPen(QColor('#d3e6e8'))
+                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)

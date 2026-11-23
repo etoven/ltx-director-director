@@ -5,6 +5,16 @@ import copy
 import math
 
 
+def center_crop_box(source_size, aspect):
+    """Return the largest centered, whole-pixel crop for an output aspect."""
+    width, height = source_size
+    aspect_width, aspect_height = aspect
+    crop_width = max(1, min(width, round(height * aspect_width / aspect_height)))
+    crop_height = max(1, min(height, round(width * aspect_height / aspect_width)))
+    left, top = (width - crop_width) // 2, (height - crop_height) // 2
+    return left, top, left + crop_width, top + crop_height
+
+
 def pad_video_conditioning_frames(frames):
     """Keep every input frame; repeat only the tail to reach H3's 17n+5 grid."""
     frames=list(frames)
