@@ -65,7 +65,8 @@ class GroupedSequence(QObject):
         for group,segments in o.render_groups().items():
             options=o.render_group_options.setdefault(str(group),{})
             ident=options.setdefault('sequenceId',str(uuid4()));ids.append(ident)
-            clip=copy.deepcopy(options.get('clip') or o.video_render_cache.get(str(group),{}).get('result',{}))
+            clip = copy.deepcopy(options.get('clip') or (
+                {} if options.get('skipNeighborFrames') else o.video_render_cache.get(str(group), {}).get('result', {})))
             path=clip.get('path','')
             if clip and 'clip' not in options:options['clip']=clip
             authored = sum(segment.duration for segment in segments)

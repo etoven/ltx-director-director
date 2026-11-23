@@ -1325,6 +1325,8 @@ class ProjectPreviewPanel(QWidget):
     fullscreen_seek_requested = Signal(int)
     video_dropped = Signal(str)
     choose_requested = Signal()
+    clear_video_requested = Signal()
+    preview_video_changed = Signal()
     export_requested = Signal()
 
     def __init__(self, parent=None):
@@ -1447,6 +1449,10 @@ class ProjectPreviewPanel(QWidget):
         self.choose = self.add_preview_action("new", "Add video preview")
         self.choose.setToolTip("Attach a video as this project’s preview")
         self.choose.clicked.connect(self.choose_requested)
+        self.clear_video = self.add_preview_action("delete", "Clear group video")
+        self.clear_video.setToolTip("Detach this group’s video and skip borrowed boundary frames. Keep authored segments, images, and roles.")
+        self.clear_video.clicked.connect(self.clear_video_requested)
+        self.clear_video.hide()
         self.export = self.add_preview_action("export-project", "Export video")
         self.export.setToolTip("Export the video shown in Video Preview")
         self.export.clicked.connect(self.export_requested)
@@ -1464,6 +1470,7 @@ class ProjectPreviewPanel(QWidget):
         self.set_playing_controls(False)
 
     def show_conditioning_text(self,name,text):
+        self.clear_video.hide()
         self.release_memory_video();self._source_generation+=1
         self._memory_preview = False
         self._initial_media_pending=False;self._static_latent_active=True
@@ -1484,6 +1491,7 @@ class ProjectPreviewPanel(QWidget):
         self.update_embedded_transport_visibility()
 
     def show_static_image(self,name,image):
+        self.clear_video.hide()
         self.release_memory_video();self._source_generation+=1
         self._memory_preview=False;self._initial_media_pending=False;self._static_latent_active=True
         self._awaiting_render_frame = False
@@ -1699,6 +1707,7 @@ class ProjectPreviewPanel(QWidget):
         self.title.setText(name)
         self.choose.setEnabled(True)
         self.pending_preview_path = video_path
+        self.preview_video_changed.emit()
         path = Path(video_path)
         try:
             valid_preview = path.is_file() and path.suffix.casefold() in ProjectVideoWidget.VIDEO_SUFFIXES and path.stat().st_size > 0
@@ -1781,6 +1790,7 @@ class ProjectPreviewPanel(QWidget):
         self.fullscreen.setEnabled(False)
 
     def clear_project(self, *, preserve_frame=False) -> None:
+        self.clear_video.hide()
         self.pending_preview_path = ''
         if preserve_frame:
             self.hold_render_frame()
@@ -5316,7 +5326,7 @@ class MainWindow(QMainWindow):
         if selected_group is not None:request['duration']=self.render_group_duration(selected_group)
         elif not extensions and self.workspace_engine.startswith('minimax') and self.requested_length.value()>0:
             request['duration']=self.requested_length.value()
-        from .blend_conditioning import accepts_incoming_tail, append_incoming, append_outgoing, outgoing_spec
+        from .blend_conditioning import accepts_incoming_tail, append_incoming, append_outgoing, borrows_neighbor_frames, outgoing_spec
         outgoing_specs = {group: outgoing_spec(self, group, items, profile['video_variant'])
                           for (group, items), profile in zip(grouped_segments, group_profiles)}
         selected_incoming_side=self.extension_transition(selected_group).get('side','source') if selected_group is not None else 'source'
@@ -5325,7 +5335,9 @@ class MainWindow(QMainWindow):
         if selected_group is not None:
             position=next(index for index,(group,items) in enumerate(all_groups) if group==selected_group)
             transition=self.extension_transition(selected_group)
-            if position and accepts_incoming_tail(conditioning_segments) and transition['blend']!='cut' and transition['overlap']>0:
+            if (position and accepts_incoming_tail(conditioning_segments) and transition['blend'] != 'cut'
+                    and transition['overlap'] > 0
+                    and borrows_neighbor_frames(self.render_group_options, all_groups[position-1][0], selected_group)):
                 previous=all_groups[position-1][0]
                 clip=self.render_group_options.get(str(previous),{}).get('clip',{})
                 continuation_job=next((job for job in reversed(self.render_queue.jobs)
@@ -5394,7 +5406,12 @@ class MainWindow(QMainWindow):
         def cancelled():
             finish()
             if current():self.grouped_sequence.show_group()
+        def attachment_is_current(group):
+            return (workspace[1] != self.current_project_id
+                    or self.group_attachment_revision_matches(group, attachment_revisions[str(group)]))
         def save_cache(group,result):
+            if not attachment_is_current(group):
+                return
             record=result.get('_cache_record')
             if record:
                 record={**record,'inputStamp':stamps[str(group)],'result':{**record['result'],**{key:result[key] for key in ('first_frame','last_frame') if key in result}}}
@@ -5403,6 +5420,9 @@ class MainWindow(QMainWindow):
             active=self.render_queue.active
             if active and result.get('reused'):active.message='Reused completed block'
         def ready(result):
+            if any(not attachment_is_current(group) for group, _ in grouped_segments):
+                finish()
+                return
             if not extensions:
                 save_cache(grouped_segments[0][0],result)
                 self.attach_group_video(result['path'],grouped_segments[0][0],workspace,attachment_revisions[str(grouped_segments[0][0])])
@@ -5466,7 +5486,9 @@ class MainWindow(QMainWindow):
                 block_duration = block_durations[index]
                 block_cancel = threading.Event()
                 transition = blend_settings[index-1] if index else None
-                def render_block(previous=previous, block_duration=block_duration, previous_duration=block_durations[index-1], block_segments=grouped_segments[index][1], group=grouped_segments[index][0], previous_group=grouped_segments[index-1][0],block_prompt=prompts[index],block_refs=group_references[index],block_cancel=block_cancel,transition=transition,block_profile=group_profiles[index]):
+                borrow_previous = bool(index and borrows_neighbor_frames(
+                    self.render_group_options, grouped_segments[index-1][0], grouped_segments[index][0]))
+                def render_block(previous=previous, block_duration=block_duration, previous_duration=block_durations[index-1], block_segments=grouped_segments[index][1], group=grouped_segments[index][0], previous_group=grouped_segments[index-1][0],block_prompt=prompts[index],block_refs=group_references[index],block_cancel=block_cancel,transition=transition,block_profile=group_profiles[index],borrow_previous=borrow_previous):
                     if previous is None:
                         result=operation(block_cancel)
                         return add_block_thumbnails(result,block_duration,block_cancel)
@@ -5476,7 +5498,8 @@ class MainWindow(QMainWindow):
                     for segment in block_segments:
                         if segment.kind in ('image','video'):materialize_source(segment)
                     conditioning = video_references(block_segments,[],block_duration)
-                    if accepts_incoming_tail(block_segments) and transition['blend'] != 'cut' and transition['overlap'] > 0:
+                    if (borrow_previous and accepts_incoming_tail(block_segments)
+                            and transition['blend'] != 'cut' and transition['overlap'] > 0):
                         append_incoming(conditioning, previous.output_path, previous_duration, transition['overlap'],
                                         block_profile['video_variant'], 0, transition.get('side','source'))
                     from .render_cache import cached_render
@@ -5489,6 +5512,9 @@ class MainWindow(QMainWindow):
                         lambda:run_request(prepared,cancel=block_cancel),block_cancel,previous_token)
                     return add_block_thumbnails(result,block_duration,block_cancel)
                 def block_ready(result,group=grouped_segments[index][0]):
+                    if not attachment_is_current(group):
+                        finish()
+                        return
                     save_cache(group,result)
                     self.attach_group_video(result['path'],group,workspace,attachment_revisions[str(group)])
                     finish()
@@ -5497,7 +5523,7 @@ class MainWindow(QMainWindow):
                         for diagram in self.timeline.findChildren(QWidget,'extensionBlendDiagram'):diagram.update()
                 from .queue_persistence import video_spec
                 continuation=(dict(path='',duration=block_durations[index-1],overlap=transition['overlap'],trim_start=0)
-                    if previous is not None and transition['blend']!='cut' and transition['overlap']>0 else None)
+                    if borrow_previous and transition['blend']!='cut' and transition['overlap']>0 else None)
                 portable=video_spec({**request,'profile':group_profiles[index],'prompt':prompts[index],'duration':block_duration},
                     grouped_segments[index][1],group_references[index],continuation=continuation,
                     previous_job=previous.id if previous is not None else '',workspace_type=self.project_type,
@@ -5787,6 +5813,9 @@ class MainWindow(QMainWindow):
         self.project_preview_panel.video_dropped.connect(self.attach_project_video)
         self.project_preview_panel.choose_requested.connect(self.choose_project_video)
         self.project_preview_panel.export_requested.connect(self.export_visible_preview)
+        self.project_preview_panel.clear_video_requested.connect(self.clear_preview_group_video)
+        self.project_preview_panel.preview_video_changed.connect(self.update_clear_preview_group_video)
+        self.project_preview_panel.sampling_changed.connect(self.update_clear_preview_group_video)
         self.project_preview_panel.stop_requested.connect(self.stop_visible_preview)
         self.project_preview_panel.video_dropped.disconnect(self.attach_project_video)
         self.project_preview_panel.video_dropped.connect(self.add_preview_video)
@@ -6315,7 +6344,7 @@ class MainWindow(QMainWindow):
         panel.embedded_transport.layout().setContentsMargins(metric(3), 0, metric(3), metric(2))
         for action in (panel.play, panel.stop, self.local_video_log.copy_button):
             action.setFixedHeight(metric(28))
-        for action in (panel.choose, panel.export, panel.fullscreen, self.cast_preview.button,
+        for action in (panel.choose, panel.clear_video, panel.export, panel.fullscreen, self.cast_preview.button,
                        panel.embedded_play, panel.embedded_stop, panel.embedded_copy):
             action.setFixedSize(metric(28), metric(28))
             action.setIconSize(QSize(metric(17), metric(17)))
@@ -6793,6 +6822,50 @@ class MainWindow(QMainWindow):
         if not restored:self.project_preview_panel.set_project(name, str(meta.get("previewVideoPath", "")))
         self.project_files_panel.set_project(name, project_files)
 
+    def group_attachment_revision_matches(self, group, revision):
+        options = self.render_group_options.get(str(group), {})
+        return options.get('attachmentRevision', 0) == revision
+
+    def update_clear_preview_group_video(self, *_):
+        panel = self.project_preview_panel
+        options = self.render_group_options.get(str(self._active_render_group), {})
+        path = (options.get('clip') or {}).get('path')
+        panel.clear_video.setVisible(bool(
+            self.workspace_engine.startswith('minimax') and path and path == panel.pending_preview_path
+            and not panel._rendering and not self._preview_is_pinned()))
+
+    def clear_preview_group_video(self):
+        panel = self.project_preview_panel
+        self.update_clear_preview_group_video()
+        if panel.clear_video.isHidden():
+            return
+        group = str(self._active_render_group)
+        options = self.render_group_options[group]
+        options['clip'] = {}
+        options['skipNeighborFrames'] = True
+        options['attachmentRevision'] = options.get('attachmentRevision', 0) + 1
+        self.video_render_cache.pop(group, None)
+        key = self.video_preview_key()
+        self._video_preview_cache.pop(key, None)
+        self._video_block_frames.get(key, {}).pop(group, None)
+        self._local_result_video = None
+        meta = self.current_library_metadata()
+        if meta:
+            meta.setdefault('groupAttachments', {})[group] = {
+                'clip': {}, 'revision': options['attachmentRevision'], 'skipNeighborFrames': True}
+            meta['videoRenderCache'] = copy.deepcopy(self.video_render_cache)
+            self.persist_library_metadata(meta)
+        self.timeline_preview.cancel()
+        self.grouped_sequence.timeline_active = False
+        self.shot_sequence_panel.deactivate()
+        panel.set_project(self.current_project_name)
+        self.grouped_sequence.changed()
+        self.position_extension_boxes()
+        self.mark_dirty()
+        self.cache_current_workspace()
+        self.save_library_project(automatic=True, quiet=True)
+        self.statusBar().showMessage('Group video cleared. Neighbor references are skipped until a new video is attached.', 8000)
+
     def attach_group_video(self,source_path,group,workspace=None,expected_revision=None,*,imported_shots=None,after_attach=None):
         from .shot_sequence_widgets import import_shots
         target=workspace or (self.workspace_revision,self.current_project_id,self.project_type)
@@ -6822,6 +6895,7 @@ class MainWindow(QMainWindow):
             if revision!=expected_revision:return
             if latest is not None:
                 latest['clip']=clip;latest['attachmentRevision']=expected_revision
+                latest.pop('skipNeighborFrames', None)
                 if active and self.workspace_engine=='shot_sequence':
                     for existing in self.segments:
                         if existing.render_group==group:
@@ -13079,10 +13153,15 @@ class MainWindow(QMainWindow):
         self.combined_sources = copy.deepcopy(payload.get("combinedSources",[]))
         self.restore_video_extensions(payload)
         for group,entry in payload.get('library',{}).get('groupAttachments',{}).items():
-            if entry.get('clip',{}).get('path') and Path(entry['clip']['path']).is_file():
-                options=self.render_group_options.setdefault(str(group),{})
-                if entry.get('revision',0)>=options.get('attachmentRevision',0):
-                    options.update(clip=copy.deepcopy(entry['clip']),attachmentRevision=entry.get('revision',0))
+            clip = entry.get('clip', {})
+            if entry.get('skipNeighborFrames') or (clip.get('path') and Path(clip['path']).is_file()):
+                options = self.render_group_options.setdefault(str(group), {})
+                if entry.get('revision', 0) >= options.get('attachmentRevision', 0):
+                    options.update(clip=copy.deepcopy(clip), attachmentRevision=entry.get('revision', 0))
+                    if entry.get('skipNeighborFrames'):
+                        options['skipNeighborFrames'] = True
+                    else:
+                        options.pop('skipNeighborFrames', None)
         self.shot_sequence_settings = shot_settings(payload.get("shotSequence"))
         if payload.get("app") not in {"ltx-director-director", "ltx-prompt-director-python"}:
             raise ValueError("This is not an Prompt Director project file.")

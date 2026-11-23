@@ -4,6 +4,11 @@ from pathlib import Path
 from .blend_timing import FPS, blend_frames, blend_frame_halves, conditioning_edge_frames
 
 
+def borrows_neighbor_frames(options, previous, following):
+    return not any(options.get(str(group), {}).get('skipNeighborFrames')
+                   for group in (previous, following))
+
+
 def accepts_incoming_tail(segments):
     if not segments:
         return False
@@ -42,6 +47,8 @@ def outgoing_spec(owner, group, segments, variant=None):
     if position + 1 == len(groups):
         return None
     following, following_segments = groups[position + 1]
+    if not borrows_neighbor_frames(owner.render_group_options, group, following):
+        return None
     join = owner.extension_transition(following)
     if join.get('blend') == 'cut' or join.get('overlap', 0) <= 0:
         return None
@@ -83,6 +90,8 @@ def available_join_reference_counts(owner, following):
         return 0, 0
 
     previous, source_segments = groups[index - 1]
+    if not borrows_neighbor_frames(owner.render_group_options, previous, following):
+        return 0, 0
     destination_segments = groups[index][1]
     side = setting.get('side', 'source')
 

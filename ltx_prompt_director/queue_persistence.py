@@ -252,8 +252,13 @@ class QueueStore(QObject):
         def ready(result):
             if spec['type']=='video':
                 workspace=(owner.workspace_revision,job.project_id,spec.get('workspace_type',owner.project_type))
-                owner.attach_group_video(result['path'],int(job.render_group or 0),workspace,spec.get('attachment_revision',0))
-                if str(owner.current_project_id or '')==job.project_id:
+                group = int(job.render_group or 0)
+                revision = spec.get('attachment_revision', 0)
+                current_project = str(owner.current_project_id or '') == job.project_id
+                if current_project and not owner.group_attachment_revision_matches(group, revision):
+                    return
+                owner.attach_group_video(result['path'], group, workspace, revision)
+                if current_project:
                     owner.project_preview_panel.set_project(job.title,result['path'],preserve_frame=True)
             elif result:
                 # A restored artwork result remains accessible on its queue tile;
