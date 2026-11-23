@@ -3,8 +3,36 @@ import bisect
 import mmap
 import time
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, Signal, Qt
 from PySide6.QtGui import QImage, QPainter, QPixmap
+
+
+def nearest_latent_index(count, frame):
+    times = [index // 5 * 17 + (0, 1, 5, 9, 13)[index % 5] for index in range(count)]
+    high = min(count - 1, bisect.bisect_left(times, frame))
+    low = max(0, high - 1)
+    return low if abs(times[low] - frame) <= abs(times[high] - frame) else high
+
+
+def read_latent_preview_image(event, index=0):
+    """Read one sampling image without activating or seeking the live player."""
+    from PySide6.QtGui import QImageReader
+
+    if event.get('media') == 'image':
+        reader = QImageReader(event['path'])
+        size = reader.size()
+        if size.isValid():
+            size.scale(640, 360, Qt.AspectRatioMode.KeepAspectRatio)
+            reader.setScaledSize(size)
+        return reader.read()
+    width, height = int(event['width']), int(event['height'])
+    size = width * height * 3
+    with open(event['path'], 'rb') as source:
+        source.seek(index * size)
+        pixels = source.read(size)
+    if len(pixels) != size:
+        return QImage()
+    return QImage(pixels, width, height, width * 3, QImage.Format.Format_RGB888).copy()
 
 
 class LatentFramePlayer(QObject):

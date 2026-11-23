@@ -5,6 +5,7 @@ remuxing cached VP9 packets, with one continuous Opus stream from cached source 
 Reusable blocks live in the platform cache; the assembled player buffer lives in RAM.
 """
 from __future__ import annotations
+from bisect import bisect_right
 from collections import OrderedDict
 import copy
 from dataclasses import dataclass
@@ -65,6 +66,39 @@ class Plan:
     width: int
     height: int
     signature: tuple
+    starts: tuple
+    missing: frozenset
+
+    def part_index(self, frame):
+        return max(0, bisect_right(self.starts, frame) - 1)
+
+    def pending_frame(self, frame):
+        if not self.parts:
+            return False
+        part = self.parts[self.part_index(frame)]
+        entry = part.frames[min(len(part.frames) - 1, max(0, frame - part.start))]
+
+        def missing(entry):
+            if entry[0] == 'source':
+                return entry[1] in self.missing
+            return missing(entry[5]) or missing(entry[6])
+        return missing(entry)
+
+
+class PreviewPriority:
+    """Only the newest scrub target needs the next cache slot."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._frame = None
+
+    def request(self, frame):
+        with self._lock:
+            self._frame = frame
+
+    def take(self):
+        with self._lock:
+            frame, self._frame = self._frame, None
+            return frame
 
 
 def _shape(frame):
@@ -111,7 +145,9 @@ def make_plan(shots,options):
             if _shape(frames[i])!=shape:end=i;break
         block=tuple(frames[start:end]);key=_hash((width,height,block))
         parts.append(Part(start,block,key));start=end
-    return Plan(sources,parts,count,width,height,tuple((part.key,len(part.frames)) for part in parts))
+    return Plan(sources, parts, count, width, height, tuple((part.key, len(part.frames)) for part in parts),
+                tuple(part.start for part in parts),
+                frozenset(key for key, shot in sources.items() if source_identity(shot)[0] == 'placeholder'))
 
 
 def _encode(images,width,height,cancel):
@@ -190,7 +226,7 @@ class PreviewCache:
     def thumbnails(self,plan):
         return {key:(source['thumbs'],source.get('peaks',[])) for key in plan.sources if (source:=self.memory_get(('source',key))) is not None}
 
-    def _source(self,key,plan,cancel,notify=None):
+    def _source(self,key,plan,cancel,notify=None,checkpoint=None):
         cached=self.get(('source',key))
         if cached is not None:
             if 'peaks' not in cached or not cached['peaks']:
@@ -221,6 +257,8 @@ class PreviewCache:
                 memory=io.BytesIO()
                 thumb=Image.fromarray(batch[len(batch)//2]);thumb.thumbnail((120,72));thumb.save(memory,format='JPEG',quality=75)
                 thumbs.append(memory.getvalue());batch=[]
+                if checkpoint:
+                    checkpoint()
         if batch:
             identity=('source-block',key,len(blocks))
             encoded=self.get(identity)
@@ -229,7 +267,7 @@ class PreviewCache:
                 self.put(identity,encoded,len(encoded))
             blocks.append(encoded)
             memory=io.BytesIO();thumb=Image.fromarray(batch[len(batch)//2]);thumb.thumbnail((120,72));thumb.save(memory,format='JPEG',quality=75);thumbs.append(memory.getvalue())
-        pcm=_audio(info,cancel);peaks=audio_peaks(pcm)
+        pcm=_audio(info,cancel,checkpoint);peaks=audio_peaks(pcm)
         audio=zlib.compress(pcm.tobytes(),1)
         result=dict(blocks=blocks,audio=audio,thumbs=thumbs,peaks=peaks,frames=info['frames'])
         with self._lock:
@@ -242,14 +280,65 @@ class PreviewCache:
         if notify:notify(key,thumbs,peaks)
         return result
 
-    def build(self,plan,cancel=None,progress=None,region_ready=None,thumbnails=None,partial=None):
+    def build(self,plan,cancel=None,progress=None,region_ready=None,thumbnails=None,partial=None,
+              priority=None, focused=None):
         report=progress or (lambda *_:None)
-        local_sources=OrderedDict();videos=[];last_publish=0
+        local_sources = OrderedDict()
+        videos = []
+        priority_regions = {}
+        last_publish = 0
+        def service_priority():
+            if priority is None or (frame := priority.take()) is None:
+                return
+            _check(cancel)
+            index = plan.part_index(frame)
+            part = plan.parts[index]
+            if plan.pending_frame(frame):
+                return
+            data = self.get(('region', part.key))
+            if data is None:
+                blocks = {}
+                paths = {}
+
+                def direct(entry):
+                    if entry[0] == 'source':
+                        _, key, offset = entry
+                        block = offset // BLOCK
+                        if (key, block) not in blocks:
+                            shot = plan.sources[key]
+                            if key not in paths:
+                                paths[key] = materialize_source(shot)
+                            start = block * BLOCK
+                            count = min(BLOCK, max(1, round(shot.duration * FPS) - start))
+                            info = dict(path=paths[key], frames=count, trim_start=start)
+                            blocks[key, block] = list(_frames(info, plan.width, plan.height, cancel, seek=True))
+                        return blocks[key, block][offset % BLOCK]
+                    _, mode, side, numerator, denominator, left, right = entry
+                    return blend_frame(direct(left), direct(right), numerator / denominator, mode, side)
+
+                # Mixed parts can include an unavailable neighboring shot.
+                # Leave those for the normal placeholder path.
+                if any(plan.pending_frame(part.start + i) for i in range(len(part.frames))):
+                    return
+                data = _encode((direct(entry) for entry in part.frames), plan.width, plan.height, cancel)
+                self.put(('region', part.key), data, len(data))
+                self.stats['region_builds'] += 1
+            if index >= len(videos):
+                priority_regions[index] = data
+                if len(priority_regions) > 8:
+                    del priority_regions[next(iter(priority_regions))]
+            if region_ready:
+                region_ready(index)
+            if focused:
+                with av.open(io.BytesIO(data)) as media:
+                    frames = tuple(f.to_ndarray(format='rgb24').tobytes() for f in media.decode(video=0))
+                focused(part.start, plan.width, plan.height, frames)
+
         def source(key):
             if key not in local_sources:
                 # Keep only the sources needed by the current region; the LRU is
                 # bounded independently of the current assembled player buffer.
-                local_sources[key]=self._source(key,plan,cancel,thumbnails)
+                local_sources[key]=self._source(key,plan,cancel,thumbnails,service_priority)
                 while len(local_sources)>4:local_sources.popitem(last=False)
             local_sources.move_to_end(key)
             return local_sources[key]
@@ -269,7 +358,8 @@ class PreviewCache:
             report(0,'Updating cached sequence')
             for index,part in enumerate(plan.parts):
                 _check(cancel)
-                data=self.get(('region',part.key))
+                service_priority()
+                data = priority_regions.pop(index, None) or self.get(('region',part.key))
                 if data is None:
                     local_sources.clear()
                     first=part.frames[0]

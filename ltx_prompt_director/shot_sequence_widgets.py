@@ -5,13 +5,14 @@ import copy
 import hashlib
 import shutil
 import threading
+import time
 from pathlib import Path
 from importlib.resources import files
 from uuid import uuid4
 
 from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSize, QEvent
 from PySide6.QtMultimedia import QMediaPlayer
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,
                               QDoubleSpinBox,QSpinBox,QListWidget,QListWidgetItem,QAbstractItemView,
                               QDialog,QDialogButtonBox,QFormLayout,QMenu,QToolButton,QMessageBox,QProgressBar,QSizePolicy)
@@ -20,7 +21,8 @@ from .media import prepare_media, safe_media_filename, TIMELINE_VIDEO_SUFFIXES
 from .project_archive import materialize_source
 from .shot_sequence import MODES, settings, probe, render_sequence, shot_layout, independent_transitions, inherit_transitions
 from .shot_timeline import ShotTimeline
-from .shot_preview_cache import PreviewCache, make_plan, source_identity
+from .shot_preview_cache import PreviewCache, PreviewPriority, make_plan, source_identity
+from .local_latent_player import nearest_latent_index, read_latent_preview_image
 from .audio_scrub import AudioScrubber
 from .responsive_layout import ControlRow
 from .studio_ui import icon as timeline_icon
@@ -81,6 +83,7 @@ class RenderProgress(QObject):
     region=Signal(int)
     thumbnail=Signal(str,object,object)
     partial=Signal(object,int)
+    focused=Signal(int,int,int,object)
 
 
 class ShotSequencePanel(QWidget):
@@ -93,6 +96,14 @@ class ShotSequencePanel(QWidget):
         self._desired_playing=False;self._installing=False;self._available_frames=0;self._waiting_position=False
         self._seek_target = None
         self._staged_preview = None
+        self._priority = None
+        self._focused_frames = None
+        self._pending_overlay = None
+        self._latent_lookup_at = 0
+        self._latent_request = None
+        self._latent_target = None
+        self._latent_ready = None
+        self._latent_loading = False
         self._decoder_seek_timer = QTimer(self)
         self._decoder_seek_timer.setSingleShot(True)
         self._decoder_seek_timer.setInterval(25)
@@ -265,6 +276,10 @@ class ShotSequencePanel(QWidget):
                          'crf':self.crf.value(),'width':self.width.value(),'height':self.height.value()})
 
     def invalidate(self):
+        self._priority = None
+        self._focused_frames = None
+        self._pending_overlay = None
+        self._latent_request = self._latent_target = self._latent_ready = None
         self._audio_scrub.cancel()
         self._revision+=1
         self._build_timer.stop()
@@ -589,7 +604,11 @@ class ShotSequencePanel(QWidget):
                 self.install_preview(data, frames, immediate=True)
                 return
         if self._waiting_position:
+            if self._priority:
+                self._priority.request(round(self._pending_position * 24 / 1000))
             self.show_uncached_frame()
+        else:
+            self.update_pending_preview()
         if not self.preview._memory_preview:
             return
         if self._waiting_position:
@@ -616,18 +635,148 @@ class ShotSequencePanel(QWidget):
         else:
             self.preview.seek_to(self._pending_position)
 
+    def nearest_pending_latent(self, position):
+        candidates = []
+        project = str(self.owner.current_project_id or '')
+        spans = {str(shot.render_group): (clip['start'], clip['end'])
+                 for shot, clip in zip(self.sequence_shots, self.shots.clips)}
+        for job in self.owner.render_queue.jobs:
+            event = job.preview_event or {}
+            group = str(job.render_group)
+            if (str(job.project_id or '') != project or group not in spans or not event.get('path')
+                    or event.get('media') not in {'image', 'latent_frames'}):
+                continue
+            start, end = spans[group]
+            local_time = max(0, min(position, end) - start)
+            index = 0
+            if event['media'] == 'latent_frames':
+                count = int(event.get('latent_frames') or 0)
+                if not count:
+                    continue
+                index = nearest_latent_index(count, local_time * int(event.get('fps') or 24))
+            candidates.append((max(start - position, position - end, 0), event, index))
+        if not candidates:
+            for group, segments in self.owner.render_groups().items():
+                if str(group) not in spans:
+                    continue
+                start, end = spans[str(group)]
+                duration = sum(segment.duration for segment in segments)
+                if not duration:
+                    continue
+                cursor = start
+                for segment in segments:
+                    next_position = cursor + (end - start) * segment.duration / duration
+                    if segment.kind == 'image' and segment.preview_path:
+                        anchor = next_position if segment.role == 'end' else cursor
+                        candidates.append((abs(position - anchor),
+                                           {'media': 'image', 'path': segment.preview_path}, 0))
+                    cursor = next_position
+        if not candidates:
+            return None
+        _, event, index = min(reversed(candidates), key=lambda value: value[0])
+        return event, index
+
+    def update_pending_preview(self):
+        if not self.owns_preview or not self._plan or not self._plan.parts:
+            return
+        frame = min(self._plan.count - 1, max(0, round(self._pending_position * 24 / 1000)))
+        placeholder = self._plan.pending_frame(frame)
+        if not (self._waiting_position or placeholder):
+            self._latent_target = None
+            if self._pending_overlay is not None:
+                self._pending_overlay = None
+                self.preview._static_latent_active = False
+                self.preview._awaiting_render_frame = True
+                self.preview.latent_image.hide()
+                self.preview.empty.hide()
+                self.preview.video.show()
+                if self.preview.fullscreen_window.isVisible():
+                    self.preview.fullscreen_window.show_video()
+            return
+        if not placeholder and self._focused_frames:
+            start, width, height, frames = self._focused_frames
+            index = frame - start
+            if 0 <= index < len(frames):
+                if self._pending_overlay != ('ready', frame):
+                    image = QImage(frames[index], width, height, width * 3,
+                                   QImage.Format.Format_RGB888).copy()
+                    self.draw_pending_preview(image, ('ready', frame), pending=False)
+                return
+
+        position = self._pending_position / 1000
+        now = time.monotonic()
+        if now >= self._latent_lookup_at:
+            self._latent_lookup_at = now + .12
+            sample = self.nearest_pending_latent(position)
+            if sample:
+                event, index = sample
+                key = self._latent_target = (event['path'], index)
+                if self._latent_ready and self._latent_ready[0][0] != key[0]:
+                    self._latent_ready = None
+                if key != self._latent_request and not self._latent_loading:
+                    self._latent_request = key
+                    self._latent_loading = True
+                    revision = self._revision
+                    def ready(image):
+                        self._latent_loading = False
+                        if self._latent_request == key and (self._latent_target != key or image.isNull()):
+                            self._latent_request = None
+                        if revision == self._revision and self._latent_target == key and not image.isNull():
+                            self._latent_ready = key, image
+                            self.update_pending_preview()
+                    def failed(_message):
+                        self._latent_loading = False
+                    self.owner.start_disk_job(read_latent_preview_image, (event, index), ready, failed)
+            else:
+                self._latent_ready = None
+                self._latent_request = self._latent_target = None
+        if self._latent_ready:
+            key, image = self._latent_ready
+        else:
+            previews = [(max(clip['start'] - position, position - clip['end'], 0), index, clip['preview'])
+                        for index, clip in enumerate(self.shots.clips) if not clip['preview'].isNull()]
+            closest = min(previews, default=None)
+            key, image = (('thumbnail', closest[1]), closest[2].toImage()) if closest else (
+                'empty', self.preview.current_frame if self.preview._memory_preview else None)
+        token = ('pending', key)
+        if self._pending_overlay != token:
+            self.draw_pending_preview(image, token)
+
+    def draw_pending_preview(self, image, token, pending=True):
+        self._pending_overlay = token
+        panel = self.preview
+        panel._awaiting_render_frame = False
+        panel._static_latent_active = True
+        panel.video.hide()
+        panel.condition_text.hide()
+        if image is not None and not image.isNull():
+            image = image.scaled(640, 360, Qt.AspectRatioMode.KeepAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+            if pending:
+                painter = QPainter(image)
+                font = painter.font()
+                font.setPixelSize(16)
+                painter.setFont(font)
+                painter.fillRect(10, image.height() - 39, 95, 28, QColor(12, 20, 28, 225))
+                painter.setPen(QColor('#ffffff'))
+                painter.drawText(18, image.height() - 20, 'Pending…')
+                painter.end()
+            panel._latent_pixmap = QPixmap.fromImage(image)
+            panel.latent_image.show()
+            panel.latent_image.raise_()
+            panel.fit_latent_image()
+            panel.empty.hide()
+        else:
+            panel.latent_image.hide()
+            panel.empty.setText('Pending…')
+            panel.empty.show()
+        if panel.fullscreen_window.isVisible():
+            panel.fullscreen_window.show_still(image=image, text='Pending…' if pending else '')
+
     def show_uncached_frame(self):
-        self.preview._awaiting_render_frame = False
-        self.preview._static_latent_active = True
-        self.preview.video.hide()
-        self.preview.latent_image.hide()
-        self.preview.condition_text.hide()
-        self.preview.empty.setText('Caching preview…')
-        self.preview.empty.show()
-        if self.preview.fullscreen_window.isVisible():
-            self.preview.fullscreen_window.show_still(text=self.preview.empty.text())
+        self.update_pending_preview()
         audio = self.owner.audio_panel.transport
-        if self._desired_playing and not audio.timer.isActive():
+        if self._waiting_position and self._desired_playing and not audio.timer.isActive():
             audio.position = self._pending_position
             audio.play()
 
@@ -646,6 +795,7 @@ class ShotSequencePanel(QWidget):
         self._pending_position = milliseconds
         self._seek_target = milliseconds
         self.shots.set_playhead(milliseconds, follow=True)
+        self.update_pending_preview()
 
     def sequence_position_changed(self,milliseconds):
         if not self.owns_preview:return
@@ -656,6 +806,7 @@ class ShotSequencePanel(QWidget):
                     return
                 self._seek_target = None
             self._pending_position=milliseconds
+            self.update_pending_preview()
             self.shots.set_playhead(milliseconds,follow=self.playback_panel.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState)
             audio=self.owner.audio_panel.transport
             audio.position=milliseconds
@@ -737,6 +888,7 @@ class ShotSequencePanel(QWidget):
             self._staged_preview = (data, frames)
             return
         self._staged_preview = None
+        self._pending_overlay = None
         self._decoder_seek_timer.stop()
         self._audio_scrub.cancel()
         self._available_frames = frames
@@ -749,6 +901,7 @@ class ShotSequencePanel(QWidget):
                                       autoplay=self._desired_playing)
         self.playback_panel.export.setEnabled(not self._baking)
         self.playback_panel.set_export_bake(self.owner.workspace_engine == "shot_sequence")
+        self.update_pending_preview()
 
     def restore_full_clips(self):
         if not self.sequence_shots:return
@@ -812,6 +965,9 @@ class ShotSequencePanel(QWidget):
         plan=self._plan;revision=self._revision
         self._pending=False;self._worker_running=True
         cancel=threading.Event();self._cancel=cancel
+        priority = self._priority = PreviewPriority()
+        if self._waiting_position:
+            priority.request(round(self._pending_position * 24 / 1000))
         self.playback_panel.play.setEnabled(True)
         progress=RenderProgress(self)
         def cache_progress(value,stage):
@@ -828,9 +984,16 @@ class ShotSequencePanel(QWidget):
         progress.region.connect(region,Qt.ConnectionType.QueuedConnection)
         progress.thumbnail.connect(lambda key,images,peaks:self.install_thumbnails(plan,key,images,peaks) if revision==self._revision else None,Qt.ConnectionType.QueuedConnection)
         progress.partial.connect(lambda data,frames:self.install_preview(data,frames) if revision==self._revision else None,Qt.ConnectionType.QueuedConnection)
+        def install_focused(start, width, height, frames):
+            if revision == self._revision:
+                self._focused_frames = start, width, height, frames
+                self.update_pending_preview()
+        progress.focused.connect(install_focused, Qt.ConnectionType.QueuedConnection)
         def finish():
             progress.deleteLater();self._worker_running=False
-            if revision==self._revision:self._cancel=None;self.playback_panel.play.setEnabled(True)
+            if revision==self._revision:
+                self._cancel = self._priority = None
+                self.playback_panel.play.setEnabled(True)
             elif self._active and self._pending:self._build_timer.start()
         def ready(data):
             finish()
@@ -841,7 +1004,7 @@ class ShotSequencePanel(QWidget):
             finish()
             if revision!=self._revision:return
             self.playback_panel.empty.setText(message);self.playback_panel.play.setToolTip(message)
-        self.owner.start_disk_job(self.cache.build,(plan,cancel,progress.updated.emit,progress.region.emit,progress.thumbnail.emit,progress.partial.emit),ready,failed)
+        self.owner.start_disk_job(self.cache.build,(plan,cancel,progress.updated.emit,progress.region.emit,progress.thumbnail.emit,progress.partial.emit,priority,progress.focused.emit),ready,failed)
 
     def show_export_options(self):
         dialog = QDialog(self)

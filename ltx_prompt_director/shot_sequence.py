@@ -162,7 +162,7 @@ def blend_frame(source, destination, alpha, mode, side):
     return np.rint(np.clip(out,0,1)*255).astype(np.uint8)
 
 
-def _frames(clip, width, height, cancel):
+def _frames(clip, width, height, cancel, *, seek=False):
     if clip.get('placeholder'):
         from PIL import Image, ImageDraw
         image=Image.new('RGB',(width,height),(25,29,36));draw=ImageDraw.Draw(image)
@@ -179,11 +179,17 @@ def _frames(clip, width, height, cancel):
         if current is None:
             raise ValueError(f"No frames could be decoded from {clip['path']}.")
         origin = current.time or 0
+        trim_start = clip.get('trim_start', 0)
+        if seek and trim_start and stream.time_base:
+            container.seek(int((origin + trim_start / FPS) / stream.time_base),
+                           stream=stream, backward=True)
+            decoded = iter(container.decode(stream))
+            current = next(decoded, current)
         following = next(decoded, None)
         for index in range(clip['frames']):
             if cancel is not None and cancel.is_set():
                 raise RuntimeError('Shot sequence operation cancelled.')
-            while following is not None and (following.time or 0)-origin <= (index+clip.get('trim_start',0))/FPS:
+            while following is not None and (following.time or 0)-origin <= (index + trim_start) / FPS:
                 current, following = following, next(decoded,None)
             # Fit the common canvas without stretching the source aspect ratio.
             scale = min(width/current.width, height/current.height)
@@ -221,7 +227,7 @@ def _join(source, destination, amount, mode, side):
     yield from destination
 
 
-def _audio(clip, cancel):
+def _audio(clip, cancel, checkpoint=None):
     result = np.zeros((2, round(clip['frames']*RATE/FPS)), dtype=np.float32)
     if not clip['audio']:
         return result
@@ -240,6 +246,8 @@ def _audio(clip, cancel):
         for frame in container.decode(container.streams.audio[0]):
             if cancel is not None and cancel.is_set():raise RuntimeError('Shot sequence operation cancelled.')
             for converted in resampler.resample(frame):place(converted)
+            if checkpoint:
+                checkpoint()
         for converted in resampler.resample(None):place(converted)
     return result
 
