@@ -119,11 +119,9 @@ def recommended_writer(vram_gb):
 def validate_profile(profile, kind):
     from .local_lora import active_loras
     if kind in ('image', 'video'): active_loras(profile, kind, validate=True)
-    fields = {'video': ('video_model', 'video_encoder', 'video_vae', 'video_assets'),
+    fields = {'video': ('video_model', 'video_encoder', 'video_vae', 'audio_vae', 'video_assets'),
               'image': ('image_model', 'image_encoder', 'image_vae', 'image_assets'),
               'text': ('llm_model',)}[kind]
-    if kind == 'video' and profile.get('video_variant') != 'fl2va':
-        fields += ('audio_vae',)
     missing = [key.replace('_', ' ') for key in fields if not profile.get(key) or not Path(profile[key]).expanduser().exists()]
     if missing: raise ValueError('Configure ' + ', '.join(missing) + ' in Local models first.')
     if kind == 'image':

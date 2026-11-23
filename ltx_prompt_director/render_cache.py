@@ -62,8 +62,6 @@ def block_signature(request,segments,previous_token=''):
         if selected.get(key):media.append([selected[key],file_identity(selected[key])])
     value=dict(request={key:value for key,value in request.items() if key not in {'profile','references','conditioning'}},
                profile=selected,references=references,conditioning=conditioning,segments=records,media=media,previous=previous_token)
-    if request.get('kind') == 'video' and profile.get('video_variant') == 'fl2va':
-        value['video_only_keyframes'] = True
     def canonical(item):
         if isinstance(item,float) and item.is_integer():return int(item)
         if isinstance(item,dict):return {key:canonical(value) for key,value in item.items()}

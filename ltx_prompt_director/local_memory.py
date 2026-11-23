@@ -62,7 +62,15 @@ def prepare(pipe,request):
     if pressured(state,reserve):
         gc.collect();sys.modules['torch'].cuda.empty_cache()
         offload(pipe,all_models=True)
-    ceiling=max(0,state['total']/_GIB-reserve)
+    capacity = state['total']
+    conditions = request.get('conditioning', [])
+    if (request.get('profile', {}).get('video_variant') == 'fl2va'
+            and any(ref.get('boundary') == 'incoming' and ref.get('kind') == 'video' for ref in conditions)
+            and any(ref.get('kind') == 'image' and ref.get('role') == 'end' for ref in conditions)):
+        # This packed Keyframes workload can run close to the device limit.
+        # Account for VRAM held by the desktop and other processes.
+        capacity = min(capacity, state['free'] + state['reserved'])
+    ceiling=max(0,capacity/_GIB-reserve)
     configured=float(request.get('profile',{}).get('vram_gb',0) or 0)
     if configured>0:ceiling=min(ceiling,configured)
     for module in pipe.modules():

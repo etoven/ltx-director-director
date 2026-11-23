@@ -275,11 +275,9 @@ def _load_video_pipeline(request):
     from .local_memory import allowance
     reserve=allowance(request)
     limit=max(0,torch.cuda.mem_get_info()[1]/2**30-reserve) if device=='cuda' else None
-    model_keys = ['video_model', 'video_encoder', 'video_vae']
-    if profile.get('video_variant') != 'fl2va':
-        model_keys.append('audio_vae')
     pipe = MiniMaxH3Pipeline.from_pretrained(torch_dtype=dtype, device=device,
-        model_configs=[ModelConfig(path=profile[key], **config) for key in model_keys],
+        model_configs=[ModelConfig(path=profile[k], **config)
+                       for k in ('video_model', 'video_encoder', 'video_vae', 'audio_vae')],
         processor_config=ModelConfig(path=profile['video_assets']), vram_limit=limit)
     from .local_lora import load_video_loras, generation_prompt
     load_video_loras(pipe, profile, progress)
@@ -302,8 +300,6 @@ def video_generation(request):
     refs = render_conditioning_inputs(conditioning, request.get('references', []), variant)
     # Timeline inputs are generated-region conditions; panel inputs are references.
     condition_count=len(conditioning) if variant=='ref2va' else len(refs)
-    keyframes = variant == 'fl2va'
-    rendering_label = 'Rendering video' if keyframes else 'Rendering video and audio'
     for number,ref in enumerate(refs,1):
         embedded=ref.get('kind','image')=='image' and str(ref.get('image','')).startswith('data:image/')
         if ref.get('path') and not Path(ref['path']).is_file() and not embedded:
@@ -320,13 +316,11 @@ def video_generation(request):
     profile=request['profile'];validate_profile(profile,'video');dtype=torch.bfloat16
     with job_scope(model(request,lambda:_load_video_pipeline(request)),request) as pipe:
         pipe.scheduler=copy.deepcopy(pipe.scheduler)
-        if not keyframes:
-            pipe.scheduler_audio=copy.deepcopy(pipe.scheduler_audio)
+        pipe.scheduler_audio=copy.deepcopy(pipe.scheduler_audio)
         if profile.get('video_sampler', 'res_multistep') == 'res_multistep':
             from .local_h3_sampling import H3ResMultistepScheduler
             pipe.scheduler = H3ResMultistepScheduler()
-            if not keyframes:
-                pipe.scheduler_audio = H3ResMultistepScheduler(audio=True)
+            pipe.scheduler_audio = H3ResMultistepScheduler(audio=True)
             progress('Sampler: RES multistep · simple schedule · guidance 1')
         current_step = [0]
         def denoiser_progress(number, total):
@@ -334,7 +328,7 @@ def video_generation(request):
             steps = int(request.get('steps', profile.get('video_steps', 20)))
             fraction = current_step[0] + (number - 1) / total
             eta = (time.monotonic() - started[0]) / fraction * max(0, steps - fraction) if fraction >= 1 and started[0] else None
-            progress(f'{rendering_label} · step {current_step[0] + 1}/{steps} · network layer {number}/{total}',
+            progress(f'Rendering video and audio · step {current_step[0] + 1}/{steps} · network layer {number}/{total}',
                      fraction / steps * 94, eta)
         for index, block in enumerate(pipe.dit.blocks):
             block.register_forward_pre_hook(lambda module, inputs, number=index + 1, total=len(pipe.dit.blocks):
@@ -351,8 +345,7 @@ def video_generation(request):
                 return method(*args, **kwargs)
             return decode
         pipe.video_vae.decode_video = trace_decode(pipe.video_vae.decode_video, 'Decoding video latents…', 95)
-        if not keyframes:
-            pipe.audio_vae.decode_audio = trace_decode(pipe.audio_vae.decode_audio, 'Decoding audio latents…', 96)
+        pipe.audio_vae.decode_audio = trace_decode(pipe.audio_vae.decode_audio, 'Decoding audio latents…', 96)
         run_unit = pipe.unit_runner
         def unit_runner(unit, *args, **kwargs):
             from .local_memory import snapshot
@@ -427,12 +420,12 @@ def video_generation(request):
                 from .local_memory import sampling_boundary
                 sampling_boundary(pipe)
                 current_step[0] = index
-                progress(f'{rendering_label} · step {index + 1}/{total}', index / total * 94)
+                progress(f'Rendering video and audio · step {index + 1}/{total}', index / total * 94)
                 yield value
                 done = index + 1
                 completed_steps[0] = done
                 eta = (time.monotonic() - started[0]) / done * max(0, total - done)
-                progress(rendering_label, done / total * 94, eta)
+                progress('Rendering video and audio', done / total * 94, eta)
                 diagnostic_end = diagnostic_steps and done >= diagnostic_steps
                 if last_video[0] is not None: preview.finish_step(last_video[0], done)
                 if diagnostic_end:
@@ -451,17 +444,13 @@ def video_generation(request):
             args['references'] = references
             from .local_conditioning import install_ref2va_conditioning
             install_ref2va_conditioning(pipe,video_conditions,emit,image_conditions=image_conditions,audio_conditions=audio_conditions)
+        else:
+            from .local_conditioning import install_fl2va_video_conditioning
+            install_fl2va_video_conditioning(pipe, video_conditions, emit, image_conditions=image_conditions)
         from .local_memory import snapshot,observe
         initial=snapshot('conditioning and sampling')
-        if keyframes:
-            from .local_h3_keyframes import generate_keyframes
-            video = generate_keyframes(pipe, prompt=args['prompt'], height=args['height'], width=args['width'],
-                                       num_frames=count, steps=steps, seed=seed, iterate=iterate,
-                                       images=image_conditions, clips=video_conditions, emit=emit)
-            audio = None
-        else:
-            video, audio = pipe(**args)
-        observe(request, 'video decoded' if keyframes else 'video/audio decoded', initial['allocated'] if initial else 0)
+        video, audio = pipe(**args)
+        observe(request,'video/audio decoded',initial['allocated'] if initial else 0)
         progress('Encoding finished video…', 97)
         path = root / 'video.mp4'
         write_video_audio(video=video, audio=audio, output_path=str(path), fps=24, audio_sample_rate=32000)

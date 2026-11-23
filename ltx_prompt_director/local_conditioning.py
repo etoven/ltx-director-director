@@ -72,34 +72,12 @@ def render_conditioning_inputs(conditioning, references, variant):
             for ref in conditioning if ref.get('kind', 'image') in ('image', 'video')]
 
 
-def encode_fl2va_clip(pipe, builder, segment, frames, seed, rand_device, emit):
-    """Encode the existing visual blend window on H3's temporal grid."""
-    import torch
-    from diffsynth.pipelines.minimax_h3_audio_video import patchify_video
-
-    padded = pad_video_conditioning_frames(frames)
-    tensor = pipe.preprocess_video(padded, torch_dtype=torch.float32, min_value=0, device=pipe.device)
-    latents = pipe.video_vae.encode_video(tensor, dtype=pipe.torch_dtype,
-                                          tiled=True, tile_size=128, tile_overlap=64)
-    latents = latents.to(device=pipe.device, dtype=pipe.torch_dtype)
-    rows = patchify_video(latents)
-    if pipe.imgvid_cond_noise_aug != 1.0:
-        noise = pipe.generate_noise(latents.shape, seed, rand_device, pipe.torch_dtype)
-        amount = pipe.imgvid_cond_noise_aug
-        rows = amount * rows + (1.0 - amount) * patchify_video(noise)
-    times = builder._video_t_grid(int(latents.shape[2]), 0)
-    times.clamp_(max=(len(frames)-1)*builder._FRAME_RESCALE)
-    times += float(segment.get('timeline_time', 0)) * 24 * builder._FRAME_RESCALE
-    emit('log', message=f"FL2VA video conditioning: {segment.get('name', 'video')} · "
-         f"{len(frames)} frames at {segment.get('timeline_time', 0):g}s")
-    return rows, times.tolist()
-
-
 def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
     """Encode timed video segments into FL2VA's existing visual condition lane."""
     if not clips and not image_conditions:
         return
     import torch
+    from diffsynth.pipelines.minimax_h3_audio_video import patchify_video
 
     encoder = next(unit for unit in pipe.units if type(unit).__name__ == 'MiniMaxH3Unit_KeyframeEncoder')
     builder = next(unit for unit in pipe.units if type(unit).__name__ == 'MiniMaxH3Unit_PackedSequenceBuilder')
@@ -125,10 +103,24 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
                  f"{time if time is not None else segment.get('role', 'start')}s")
         pipe.load_models_to_device(encoder.onload_model_names)
         for segment, frames in clips:
-            rows, times = encode_fl2va_clip(pipe, builder, segment, frames, seed, rand_device, emit)
+            padded = pad_video_conditioning_frames(frames)
+            tensor = pipe.preprocess_video(padded, torch_dtype=torch.float32, min_value=0, device=pipe.device)
+            latents = pipe.video_vae.encode_video(tensor, dtype=pipe.torch_dtype,
+                                                  tiled=True, tile_size=128, tile_overlap=64)
+            latents = latents.to(device=pipe.device, dtype=pipe.torch_dtype)
+            rows = patchify_video(latents)
+            if pipe.imgvid_cond_noise_aug != 1.0:
+                noise = pipe.generate_noise(latents.shape, seed, rand_device, pipe.torch_dtype)
+                amount = pipe.imgvid_cond_noise_aug
+                rows = amount * rows + (1.0 - amount) * patchify_video(noise)
             anchors.append(rows)
-            condition_times.extend(times)
+            times = builder._video_t_grid(int(latents.shape[2]), 0)
+            times.clamp_(max=(len(frames)-1)*builder._FRAME_RESCALE)
+            times += float(segment.get('timeline_time', 0)) * 24 * builder._FRAME_RESCALE
+            condition_times.extend(times.tolist())
             indices.extend([0] * len(times))
+            emit('log', message=f"FL2VA video conditioning: {segment.get('name', 'video')} · "
+                 f"{len(frames)} frames at {segment.get('timeline_time', 0):g}s")
         result['keyframe_cond_anchor'] = torch.cat(anchors, dim=0).contiguous()
         result['keyframe_indices'] = indices
         return result
