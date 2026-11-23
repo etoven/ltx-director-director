@@ -5124,13 +5124,13 @@ class MainWindow(QMainWindow):
         panel = self.project_preview_panel
         row = QHBoxLayout()
         self.local_video_generate = QPushButton("✦ Generate locally")
-        self.local_video_generate.setToolTip("Render unified output with the Reference panel and local video settings.")
-        self.local_video_generate.clicked.connect(self.generate_local_video)
+        self.local_video_generate.setToolTip("Queue a video render with the current prompt and settings. You can queue another take during rendering.")
+        self.local_video_generate.clicked.connect(lambda: self.generate_local_video(force_render=True))
         self.local_video_cancel_button = QPushButton("Cancel generation")
         self.local_video_cancel_button.clicked.connect(self.cancel_queued_video)
         self.local_video_cancel_button.hide()
         self.render_scope=QComboBox();self.render_scope.setObjectName('videoRenderScope');self.render_scope.addItem('All groups',None)
-        self.render_scope.setToolTip('Render all groups, a chosen group, or only groups missing an attached video. Already queued groups are skipped.')
+        self.render_scope.setToolTip('Render all groups, a chosen group, or only groups without an attached or queued video.')
         row.addWidget(self.local_video_generate);row.addWidget(self.render_scope); row.addWidget(self.local_video_cancel_button)
         panel.layout().insertLayout(1, row)
         self.local_video_pill = ProgressPill(panel, anchor=lambda: panel.empty if panel.video.isHidden() else panel.video)
@@ -5247,7 +5247,7 @@ class MainWindow(QMainWindow):
             self.render_scope.setCurrentIndex(self.render_scope.findData('__missing_group_videos__'))
             self.render_queue.set_paused(was_paused)
 
-    def generate_group_video_batch(self):
+    def generate_group_video_batch(self, *, force_render=False):
         """Queue generated groups while retaining full-length source-only clips."""
         self.store_render_group()
         candidates=[]
@@ -5272,7 +5272,7 @@ class MainWindow(QMainWindow):
             for group in candidates:
                 self.render_scope.setCurrentIndex(self.render_scope.findData(group))
                 count=len(self.render_queue.jobs)
-                self.generate_local_video()
+                self.generate_local_video(force_render=force_render)
                 if len(self.render_queue.jobs)==count:break
             created=[job for job in self.render_queue.jobs if job.id not in before]
             if len(created)>1:
@@ -5286,9 +5286,9 @@ class MainWindow(QMainWindow):
             self.render_scope.setCurrentIndex(self.render_scope.findData(None))
             self.render_queue.set_paused(was_paused)
 
-    def generate_local_video(self):
+    def generate_local_video(self, *, force_render=False):
         if self.render_scope.currentData() is None and len(self.render_groups())>1:
-            self.generate_group_video_batch();return
+            self.generate_group_video_batch(force_render=force_render);return
         if self.render_scope.currentData()=='__missing_group_videos__':
             self.generate_missing_group_videos();return
         if not self.current_project_id:
@@ -5384,12 +5384,6 @@ class MainWindow(QMainWindow):
         generation = self._video_generation_counts.get(preview_key,0)+1
         self._video_generation_counts[preview_key] = generation
         previous_preview = getattr(self.project_preview_panel, "pending_preview_path", "")
-        self.local_video_log.clear()
-        self.project_preview_panel._generation_autoplay = True
-        self._local_video_busy = True; self._local_video_cancel.clear()
-        self.local_video_generate.setEnabled(True); self.local_video_cancel_button.show()
-        self.project_preview_dock.show()
-        self.statusBar().showMessage("Local video generation started")
         def current(): return self.resolve_video_key(preview_key)==self.video_preview_key()
         def event(value):
             if value.get('kind')=='preview':
@@ -5489,7 +5483,8 @@ class MainWindow(QMainWindow):
                 progress=event,cancel=video_cancel,started=started,cancelled=cancelled,
                 workspace_key=preview_key,generation_number=generation,render_group=grouped_segments[0][0],
                 dependencies=(continuation_job.id,) if continuation_job is not None else (),
-                replay_factory=lambda cancel,mapping:lambda:operation(cancel),portable=portable)
+                replay_factory=lambda cancel,mapping:lambda:operation(cancel),force_render=force_render,portable=portable)
+            self.statusBar().showMessage(f'Video generation {generation} queued.', 5000)
             return
         from .video_extensions import blend_blocks, add_block_thumbnails
         from .local_generation import LOCAL_PROGRESS
@@ -5555,7 +5550,8 @@ class MainWindow(QMainWindow):
                     dependencies=(previous.id,) if previous else (), intermediate=True,
                     workspace_key=preview_key,generation_number=generation,render_group=grouped_segments[index][0],
                     replay_factory=lambda cancel,mapping,render=render_block,parent=previous:lambda:render(
-                        block_cancel=cancel,previous=mapping.get(parent.id,parent) if parent is not None else None),portable=portable)
+                        block_cancel=cancel,previous=mapping.get(parent.id,parent) if parent is not None else None),
+                    force_render=force_render,portable=portable)
                 blocks.append(job)
         finally:
             self.render_queue.set_paused(was_paused)
@@ -5671,6 +5667,8 @@ class MainWindow(QMainWindow):
         return state.get('segments',[]) if state.get('projectType')==workspace[2] else []
 
     def start_render_job(self,operation,args,finished,failed,*,title,source,model,kind='Image',details='',progress=None,cancel=None,started=None,cancelled=None,project_id=None,**queue_options):
+        keep_preview = (kind == 'Video' and not self.project_preview_dock.visibleRegion().isEmpty()
+                        and self.render_queue_dock in self.tabifiedDockWidgets(self.project_preview_dock))
         destination=self.network_render.target if hasattr(self,'network_render') and source=='local' and kind in {'Video','Image'} else None
         if destination:
             source='network';queue_options['remote_target']=copy.deepcopy(destination)
@@ -5678,7 +5676,8 @@ class MainWindow(QMainWindow):
             project_id=self.current_project_id if project_id is None else project_id,
             source=source,model=model,kind=kind,details=details,progress=progress,cancel=cancel,
             started=started,cancelled=cancelled,**queue_options)
-        self.render_queue_dock.show();self.render_queue_dock.raise_()
+        if not keep_preview:
+            self.render_queue_dock.show();self.render_queue_dock.raise_()
         return job
 
     def open_selected_render_preview(self):
