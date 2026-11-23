@@ -1488,7 +1488,6 @@ class ProjectPreviewPanel(QWidget):
         self.set_playing_controls(False)
 
     def show_conditioning_text(self,name,text):
-        self.clear_video.hide()
         self.release_memory_video();self._source_generation+=1
         self._memory_preview = False
         self._initial_media_pending=False;self._static_latent_active=True
@@ -1509,7 +1508,6 @@ class ProjectPreviewPanel(QWidget):
         self.update_embedded_transport_visibility()
 
     def show_static_image(self,name,image):
-        self.clear_video.hide()
         self.release_memory_video();self._source_generation+=1
         self._memory_preview=False;self._initial_media_pending=False;self._static_latent_active=True
         self._awaiting_render_frame = False
@@ -1808,7 +1806,6 @@ class ProjectPreviewPanel(QWidget):
         self.fullscreen.setEnabled(False)
 
     def clear_project(self, *, preserve_frame=False) -> None:
-        self.clear_video.hide()
         self.pending_preview_path = ''
         if preserve_frame:
             self.hold_render_frame()
@@ -5745,6 +5742,7 @@ class MainWindow(QMainWindow):
                 self.refresh_selected_render_preview()
             elif not getattr(self, '_editing_preview', False):
                 self.project_preview_panel.set_rendering(rendering)
+            self.update_clear_preview_group_video()
         if hasattr(self,'project_list'):self.project_list.viewport().update()
 
     def cancel_queued_video(self):
@@ -6840,11 +6838,15 @@ class MainWindow(QMainWindow):
 
     def update_clear_preview_group_video(self, *_):
         panel = self.project_preview_panel
-        options = self.render_group_options.get(str(self._active_render_group), {})
-        path = (options.get('clip') or {}).get('path')
-        panel.clear_video.setVisible(bool(
-            self.workspace_engine.startswith('minimax') and path and path == panel.pending_preview_path
-            and not panel._rendering and not self._preview_is_pinned()))
+        group = self._active_render_group
+        options = self.render_group_options.get(str(group), {})
+        has_attachment = self.workspace_engine.startswith('minimax') and bool((options.get('clip') or {}).get('path'))
+        panel.clear_video.setVisible(has_attachment)
+        if has_attachment:
+            number = next((index for index, key in enumerate(self.render_groups(), 1) if key == group), group + 1)
+            panel.clear_video.setToolTip(
+                f'Clear the stored video for Group {number} and skip borrowed boundary frames. '
+                'Keep authored images and let any running take finish.')
 
     def clear_preview_group_video(self):
         panel = self.project_preview_panel
@@ -6853,12 +6855,15 @@ class MainWindow(QMainWindow):
             return
         group = str(self._active_render_group)
         options = self.render_group_options[group]
+        showing_attachment = (not panel._rendering and not self._preview_is_pinned()
+                              and panel.pending_preview_path == options['clip']['path'])
         options['clip'] = {}
         options['skipNeighborFrames'] = True
         options['attachmentRevision'] = options.get('attachmentRevision', 0) + 1
         self.video_render_cache.pop(group, None)
         key = self.video_preview_key()
-        self._video_preview_cache.pop(key, None)
+        if self._video_preview_cache.get(key, {}).get('kind') != 'preview':
+            self._video_preview_cache.pop(key, None)
         self._video_block_frames.get(key, {}).pop(group, None)
         self._local_result_video = None
         meta = self.current_library_metadata()
@@ -6867,10 +6872,12 @@ class MainWindow(QMainWindow):
                 'clip': {}, 'revision': options['attachmentRevision'], 'skipNeighborFrames': True}
             meta['videoRenderCache'] = copy.deepcopy(self.video_render_cache)
             self.persist_library_metadata(meta)
-        self.timeline_preview.cancel()
-        self.grouped_sequence.timeline_active = False
-        self.shot_sequence_panel.deactivate()
-        panel.set_project(self.current_project_name)
+        if showing_attachment:
+            self.timeline_preview.cancel()
+            self.grouped_sequence.timeline_active = False
+            self.shot_sequence_panel.deactivate()
+            panel.set_project(self.current_project_name)
+        self.update_clear_preview_group_video()
         self.grouped_sequence.changed()
         self.position_extension_boxes()
         self.mark_dirty()
