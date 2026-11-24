@@ -48,7 +48,8 @@ from .artwork_tools import IMAGE_MODEL_CHOICES, available_artwork_tools, render_
 from .cache_maintenance import cover_path, mark_ready, needs_refresh, warm_metadata
 from .ai import AIResponseFormatError, GEMINI_MODELS, build_minimax_h3_prompt, build_minimax_h3_reference_prompt, build_prompts, minimax_h3_cache_key, provider_error_message, WORKSPACE_INSTRUCTIONS, refine_minimax_text_prompt, refine_minimax_h3_prompt, refine_minimax_h3_reference_prompt, refine_segment_prompt, generate_segment_prompt, refine_global_prompt, generate_global_direction, refine_sequence_prompts, refine_timing, retryable_connection_error
 from .media import APP_CACHE, MEDIA_SUFFIXES, TIMELINE_VIDEO_SUFFIXES, comfy_input_references, copy_media_for_export, data_url, extract_audio_for_export, media_mime_from_header, media_suffix, prepare_media, safe_media_filename, store_project_media, thumbnail_for_image, unique_media_filename, video_source_dimensions, write_data_url
-from .project_archive import clear_archived_source, localize_project_media, materialize_source, project_thumbnail_data, read_project, save_project_archive, source_dimensions
+from .project_archive import clear_archived_source, localize_project_media, materialize_source, project_audio_clips, project_segments, project_thumbnail_data, read_project, save_project_archive, source_dimensions
+from .project_transfer import COLLECTION_SEPARATOR, export_library_archive, import_library_archives
 from .minimax_reference import WORKFLOW_NAMES, detect_workflow, reference_inventory, reference_slots
 from .minimax_reference_widgets import MiniMaxReferenceSlot
 from .generic_ai import build_generic_prompt, refine_generic_prompt, build_generic_segments, refine_generic_segment
@@ -72,7 +73,7 @@ from .prompt_tags import prompt_content, consume_global_refinements, install_pro
 from .quick_fixes import QuickFixEditor, load_presets, preset_groups
 from .effects_library import MIME as EFFECT_MIME, load_effects, refinement
 from .effects_widgets import EffectsPanel
-from .file_dialogs import choose_media_files, choose_document_open, choose_document_save, choose_directory
+from .file_dialogs import choose_files, choose_media_files, choose_document_open, choose_document_save, choose_directory
 from .local_generation import LOCAL_PROGRESS, LOCAL_CANCEL, load_profile, save_profile, run_request, validate_profile
 from .local_widgets import LocalModelsPanel, ImageGenerationPanel, ProgressPill, GenerationLog
 from .inline_cues import PromptTextEdit
@@ -86,9 +87,6 @@ from .audio_tracks import audio_export_records
 FPS = 24
 MIN_DURATION = 0.01
 PROJECT_CARD_COLOR_ROLE = int(Qt.ItemDataRole.UserRole) + 1
-
-
-COLLECTION_SEPARATOR = " › "
 
 
 def project_library_path() -> Path:
@@ -438,60 +436,6 @@ def _read_duplicate_name(path: Path) -> list[dict]:
         return [value] if isinstance(value, dict) else []
     except (OSError, ValueError, TypeError):
         return []
-
-
-def project_segments(payload, cache_key):
-    loaded = []
-    for index, original in enumerate(payload.get("frames", [])):
-        raw = dict(original)
-        is_text = raw.get("kind") == "text"
-        preview_path = APP_CACHE / f"project-{cache_key}-{index}.jpg"
-        if raw.get("_recoveredMediaPath"):
-            media_path = Path(raw["_recoveredMediaPath"])
-            preview_path = Path(raw["_archivePreviewPath"])
-        elif raw.get("_archivePath"):
-            preview_path = Path(raw["_archivePreviewPath"])
-            media_path = Path(raw["_archiveMediaPath"])
-        else:
-            if raw.get("previewData"):
-                write_data_url(raw["previewData"], preview_path)
-            media_path = "" if is_text else preview_path
-        if not raw.get("_archivePath") and raw.get("sourceData"):
-            original_suffix = Path(raw.get("name", "")).suffix.lower()
-            header = base64.b64decode(raw["sourceData"].split(",", 1)[1][:5464])
-            suffix = MEDIA_SUFFIXES.get(media_mime_from_header(header, original_suffix),
-                                        ".webm" if raw.get("kind") == "video" else ".png")
-            media_path = APP_CACHE / f"project-source-{cache_key}-{index}{suffix}"
-            write_data_url(raw["sourceData"], media_path)
-        if not raw.get("_archivePath") and not is_text and preview_path.is_file():
-            preview_path = Path(thumbnail_for_image(str(preview_path)))
-        raw.update({"preview_path": "" if is_text else str(preview_path), "media_path": str(media_path)})
-        if not is_text:
-            fallback = ".webm" if raw.get("kind") == "video" else ".png"
-            suffix = (raw.get("_archiveSourceSuffix", fallback) if raw.get("_archivePath") else
-                      media_suffix(media_path, fallback) if Path(media_path).is_file() else fallback)
-            raw["name"] = safe_media_filename(raw.get("name", ""), f"Segment_{index + 1:02d}", suffix=suffix)
-        for key in ("previewData", "sourceData"):
-            raw.pop(key, None)
-        segment = Segment.from_dict(raw)
-        if raw.get("_archivePath"):
-            segment._archive_source = (raw["_archivePath"], raw["archiveSource"])
-            segment._source_suffix = raw.get("_archiveSourceSuffix", "")
-            segment._media_digest = raw.get("mediaDigest", "")
-            segment._source_size = raw.get("sourceSize")
-        loaded.append(segment)
-    return loaded
-
-
-def project_audio_clips(audio, cache_key):
-    audio_clips = copy.deepcopy(audio.get('clips', []))
-    for index, clip in enumerate(audio_clips):
-        if clip.get('sourceData'):
-            suffix = MEDIA_SUFFIXES.get(clip["sourceData"].split(";", 1)[0].removeprefix("data:"), Path(clip["name"]).suffix)
-            destination = APP_CACHE / f"audio-{cache_key}-{index}{suffix}"
-            write_data_url(clip.pop('sourceData'), destination)
-            clip['media_path'] = str(destination)
-    return audio_clips
 
 
 def read_project_groups(paths, directory=None):
@@ -7307,7 +7251,15 @@ class MainWindow(QMainWindow):
 
     def project_library_menu(self, point) -> None:
         item = self.project_list.itemAt(point)
+        self._project_open_timer.stop()
+        self._pending_project_id = None
+        menu = QMenu(self.project_list)
+        position = self.project_list.viewport().mapToGlobal(point)
         if not item:
+            menu.addAction("Import Projects…", self.import_project_library_archive)
+            menu.addAction("Import Timeline JSON…", self.import_ltx)
+            menu.exec(position)
+            menu.deleteLater()
             return
         anchor = self.project_list.currentItem()
         if not item.isSelected():
@@ -7315,9 +7267,7 @@ class MainWindow(QMainWindow):
             anchor = item
         else:
             self.project_list.setCurrentItem(item, QItemSelectionModel.SelectionFlag.NoUpdate)
-        self._project_open_timer.stop();self._pending_project_id=None
         meta = item.data(Qt.ItemDataRole.UserRole) or {}
-        menu = QMenu(self)
         take_action = None
         selected_projects = self.selected_projects_in_order()
         if meta.get('kind') == 'project':
@@ -7376,15 +7326,76 @@ class MainWindow(QMainWindow):
             "Restore from archive" if all_archived else "Archive project"
         )
         archive.triggered.connect(self.toggle_archive_selected)
-        if is_collection:
-            menu.exec(self.project_list.viewport().mapToGlobal(point))
-            return
         menu.addSeparator()
-        menu.addAction("Open project", self.open_library_project)
-        menu.addAction("Duplicate project", self.duplicate_library_project)
-        menu.addAction("Edit project details", self.edit_library_project)
-        menu.addAction("Delete project", self.delete_library_project)
-        menu.exec(self.project_list.viewport().mapToGlobal(point))
+        if not is_collection:
+            menu.addAction("Open project", self.open_library_project)
+            menu.addAction("Duplicate project", self.duplicate_library_project)
+            menu.addAction("Edit project details", self.edit_library_project)
+        menu.addAction("Export Collection" if is_collection else "Export Project",
+                       lambda: self.export_project_library_archive(meta))
+        if not is_collection and len(selected_projects) > 1:
+            menu.addAction("Export Selected Projects", lambda: self.export_project_library_archive({
+                "kind": "selection", "name": "Selected Projects", "members": selected_projects,
+            }))
+        if not is_collection:
+            menu.addAction("Delete project", self.delete_library_project)
+        menu.exec(position)
+        menu.deleteLater()
+
+    def export_project_library_archive(self, meta: dict) -> None:
+        is_collection = meta.get("kind") == "collection"
+        is_bundle = is_collection or meta.get("kind") == "selection"
+        records = meta["members"] if is_bundle else [meta]
+        suffix = ".tar" if is_bundle else ".LTXD"
+        directory = self.export_directory("" if is_bundle else str(meta.get("downloadDirectory") or ""))
+        try:
+            target = self.next_export_path(str(meta["name"]) + suffix, directory=directory)
+        except OSError as error:
+            QMessageBox.critical(self, "Export failed", str(error))
+            return
+        collection = meta["collection"] if is_collection else ""
+        orders = {}
+        if is_collection:
+            paths = {collection}
+            for record in records:
+                parts = record["collection"][len(collection):].split(COLLECTION_SEPARATOR)[1:]
+                for depth in range(1, len(parts) + 1):
+                    paths.add(COLLECTION_SEPARATOR.join([collection, *parts[:depth]]))
+            for path in sorted(paths):
+                order = self.custom_project_order(f"project_custom_order/{path}")
+                if order:
+                    orders[path] = order
+        self.start_disk_job(export_library_archive, (target, records, collection, orders),
+                            lambda _result: self.record_export(target),
+                            lambda message: self.export_failed(target, message), serialized=True)
+
+    def import_project_library_archive(self) -> None:
+        collection = self.current_collection or ""
+        projects = "*.LTXD *.ltxd"
+        bundles = "*.tar *.TAR *.tar.gz *.TAR.GZ *.tgz *.TGZ"
+        filters = f"All Director Imports ({projects} {bundles});;Director Projects ({projects});;Project Bundles ({bundles})"
+        paths = choose_files(self, "Import Projects", self.settings.value("last_document_dir", str(Path.home())), filters,
+                             multiple=True)
+        if not paths:
+            return
+        sources = [Path(path) for path in paths]
+        self.settings.setValue("last_document_dir", str(sources[0].parent))
+        self.statusBar().showMessage("Importing projects…")
+
+        def imported(result):
+            count, orders, errors = result
+            for path, entries in orders.items():
+                key = f"project_custom_order/{path}"
+                order = list(dict.fromkeys([*self.custom_project_order(key), *entries]))
+                self.settings.setValue(key, json.dumps(order))
+            if count:
+                self.refresh_project_library()
+                self.statusBar().showMessage(f"Imported {count} project{'s' if count != 1 else ''}", 5000)
+            if errors:
+                QMessageBox.warning(self, "Project import errors", "\n".join(errors))
+
+        self.start_disk_job(import_library_archives, (sources, project_library_path(), collection), imported,
+                            lambda message: QMessageBox.critical(self, "Import failed", message), serialized=True)
 
     def selected_projects_in_order(self):
         return [item.data(Qt.ItemDataRole.UserRole) for row in range(self.project_list.count())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 from contextlib import ExitStack
 import hashlib
 from io import BytesIO
@@ -13,11 +14,12 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from .media import (APP_CACHE, MEDIA_SUFFIXES, media_mime_from_header,
+from .media import (APP_CACHE, MEDIA_SUFFIXES, media_mime_from_header, media_suffix,
                     safe_media_filename, video_source_dimensions, probe_video_source_dimensions,
-                    store_project_media, store_project_media_stream)
+                    store_project_media, store_project_media_stream, thumbnail_for_image, write_data_url)
 
 from .missing_media import audio_source, placeholder
+from .models import Segment
 
 MANIFEST = "project.json"
 
@@ -172,8 +174,6 @@ def localize_project_media(payload, directory, segments=None):
             with stack.enter_context(stream):
                 return str(store_project_media_stream(stream, directory, segment.name,
                                                       getattr(segment, '_media_digest', '')))
-
-    from .models import Segment
 
     for index, frame in enumerate(payload.get('frames', [])):
         if frame.get('kind') not in {'image', 'video'}:
@@ -594,6 +594,60 @@ def read_project(path: str | Path, media_directory=None) -> dict:
     if media_directory is not None:
         localize_project_media(payload, media_directory)
     return payload
+
+
+def project_segments(payload, cache_key, cache_dir=APP_CACHE):
+    loaded = []
+    for index, original in enumerate(payload.get("frames", [])):
+        raw = dict(original)
+        is_text = raw.get("kind") == "text"
+        preview_path = cache_dir / f"project-{cache_key}-{index}.jpg"
+        if raw.get("_recoveredMediaPath"):
+            media_path = Path(raw["_recoveredMediaPath"])
+            preview_path = Path(raw["_archivePreviewPath"])
+        elif raw.get("_archivePath"):
+            preview_path = Path(raw["_archivePreviewPath"])
+            media_path = Path(raw["_archiveMediaPath"])
+        else:
+            if raw.get("previewData"):
+                write_data_url(raw["previewData"], preview_path)
+            media_path = "" if is_text else preview_path
+        if not raw.get("_archivePath") and raw.get("sourceData"):
+            original_suffix = Path(raw.get("name", "")).suffix.lower()
+            header = base64.b64decode(raw["sourceData"].split(",", 1)[1][:5464])
+            suffix = MEDIA_SUFFIXES.get(media_mime_from_header(header, original_suffix),
+                                        ".webm" if raw.get("kind") == "video" else ".png")
+            media_path = cache_dir / f"project-source-{cache_key}-{index}{suffix}"
+            write_data_url(raw["sourceData"], media_path)
+        if not raw.get("_archivePath") and not is_text and preview_path.is_file():
+            preview_path = Path(thumbnail_for_image(str(preview_path)))
+        raw.update({"preview_path": "" if is_text else str(preview_path), "media_path": str(media_path)})
+        if not is_text:
+            fallback = ".webm" if raw.get("kind") == "video" else ".png"
+            suffix = (raw.get("_archiveSourceSuffix", fallback) if raw.get("_archivePath") else
+                      media_suffix(media_path, fallback) if Path(media_path).is_file() else fallback)
+            raw["name"] = safe_media_filename(raw.get("name", ""), f"Segment_{index + 1:02d}", suffix=suffix)
+        for key in ("previewData", "sourceData"):
+            raw.pop(key, None)
+        segment = Segment.from_dict(raw)
+        if raw.get("_archivePath"):
+            segment._archive_source = (raw["_archivePath"], raw["archiveSource"])
+            segment._source_suffix = raw.get("_archiveSourceSuffix", "")
+            segment._media_digest = raw.get("mediaDigest", "")
+            segment._source_size = raw.get("sourceSize")
+        loaded.append(segment)
+    return loaded
+
+
+def project_audio_clips(audio, cache_key, cache_dir=APP_CACHE):
+    audio_clips = copy.deepcopy(audio.get('clips', []))
+    for index, clip in enumerate(audio_clips):
+        if clip.get('sourceData'):
+            suffix = MEDIA_SUFFIXES.get(clip["sourceData"].split(";", 1)[0].removeprefix("data:"), Path(clip["name"]).suffix)
+            destination = cache_dir / f"audio-{cache_key}-{index}{suffix}"
+            write_data_url(clip.pop('sourceData'), destination)
+            clip['media_path'] = str(destination)
+    return audio_clips
 
 
 def project_thumbnail_data(path: str | Path) -> list[tuple[str, str]]:

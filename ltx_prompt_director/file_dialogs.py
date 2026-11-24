@@ -40,7 +40,12 @@ def choose_files(parent: QWidget, title: str, initial: str, name_filter: str = "
             return [line.strip() for line in result.stdout.splitlines() if line.strip()]
         return []
     if sys.platform.startswith("linux") and shutil.which("zenity"):
-        command = ["zenity", "--file-selection", f"--title={title}", f"--filename={initial.rstrip('/')}/", f"--file-filter={name_filter}"]
+        command = ["zenity", "--file-selection", f"--title={title}", f"--filename={initial.rstrip('/')}/"]
+        for entry in name_filter.split(";;"):
+            label, separator, patterns = entry.rpartition(" (")
+            if separator:
+                entry = f"{label} | {patterns.removesuffix(')')}"
+            command.append(f"--file-filter={entry}")
         if multiple:
             command.extend(["--multiple", "--separator=\n"])
         result = subprocess.run(command, capture_output=True, text=True, check=False)
