@@ -232,6 +232,7 @@ class MediaCatalog(QWidget):
     view_requested = Signal(dict)
     def __init__(self, parent=None, store=None):
         super().__init__(parent)
+        self.task_owner = parent
         self.setObjectName("mediaCatalogPanel")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setProperty("dropActive", False)
@@ -433,11 +434,18 @@ class MediaCatalog(QWidget):
         self.import_status.setText('Copying media into the working folder…')
         self.import_status.show()
         self.setEnabled(False)
+        activity = getattr(self.task_owner, "task_activity", None)
+        if activity is not None:
+            self.import_activity = activity.begin("Catalog", "Import catalog media")
+            activity.update_task(self.import_activity, {"kind": "started", "message": "Copying media into the working folder"})
         job = ImportJob(self.store, paths, folder)
         job.signals.ready.connect(self.import_finished)
         QThreadPool.globalInstance().start(job)
 
     def import_finished(self, error):
+        activity = getattr(self.task_owner, "task_activity", None)
+        if activity is not None:
+            activity.finish(getattr(self, "import_activity", None), "Failed" if error else "Complete")
         self.import_busy = False
         self.setEnabled(True)
         self.import_status.setText('')

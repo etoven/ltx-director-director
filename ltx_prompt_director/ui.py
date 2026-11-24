@@ -50,6 +50,8 @@ from .ai import AIResponseFormatError, GEMINI_MODELS, build_minimax_h3_prompt, b
 from .media import APP_CACHE, MEDIA_SUFFIXES, TIMELINE_VIDEO_SUFFIXES, comfy_input_references, copy_media_for_export, data_url, extract_audio_for_export, media_mime_from_header, media_suffix, prepare_media, safe_media_filename, store_project_media, thumbnail_for_image, unique_media_filename, video_source_dimensions, write_data_url
 from .project_archive import clear_archived_source, localize_project_media, materialize_source, project_audio_clips, project_segments, project_thumbnail_data, read_project, save_project_archive, source_dimensions
 from .project_transfer import COLLECTION_SEPARATOR, export_library_archive, import_library_archives
+from .task_activity import JOB_LABELS, SYSTEM_JOBS, TaskActivity
+from .task_progress import copy_with_progress, report_progress
 from .minimax_reference import WORKFLOW_NAMES, detect_workflow, reference_inventory, reference_slots
 from .minimax_reference_widgets import MiniMaxReferenceSlot
 from .generic_ai import build_generic_prompt, refine_generic_prompt, build_generic_segments, refine_generic_segment
@@ -151,13 +153,12 @@ def prompt_action_icon(name: str) -> QIcon:
 
 
 def _export_segment_source(segment: Segment, target: Path):
-    source = Path(materialize_source(segment))
-    if not source.is_file():
-        raise FileNotFoundError("The complete source media for this segment is not available.")
+    from .missing_media import segment_source
+    source = segment_source(segment, target.suffix.lower())
     if segment.kind == 'video' and segment.shot_trimmed:
         from .segment_export import copy_video_interval
         return copy_video_interval(source,target,(segment.trim_start or 0)/24,segment.duration)
-    return shutil.copy2(source, target)
+    return copy_with_progress(source, target)
 
 
 def segment_media_suffix(segment: Segment) -> str:
@@ -242,6 +243,7 @@ class BackgroundWorker(QRunnable):
         cancel_token = LOCAL_CANCEL.set(self.cancel)
         token = LOCAL_PROGRESS.set(self.signals.local_event.emit)
         try:
+            self.signals.local_event.emit({"kind": "started"})
             result = self.operation(*self.args)
         except Exception as error:
             try:
@@ -259,29 +261,38 @@ class BackgroundWorker(QRunnable):
 
 
 class BackgroundCallbacks(QObject):
-    def __init__(self, owner, finished, failed, progress=None, allow_close_on_error=False):
+    def __init__(self, owner, finished, failed, progress=None, allow_close_on_error=False, task=None, cancel=None):
         super().__init__(owner)
         self.allow_close_on_error=allow_close_on_error
         self.owner = owner
         self.finished = finished
         self.failed = failed
         self.progress = progress
+        self.task = task
+        self.cancel = cancel
 
     @Slot(object)
     def on_local_event(self, event):
-        if self.progress: self.progress(event)
+        if self.task is not None:
+            self.owner.task_activity.update_task(self.task, event)
+        if self.progress and event.get("kind") != "started":
+            self.progress(event)
 
     @Slot(object)
     def on_finished(self, result):
-        self._complete(self.finished, result)
+        self._complete(self.finished, result, "Complete")
 
     @Slot(str)
     def on_failed(self, message):
         if not self.allow_close_on_error:self.owner._close_after_jobs = False
-        self._complete(self.failed, message)
+        self._complete(self.failed, message, "Failed")
 
-    def _complete(self, callback, result):
+    def _complete(self, callback, result, state):
         self.owner._pending_disk_jobs -= 1
+        if self.task is not None:
+            if self.cancel is not None and self.cancel.is_set():
+                state = "Cancelled"
+            self.owner.task_activity.finish(self.task, state)
         try:
             callback(result)
         finally:
@@ -454,7 +465,8 @@ def read_project_groups(paths, directory=None):
 
 def _prepare_media_batch(paths: list[str], directory: Path) -> tuple[list[tuple[str, str, str, int | None, int | None, str]], list[str]]:
     prepared, errors = [], []
-    for path in paths:
+    for index, path in enumerate(paths):
+        report_progress(100 * index / len(paths), f"Preparing media {index + 1} of {len(paths)}")
         try:
             local = str(store_project_media(path, directory))
             kind, preview, frames, trim = prepare_media(local)
@@ -492,7 +504,8 @@ def _export_ltx_snapshot(segments: list[Segment], global_prompt: str, output_wid
     timeline = []
     audio_timeline = []
     used_media_names: set[str] = set()
-    for segment in segments:
+    for index, segment in enumerate(segments):
+        report_progress(90 * index / len(segments), f"Preparing clip {index + 1} of {len(segments)}")
         start = cursor
         length = max(1, round(segment.duration * FPS))
         record = {"id": segment.id, "type": segment.kind, "start": start, "length": length, "prompt": segment.prompt, "isEndFrame": False if segment.kind == "text" else segment.role == "end"}
@@ -536,6 +549,7 @@ def _export_ltx_snapshot(segments: list[Segment], global_prompt: str, output_wid
         audio_timeline.extend(audio_export_records(conditioning_audio, media_directory, used_media_names))
         cursor = max(cursor, max((r['start'] + r['length'] for r in audio_timeline), default=0))
     payload = {"version": 1, "settings": {"start_second": 0, "end_second": cursor / FPS, "duration_seconds": cursor / FPS, "start_frame": 0, "end_frame": cursor, "duration_frames": cursor, "epsilon": .99, "use_custom_audio": bool(audio_timeline), "use_custom_motion": False, "inpaint_audio": True, "frame_rate": FPS, "display_mode": "seconds", "custom_width": output_width, "custom_height": output_height, "resize_method": "crop", "divisible_by": 32, "img_compression": 0, "override_audio": False}, "global_prompt": global_prompt, "retake_global_prompt": "", "timeline": {"mainTrackEnabled": True, "audioTrackEnabled": bool(audio_timeline), "motionTrackEnabled": False, "showFilenames": True, "overrideAudio": False, "inpaint_audio": True, "propHeight": 163, "globalPropHeight": 124, "global_prompt": global_prompt, "retake_global_prompt": "", "retakeMode": False, "retakeStart": 0, "retakeLength": 0, "retakePrompt": "", "retakeStrength": 1, "retakeVideo": None, "normalStartFrame": 0, "normalDurationFrames": cursor, "segments": timeline, "motionSegments": [], "audioSegments": audio_timeline}}
+    report_progress(95, "Writing timeline JSON")
     temporary_fd, temporary_name = tempfile.mkstemp(prefix=f".{Path(path).name}.", suffix=".tmp", dir=Path(path).parent)
     try:
         with os.fdopen(temporary_fd, "w", encoding="utf-8") as output:
@@ -4073,7 +4087,7 @@ class MainWindow(QMainWindow):
             splash.set_status('Creating timeline and project panels…')
             QApplication.processEvents()
         from .render_queue import RenderQueue
-        self.render_queue=RenderQueue(lambda *args,**kwargs:self.start_disk_job(*args,**kwargs,allow_close_on_error=True),self)
+        self.render_queue=RenderQueue(lambda *args,**kwargs:self.start_disk_job(*args,**kwargs,allow_close_on_error=True,activity=False),self)
         self._build_ui()
         self.timeline.currentRowChanged.connect(lambda _:self.refresh_render_scope())
         self.refresh_render_scope()
@@ -5031,6 +5045,8 @@ class MainWindow(QMainWindow):
         self.timeline_dock.topLevelChanged.connect(self.save_window_panel_state)
         self.setStatusBar(QStatusBar())
         self.statusBar().addPermanentWidget(self.ai_timeline_status)
+        self.task_activity = TaskActivity(self.render_queue, self.statusBar())
+        self.statusBar().addPermanentWidget(self.task_activity)
         StudioController(self, root, outer, timeline_layout, ruler_row, track_row)
         self.apply_project_type_ui()
         self.update_summary()
@@ -10189,11 +10205,26 @@ class MainWindow(QMainWindow):
         # Bound QObject receivers keep all UI updates on the main Qt thread.
         worker.signals.finished.connect(self.ai_result_received)
         worker.signals.failed.connect(self.ai_failure_received)
+        self._writing_activity = self.task_activity.begin("Writing", self.ai_activity_title)
+        self.task_activity.update_task(self._writing_activity, {"kind": "started", "message": activity})
         self.thread_pool.start(worker)
 
-    def start_disk_job(self, operation, args: tuple, finished, failed, *, serialized: bool = False, progress=None, cancel=None, allow_close_on_error=False) -> None:
+    def start_disk_job(self, operation, args: tuple, finished, failed, *, serialized: bool = False, progress=None, cancel=None, allow_close_on_error=False, activity=None) -> None:
         """Execute filesystem work without touching widgets outside the GUI thread."""
-        callbacks = BackgroundCallbacks(self, finished, failed, progress, allow_close_on_error)
+        job_name = getattr(operation, "__name__", "")
+        destination = next((Path(value).name for value in args if isinstance(value, (str, Path))
+                            and str(value) in self._reserved_exports), None)
+        task = None
+        if hasattr(self, "task_activity") and activity is not False and job_name not in SYSTEM_JOBS:
+            if activity is None:
+                if destination:
+                    activity = ("Export", destination)
+                else:
+                    activity = JOB_LABELS.get(job_name, ("Background", job_name.strip("_").replace("_", " ").capitalize() or "Work in progress"))
+            task = self.task_activity.begin(*activity)
+        if destination and operation is shutil.copy2:
+            operation = copy_with_progress
+        callbacks = BackgroundCallbacks(self, finished, failed, progress, allow_close_on_error, task, cancel)
         worker = BackgroundWorker(operation, args, cancel, signals_parent=callbacks)
         callbacks.worker_done = worker.done
         self._pending_disk_jobs += 1
@@ -10248,6 +10279,8 @@ class MainWindow(QMainWindow):
                 self._ai_plan_timer.start()
 
     def ai_result_received(self, result) -> None:
+        self.task_activity.finish(getattr(self, "_writing_activity", None),
+                                  "Complete" if self.ai_request_is_current() else "Discarded")
         from .project_naming import NamedResult
         naming=result.naming if isinstance(result,NamedResult) else None
         if isinstance(result,NamedResult):result=result.value
@@ -10337,6 +10370,7 @@ class MainWindow(QMainWindow):
         return True
 
     def ai_failure_received(self, error: str) -> None:
+        self.task_activity.finish(getattr(self, "_writing_activity", None), "Failed")
         self.inline_typing.finish()
         self.ai_plan_stream_active = False
         if hasattr(self, "_ai_plan_timer"):
@@ -10572,6 +10606,7 @@ class MainWindow(QMainWindow):
         ) + ((self.active_reference_images(),) if self.workspace_engine == "generic" else ()), "Analyzing timeline context and directing motion…", self.magic_finished)
 
     def magic_progress(self, attempt: int, total: int, detail: str) -> None:
+        self.task_activity.update_task(getattr(self, "_writing_activity", None), {"kind": "progress", "message": detail})
         if not self.ai_request_is_current():
             return
         if attempt > 1:

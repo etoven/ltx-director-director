@@ -1,5 +1,6 @@
 import json
 from importlib.resources import files
+from pathlib import Path
 import zipfile
 import pytest
 from PySide6.QtCore import QSettings, QByteArray
@@ -85,6 +86,40 @@ def test_backup_validation_and_restore_rollback(tmp_path,monkeypatch):
     assert not (destination['data']/'second.json').exists() and settings.value('setting')=='old'
     with zipfile.ZipFile(output,'a') as archive:archive.writestr('data/../../escape','bad')
     with pytest.raises(ValueError,match='invalid file path'):validate_setup(output)
+
+
+def test_backup_and_older_restore_recover_missing_library_files(tmp_path):
+    from PIL import Image
+    from ltx_prompt_director.project_archive import read_project
+
+    source = roots(tmp_path / 'source')
+    project_dir = source['data'] / 'projects'
+    project_dir.mkdir()
+    record = {'id': 'one', 'name': 'Missing source', 'projectType': 'ltx',
+              'projectPath': str(project_dir / 'one.LTXD'),
+              'projectFiles': [{'path': str(project_dir / 'storyboard.png'), 'name': 'storyboard.png'}]}
+    metadata = project_dir / 'one.meta.json'
+    metadata.write_text(json.dumps(record))
+    settings = QSettings(str(tmp_path / 'prefs.ini'), QSettings.Format.IniFormat)
+    backup = tmp_path / 'backup.zip'
+    export_setup(backup, source, {})
+    older = tmp_path / 'older.zip'
+    with zipfile.ZipFile(backup) as current, zipfile.ZipFile(older, 'w') as previous:
+        assert 'data/projects/one.LTXD' in current.namelist()
+        for name in ('setup.json', 'settings.ini'):
+            previous.writestr(name, current.read(name))
+        previous.writestr('data/projects/one.meta.json', metadata.read_bytes())
+    for index, archive in enumerate((backup, older)):
+        destination = roots(tmp_path / f'restored-{index}')
+        stage_import(archive, destination['data'])
+        assert apply_pending_setup(destination, settings) == 'import'
+        restored = json.loads((destination['data'] / 'projects' / 'one.meta.json').read_bytes())
+        assert Path(restored['projectPath']) == destination['data'] / 'projects' / 'one.LTXD'
+        assert read_project(restored['projectPath'])['frames'][0]['kind'] == 'text'
+        with Image.open(restored['projectFiles'][0]['path']) as replacement:
+            assert replacement.format == 'PNG'
+    assert json.loads(metadata.read_bytes()) == record
+    assert not (project_dir / 'one.LTXD').exists()
 
 
 def test_cache_usage_and_protected_open_media(tmp_path):

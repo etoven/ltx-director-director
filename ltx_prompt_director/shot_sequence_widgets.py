@@ -26,6 +26,8 @@ from .local_latent_player import nearest_latent_index, read_latent_preview_image
 from .audio_scrub import AudioScrubber
 from .responsive_layout import ControlRow
 from .studio_ui import icon as timeline_icon
+from .missing_media import segment_source
+from .task_progress import report_progress
 
 
 def render_shots(shots,options,output=None,preview=False,cancel=None,progress=None):
@@ -33,11 +35,15 @@ def render_shots(shots,options,output=None,preview=False,cancel=None,progress=No
     paths=[]
     for shot in shots:
         if cancel is not None and cancel.is_set():raise RuntimeError('Shot sequence operation cancelled.')
-        paths.append(materialize_source(shot))
+        paths.append(str(segment_source(shot)))
     options={**options,'_frame_limits':[max(1,round(s.duration*24)) for s in shots],
              '_trim_starts':[max(0,int(s.trim_start or 0)) for s in shots],
              '_shot_ids':[s.id for s in shots]}
-    return render_sequence(paths,options,output,preview,cancel,progress)
+    def update(percent, stage):
+        report_progress(percent, stage)
+        if progress:
+            progress(percent, stage)
+    return render_sequence(paths,options,output,preview,cancel,update)
 
 
 def render_preview(shots,options,cancel,progress=None):
@@ -1004,7 +1010,11 @@ class ShotSequencePanel(QWidget):
             finish()
             if revision!=self._revision:return
             self.playback_panel.empty.setText(message);self.playback_panel.play.setToolTip(message)
-        self.owner.start_disk_job(self.cache.build,(plan,cancel,progress.updated.emit,progress.region.emit,progress.thumbnail.emit,progress.partial.emit,priority,progress.focused.emit),ready,failed)
+        def update(percent, stage):
+            report_progress(percent, stage)
+            progress.updated.emit(percent, stage)
+        self.owner.start_disk_job(self.cache.build,(plan,cancel,update,progress.region.emit,progress.thumbnail.emit,progress.partial.emit,priority,progress.focused.emit),ready,failed,
+                                  cancel=cancel, activity=("Preview", "Build Shot Sequence preview"))
 
     def show_export_options(self):
         dialog = QDialog(self)

@@ -14,11 +14,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from .media import safe_media_filename
+from .missing_media import orphan_file
 from .project_archive import (
-    MANIFEST, _copy_to_archive, project_audio_clips, project_segments, read_project, save_project_archive,
+    MANIFEST, _copy_to_archive, _grouped_media, _reference_records,
+    project_audio_clips, project_segments, read_project, save_project_archive,
 )
 from .project_data import normalize_notes, normalize_project_labels
 from .render_cache import render_cache_from
+from .task_progress import ByteProgress, ProgressReader, report_progress
 
 COLLECTION_SEPARATOR = " › "
 COLLECTION_MANIFEST = "director-collection.json"
@@ -56,7 +59,7 @@ def _project_files(record, preview):
     return files
 
 
-def _pack_group_attachments(portable, payload, attachments):
+def _pack_group_attachments(portable, payload, attachments, scratch):
     """Carry forward the latest group clips, including changes recorded in the library."""
     for group, entry in attachments.items():
         options = payload.setdefault("renderGroupOptions", {}).setdefault(group, {})
@@ -72,6 +75,9 @@ def _pack_group_attachments(portable, payload, attachments):
             archive_key = "groupArchive_" + key
             member = previous_clip.get(archive_key)
             if clip[key] != previous_clip.get(key) or member not in portable.namelist():
+                if not source.is_file():
+                    frames = int(clip.get("trim_start") or 0) + round(float(clip.get("duration") or 1) * 24)
+                    source = orphan_file(source, scratch, kind="preview" if key == "preview_path" else "video", frames=frames)
                 member = f"grouped-assets/transfer-{uuid4().hex}{source.suffix.lower()}"
                 portable.write(source, member)
             clip[key] = member
@@ -79,43 +85,111 @@ def _pack_group_attachments(portable, payload, attachments):
         options.update(clip=clip, attachmentRevision=revision)
 
 
-def _write_portable_project(target, record):
+def _pack_orphans(portable, payload, scratch):
+    """Replace dangling archive members without opening or rewriting live project files."""
+    existing = set(portable.namelist())
+
+    def recover(record, key, kind=None, frames=24):
+        member = record.get(key)
+        if not member or member in existing:
+            return False
+        source = orphan_file(member, scratch, kind=kind, frames=frames)
+        target = f"missing-assets/{uuid4().hex}{source.suffix}"
+        with source.open("rb") as stream:
+            digest = _copy_to_archive(portable, target, stream, digest=True)
+        record[key] = target
+        if key == "archiveSource":
+            record["mediaDigest"] = digest
+        return True
+
+    def frames_for(record):
+        return int(record.get("trim_start") or 0) + round(float(record.get("duration") or 1) * 24)
+
+    for frame in payload.get("frames", []):
+        if frame.get("kind") in {"image", "video"}:
+            if recover(frame, "archiveSource", frame["kind"], frames_for(frame)):
+                frame["missingMedia"] = True
+                frame.pop("sourceSize", None)
+            recover(frame, "archivePreview", "preview")
+    for clip in payload.get("conditioningAudio", {}).get("clips", []):
+        recover(clip, "archiveSource", "audio", round(float(clip.get("source_duration") or 1) * 24))
+    for ref in _reference_records(payload):
+        if ref:
+            recover(ref, "archiveImage", "image")
+            recover(ref, "archiveMedia", ref.get("kind"), ref.get("frame_count") or 24)
+            recover(ref, "archiveAudio", "audio", ref.get("frame_count") or 24)
+    for record, key in _grouped_media(payload):
+        recover(record, "groupArchive_" + key, "preview" if key == "preview_path" else record.get("kind", "video"),
+                frames_for(record))
+    for source in payload.get("combinedSources", []):
+        recover(source, "archiveProject")
+
+
+def _write_portable_project(target, record, start=0, end=99):
     source = Path(record["projectPath"])
     if not zipfile.is_zipfile(source):
         with tempfile.TemporaryDirectory(prefix=".legacy-project-", dir=target.parent) as folder:
             temporary = Path(folder)
-            _read_manifest(source, None)
-            payload = read_project(source)
-            segments = project_segments(payload, "legacy", temporary)
-            payload["frames"] = [segment.to_dict() for segment in segments]
-            if payload.get("conditioningAudio"):
-                audio = payload["conditioningAudio"]
-                audio["clips"] = project_audio_clips(audio, "legacy", temporary)
-            normalized = temporary / "normalized.LTXD"
-            save_project_archive(normalized, payload, segments)
-            _write_portable_project(target, {**record, "projectPath": str(normalized)})
+            if source.is_file():
+                _read_manifest(source, None)
+                payload = read_project(source)
+                segments = project_segments(payload, "legacy", temporary)
+                payload["frames"] = [segment.to_dict() for segment in segments]
+                if payload.get("conditioningAudio"):
+                    audio = payload["conditioningAudio"]
+                    audio["clips"] = project_audio_clips(audio, "legacy", temporary)
+                normalized = temporary / "normalized.LTXD"
+                save_project_archive(normalized, payload, segments)
+            else:
+                normalized = orphan_file(source, temporary, project_type=record.get("projectType") or "ltx")
+            _write_portable_project(target, {**record, "projectPath": str(normalized)}, start, end)
         return
-    with zipfile.ZipFile(source) as original, zipfile.ZipFile(target, "w") as portable:
+    with (
+        tempfile.TemporaryDirectory(prefix=".project-assets-", dir=target.parent) as folder,
+        zipfile.ZipFile(source) as original,
+        zipfile.ZipFile(target, "w") as portable,
+    ):
+        scratch = Path(folder)
         payload = _read_manifest(source, original)
-        for member in dict.fromkeys(original.namelist()):
-            if member != MANIFEST and not member.startswith("library-transfer/"):
-                with original.open(member) as stream:
-                    _copy_to_archive(portable, member, stream)
-
-        _pack_group_attachments(portable, payload, record.get("groupAttachments") or {})
-        library = {key: record[key] for key in LIBRARY_FIELDS if key in record}
+        members = [name for name in dict.fromkeys(original.namelist())
+                   if name != MANIFEST and not name.startswith("library-transfer/")]
+        files = _project_files(record, record.get("previewVideoPath"))
         preview = record.get("previewVideoPath")
+        notice = f"Packing {record['name']}"
+
+        def size(path):
+            return Path(path).stat().st_size if path and Path(path).is_file() else 0
+
+        meter = ByteProgress(sum(original.getinfo(member).file_size for member in members)
+                             + size(preview) + sum(size(file["path"]) for file in files),
+                             notice, start, end)
+        for member in members:
+            with original.open(member) as stream:
+                _copy_to_archive(portable, member, ProgressReader(stream, meter.advance))
+
+        _pack_group_attachments(portable, payload, record.get("groupAttachments") or {}, scratch)
+        _pack_orphans(portable, payload, scratch)
+        library = {key: record[key] for key in LIBRARY_FIELDS if key in record}
         if preview:
             name = record.get("previewVideoName") or Path(preview).name
-            member = "library-transfer/preview/" + safe_media_filename(name, "Preview", suffix=Path(preview).suffix)
-            portable.write(preview, member)
+            source_file = Path(preview)
+            if not source_file.is_file():
+                source_file = orphan_file(source_file, scratch, kind="video")
+                name = Path(name).stem + source_file.suffix
+            member = "library-transfer/preview/" + safe_media_filename(name, "Preview", suffix=source_file.suffix)
+            with source_file.open("rb") as stream:
+                _copy_to_archive(portable, member, ProgressReader(stream, meter.advance))
             library.update(previewVideoName=name, archivePreviewVideo=member)
         library["projectFiles"] = []
-        for index, file in enumerate(_project_files(record, preview)):
+        for index, file in enumerate(files):
             source_file = Path(file["path"])
             name = file.get("name") or source_file.name
+            if not source_file.is_file():
+                source_file = orphan_file(source_file, scratch)
+                name = Path(name).stem + source_file.suffix
             member = f"library-transfer/files/{index}/" + safe_media_filename(name, "Attachment", suffix=source_file.suffix)
-            portable.write(source_file, member)
+            with source_file.open("rb") as stream:
+                _copy_to_archive(portable, member, ProgressReader(stream, meter.advance))
             library["projectFiles"].append({"name": name, "archiveFile": member})
         payload["library"] = library
         payload.pop("downloadDirectory", None)
@@ -134,12 +208,15 @@ def export_library_archive(target: Path, records: list[dict], collection: str, o
                 for index, record in enumerate(records):
                     name = safe_media_filename(record["name"] + ".LTXD", "Project")
                     project = temporary / f"{index + 1:04d}-{name}"
-                    _write_portable_project(project, record)
+                    start, end = 99 * index / len(records), 99 * (index + 1) / len(records)
+                    packed = start + (end - start) * .75
+                    _write_portable_project(project, record, start, packed)
                     member = "projects/" + project.name
                     entry = tarfile.TarInfo(member)
                     entry.size = project.stat().st_size
+                    meter = ByteProgress(entry.size, "Writing project bundle", packed, end)
                     with project.open("rb") as stream:
-                        bundle.addfile(entry, stream)
+                        bundle.addfile(entry, ProgressReader(stream, meter.advance))
                     members.append(member)
                     project.unlink()
                 manifest = json.dumps({
@@ -150,6 +227,7 @@ def export_library_archive(target: Path, records: list[dict], collection: str, o
                 bundle.addfile(entry, io.BytesIO(manifest))
         else:
             _write_portable_project(output, records[0])
+        report_progress(99, "Finalizing archive")
         os.replace(output, target)
 
 
@@ -181,24 +259,35 @@ def _import_project(source, staging, root, destination_collection, *, source_col
         record.setdefault("segmentCount", len(payload.get("frames", [])))
 
         def restore_attachment(member, folder, name):
+            if member not in archive.namelist():
+                replacement = orphan_file(name, staging, kind="video" if folder == "previews" else None)
+                name = Path(name).stem + replacement.suffix
+                incoming = replacement.open("rb")
+            else:
+                replacement = None
+                incoming = archive.open(member)
             destination = Path(folder) / (project_id + "_" + uuid4().hex[:8] + "_" +
-                                           safe_media_filename(name, "Attachment", suffix=Path(member).suffix))
+                                           safe_media_filename(name, "Attachment", suffix=Path(replacement or member).suffix))
             (staging / destination.parent).mkdir(exist_ok=True)
-            with archive.open(member) as incoming, (staging / destination).open("wb") as outgoing:
+            with incoming, (staging / destination).open("wb") as outgoing:
                 shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
-            return str(root / destination)
+            if replacement is not None and replacement.parent == staging:
+                replacement.unlink()
+            return name, str(root / destination)
 
         if archive and library.get("archivePreviewVideo"):
             member = library["archivePreviewVideo"]
             name = library.get("previewVideoName") or Path(member).name
-            record.update(previewVideoName=name, previewVideoPath=restore_attachment(member, "previews", name))
+            name, path = restore_attachment(member, "previews", name)
+            record.update(previewVideoName=name, previewVideoPath=path)
         record["projectFiles"] = []
         if archive:
             for file in library.get("projectFiles") or []:
                 if isinstance(file, dict) and file.get("archiveFile"):
                     member = file["archiveFile"]
                     name = file.get("name") or Path(member).name
-                    record["projectFiles"].append({"name": name, "path": restore_attachment(member, "project_files", name)})
+                    name, path = restore_attachment(member, "project_files", name)
+                    record["projectFiles"].append({"name": name, "path": path})
         (staging / f"{project_id}.meta.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
     return str(library.get("id") or ""), project_id
 
@@ -251,10 +340,11 @@ def import_library_archive(source: Path, root: Path, collection: str) -> tuple[i
                 if original:
                     collection = _merge_collection(collection, original.split(COLLECTION_SEPARATOR)[-1], collections)
                 project_keys = {}
-                for member in members:
+                for index, member in enumerate(members):
                     if not isinstance(member, str) or not member.casefold().endswith(".ltxd"):
                         raise ValueError("The tarball contains an invalid project entry.")
                     incoming_file = staging / "incoming.LTXD"
+                    report_progress(None, f"Importing project {index + 1} of {len(members)}")
                     with _tar_entry(bundle, member) as incoming, incoming_file.open("wb") as outgoing:
                         shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
                     old_id, new_id = _import_project(

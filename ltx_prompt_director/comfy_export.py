@@ -62,6 +62,7 @@ def _set_widget(node, value, name=None, index=0):
 
 
 def export_minimax_workflow(path, segments, prompt, references, comfy_root, width=1280, height=704, project_name='Untitled'):
+    from .task_progress import report_progress
     if not prompt.strip():raise ValueError('Write or generate the MiniMax production prompt before exporting.')
     refs=reference_slots(references)
     inventory=reference_inventory(segments,refs)
@@ -168,6 +169,7 @@ def export_minimax_workflow(path, segments, prompt, references, comfy_root, widt
     loaded={}
     media_helpers={}
     for media_index,r in enumerate(inventory):
+        report_progress(90 * media_index / len(inventory), f"Preparing media {media_index + 1} of {len(inventory)}")
         kind=r['kind']
         ref=refs[r['reference_slot']] if 'reference_slot' in r else None
         segment=segments[r['timeline_index']] if 'timeline_index' in r else None
@@ -352,5 +354,6 @@ def export_minimax_workflow(path, segments, prompt, references, comfy_root, widt
         'video_policy':'timeline clips use MiniMaxH3AddGuide only; full frame batch and audio at start index',
         'audio_policy':'timed source guidance; generate continuous sound across clip boundaries'}
     Path(path).parent.mkdir(parents=True,exist_ok=True)
+    report_progress(95, "Writing ComfyUI workflow")
     Path(path).write_text(json.dumps(workflow,indent=2,ensure_ascii=False)+'\n')
     return str(path)

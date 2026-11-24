@@ -47,7 +47,8 @@ def test_project_context_menus_round_trip_and_merge_nested_collection(tmp_path):
         record = {
             "id": ident, "name": ident.title(), "collection": collection, "projectType": "ltx",
             "description": "For review", "projectPath": str(path), "thumbnailData": cover,
-            "projectFiles": [{"name": workflow.name, "path": str(workflow)}],
+            "projectFiles": [{"name": workflow.name, "path": str(workflow)},
+                             {"name": "Missing script.json", "path": str(tmp_path / "missing.json")}],
             "previewVideoName": review.name, "previewVideoPath": str(review),
             "groupAttachments": {"7": {"clip": {"path": str(review), "preview_path": str(image)}, "revision": 3}},
         }
@@ -133,6 +134,7 @@ def test_project_context_menus_round_trip_and_merge_nested_collection(tmp_path):
             assert imported_take["description"] == "For review"
             assert imported_take["thumbnailData"] == cover
             assert Path(imported_take["projectFiles"][0]["path"]).read_bytes() == workflow.read_bytes()
+            assert json.loads(Path(imported_take["projectFiles"][1]["path"]).read_bytes())["missing"]
             assert Path(imported_take["previewVideoPath"]).read_bytes() == review.read_bytes()
             image.unlink()
             payload = read_project(imported_take["projectPath"])

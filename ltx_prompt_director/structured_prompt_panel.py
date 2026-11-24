@@ -296,6 +296,9 @@ class StructuredPromptPanel(QWidget):
         from .ui import BackgroundWorker
         worker = BackgroundWorker(operation, args, cancel)
         self.definition_job['worker'] = worker
+        activity = self.owner.task_activity
+        self.definition_job['activity'] = activity.begin("Writing", "Generate reference definitions")
+        activity.update_task(self.definition_job['activity'], {"kind": "started", "message": "Analyzing references"})
         worker.signals.finished.connect(self.definition_finished)
         worker.signals.failed.connect(self.definition_failed)
         self.owner.media_pool.start(worker)
@@ -303,6 +306,7 @@ class StructuredPromptPanel(QWidget):
     def definition_finished(self, result):
         owner = self.owner; job = self.definition_job
         if job is None:return
+        owner.task_activity.finish(job.get('activity'), "Cancelled" if job['cancel'].is_set() else "Complete")
         if owner.render_queue.closing:
             self.definition_job = None; return
         if owner.ai_busy:
@@ -344,6 +348,8 @@ class StructuredPromptPanel(QWidget):
 
     def definition_failed(self, message):
         job = self.definition_job; self.definition_job = None; self.definition_result = None
+        if job:
+            self.owner.task_activity.finish(job.get('activity'), "Cancelled" if job['cancel'].is_set() else "Failed")
         current = job is not None and self.definition_sources_current(job)
         if current:
             self.state()['reference_definition_error'] = str(message)

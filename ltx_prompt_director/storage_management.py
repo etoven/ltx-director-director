@@ -8,6 +8,9 @@ import tempfile
 import uuid
 import zipfile
 from .config_migration import rebase_paths,rebase_setting,_atomic_write
+from .project_archive import _copy_to_archive
+from .setup_recovery import is_setup_record, repair_setup_record, setup_placeholder
+from .task_progress import ByteProgress, ProgressReader, report_progress
 
 
 def setup_roots():
@@ -72,16 +75,62 @@ def export_setup(output,roots,values):
             if settings.status()!=QSettings.Status.NoError:raise OSError('Could not export application preferences.')
             if not preferences.exists():preferences.write_text('[General]\n')
             manifest={'app':'prompt-director','format':1,'roots':{key:str(path) for key,path in roots.items()}}
+            records, entries, packed = [], [], set()
+            report_progress(None, "Finding setup files")
+            for key,root in roots.items():
+                for path in sorted(root.rglob('*')):
+                    if path.is_symlink() or not path.is_file() or path in (output,temporary):continue
+                    relative=path.relative_to(root)
+                    if any(part.startswith(('.pending-','.reset-backup-','.setup-rollback-')) for part in relative.parts):continue
+                    member = str(PurePosixPath(key, *relative.parts))
+                    if key == 'data' and is_setup_record(relative):
+                        records.append((path, relative, member))
+                    else:
+                        try:
+                            entries.append((path, member, path.stat().st_size))
+                        except FileNotFoundError:
+                            continue
             with zipfile.ZipFile(temporary,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=1,allowZip64=True) as archive:
                 archive.writestr('setup.json',json.dumps(manifest,indent=2))
                 archive.write(preferences,'settings.ini')
-                for key,root in roots.items():
-                    if not root.exists():continue
-                    for path in sorted(root.rglob('*')):
-                        if path.is_symlink() or not path.is_file() or path in (output,temporary):continue
-                        relative=path.relative_to(root)
-                        if any(part.startswith(('.pending-','.reset-backup-','.setup-rollback-')) for part in relative.parts):continue
-                        archive.write(path,str(PurePosixPath(key,*relative.parts)))
+                meter = ByteProgress(sum(size for _, _, size in entries), "Writing setup backup", end=95)
+                for path, member, _ in entries:
+                    try:
+                        incoming = path.open('rb')
+                    except FileNotFoundError:
+                        continue
+                    with incoming:
+                        _copy_to_archive(archive, member, ProgressReader(incoming, meter.advance))
+                    packed.add(path.resolve())
+                data_root = roots['data'].resolve()
+
+                def available(path):
+                    path = path.resolve()
+                    return path in packed or (not path.is_relative_to(data_root) and path.is_file())
+
+                placeholders = set()
+
+                def replace(path, **kwargs):
+                    relative, source = setup_placeholder(path, Path(directory), data_root, **kwargs)
+                    if relative not in placeholders:
+                        archive.write(source, str(PurePosixPath('data', *relative.parts)))
+                        placeholders.add(relative)
+                    return data_root / relative
+
+                report_progress(95, "Saving library metadata")
+                for path, relative, member in records:
+                    try:
+                        original = path.read_bytes()
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        document = json.loads(original)
+                    except (ValueError, UnicodeError):
+                        archive.writestr(member, original)
+                        continue
+                    if repair_setup_record(relative, document, available, replace):
+                        original = json.dumps(document, ensure_ascii=False).encode('utf-8')
+                    archive.writestr(member, original)
         os.replace(temporary,output)
     finally:temporary.unlink(missing_ok=True)
     return str(output)
@@ -120,10 +169,15 @@ def _validate_setup(path):
 
 
 def stage_import(path,data_root):
+    report_progress(None, "Checking setup archive")
     validate_setup(path)
     target=_pending(data_root);target.parent.mkdir(parents=True,exist_ok=True)
     temporary=target.with_name(target.name+'.'+uuid.uuid4().hex+'.tmp')
-    try:shutil.copyfile(path,temporary);os.replace(temporary,target)
+    try:
+        with Path(path).open("rb") as incoming, temporary.open("wb") as outgoing:
+            meter = ByteProgress(Path(path).stat().st_size, "Staging setup restore", end=99)
+            shutil.copyfileobj(ProgressReader(incoming, meter.advance), outgoing, 1024 * 1024)
+        os.replace(temporary,target)
     finally:temporary.unlink(missing_ok=True)
     (Path(data_root)/'.pending-settings-reset.json').unlink(missing_ok=True)
     return str(target)
@@ -164,6 +218,7 @@ def apply_pending_setup(roots=None,settings=None):
             temporary=Path(temporary)
             ini=temporary/'settings.ini';ini.write_bytes(archive.read('settings.ini'))
             restored=QSettings(str(ini),QSettings.Format.IniFormat)
+            records = []
             for member in archive.infolist():
                 relative=PurePosixPath(member.filename)
                 if member.is_dir() or relative.parts[0] not in roots:continue
@@ -184,6 +239,27 @@ def apply_pending_setup(roots=None,settings=None):
                         except (ValueError,UnicodeError):pass
                     os.replace(replacement,destination)
                 finally:replacement.unlink(missing_ok=True)
+                if relative.parts[0] == 'data' and is_setup_record(PurePosixPath(*relative.parts[1:])):
+                    records.append((destination, PurePosixPath(*relative.parts[1:])))
+
+            def replace_missing(path, **kwargs):
+                relative, source = setup_placeholder(path, temporary, data, **kwargs)
+                destination = data / relative
+                if not destination.resolve().is_relative_to(data.resolve()):
+                    raise ValueError('The replacement path leaves the configuration folder.')
+                if not destination.is_file():
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    changed.append((destination, None))
+                    shutil.copyfile(source, destination)
+                return destination
+
+            for destination, relative in records:
+                try:
+                    document = json.loads(destination.read_bytes())
+                except (ValueError, UnicodeError):
+                    continue
+                if repair_setup_record(relative, document, Path.is_file, replace_missing):
+                    _atomic_write(destination, json.dumps(document, ensure_ascii=False).encode('utf-8'))
             settings.clear()
             for key in restored.allKeys():settings.setValue(key,rebase_setting(restored.value(key),mappings))
             settings.sync()

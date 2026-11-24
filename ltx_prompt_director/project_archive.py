@@ -20,6 +20,7 @@ from .media import (APP_CACHE, MEDIA_SUFFIXES, media_mime_from_header, media_suf
 
 from .missing_media import audio_source, placeholder
 from .models import Segment
+from .task_progress import ByteProgress, ProgressReader, report_progress
 
 MANIFEST = "project.json"
 
@@ -257,6 +258,9 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
             for index, (frame, segment) in enumerate(zip(payload["frames"], segments)):
                 if segment.kind == "text":
                     continue
+                start, end = 85 * index / len(segments), 85 * (index + 1) / len(segments)
+                stage = f"Packing clip {index + 1} of {len(segments)}"
+                report_progress(start, stage)
                 preview = Path(segment.preview_path)
                 if not preview.is_file():
                     preview = placeholder('preview')
@@ -293,7 +297,8 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                         input_archive.close()
                 else:
                     with original:
-                        frame["mediaDigest"] = _copy_to_archive(archive, member, original, digest=True)
+                        meter = ByteProgress(os.fstat(original.fileno()).st_size, stage, start, end)
+                        frame["mediaDigest"] = _copy_to_archive(archive, member, ProgressReader(original, meter.advance), digest=True)
                 frame["archiveSource"] = member
                 if segment.kind == "image":
                     # Persist original dimensions without decoding the image at each project load.
@@ -307,6 +312,7 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                     size = video_source_dimensions(segment.media_path) or getattr(segment, "_source_size", None)
                     if size:
                         frame["sourceSize"] = list(size)
+            report_progress(85, "Packing audio and references")
             for index, clip in enumerate(payload.get('conditioningAudio', {}).get('clips', [])):
                 source = audio_source(clip.get('media_path'), clip.get('source_duration'))
                 member = f'audio/{index:04d}{source.suffix.lower()}'
@@ -347,6 +353,7 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                 archive.writestr(member, data)
                 ref['archiveImage'] = member
                 ref['imageMime'] = mime
+            report_progress(93, "Packing grouped project assets")
             for index, source in enumerate(payload.get('combinedSources', [])):
                 member=f'combined-sources/{index:04d}.LTXD'
                 original = Path(source.get('projectPath', ''))
@@ -388,6 +395,7 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                 record['groupArchive_'+key]=packed[identity]
             # Legacy whole-project previews remain independent of group clips.
             payload["projectVersion"] = 11
+            report_progress(99, "Writing project manifest")
             archive.writestr(MANIFEST, json.dumps(payload, separators=(",", ":"), ensure_ascii=False), compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
         os.replace(temporary.name, target)
         for frame, segment in zip(payload["frames"], segments):
