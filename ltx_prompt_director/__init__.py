@@ -1,3 +1,3 @@
 """Prompt Director native desktop application."""
 
-__version__ = "1.13.0a230"
+__version__ = "1.13.0a231"

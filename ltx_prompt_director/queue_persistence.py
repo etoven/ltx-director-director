@@ -77,7 +77,7 @@ class QueueStore(QObject):
         for job in self.queue.jobs:
             row=clean({key:getattr(job,key) for key in _FIELDS})
             spec=row['portable'];previous=spec.get('previous_job')
-            if previous and outputs.get(previous) and spec.get('continuation'):
+            if previous and outputs.get(previous) and spec.get('continuation') and not spec.get('input_bundle'):
                 spec['continuation']['path']=outputs[previous]
             rows.append(row)
         panel=self.owner.render_queue_panel;selected=panel.selected_job()

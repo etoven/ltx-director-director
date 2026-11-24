@@ -1,7 +1,9 @@
 """Separately submitted groups resolve queued predecessors only after completion."""
+from pathlib import Path
 from unittest.mock import patch
 import pytest
 from PySide6.QtCore import QSettings
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from ltx_prompt_director import local_generation, ui
 from ltx_prompt_director.models import Segment
@@ -9,8 +11,21 @@ from ltx_prompt_director.models import Segment
 APP=QApplication.instance() or QApplication([])
 
 
+def wait_until(predicate):
+    for _ in range(500):
+        if predicate():
+            return
+        QTest.qWait(10)
+    assert predicate()
+
+
 @pytest.mark.parametrize('outcome', ['Complete','Failed','Cancelled'])
 def test_text_only_head_and_queued_group_chain(tmp_path, monkeypatch, outcome):
+    import shutil
+    from test_group_prompt_context import owner_fixture
+
+    _, _, movie = owner_fixture(tmp_path)
+    monkeypatch.setattr(ui, 'project_library_path', lambda: tmp_path / 'projects')
     model=tmp_path/'minimax_fl2va_pruned.safetensors';model.touch()
     profile=local_generation.default_profile()
     profile.update(video_model=str(model),video_variant='fl2va',video_duration=4)
@@ -31,11 +46,11 @@ def test_text_only_head_and_queued_group_chain(tmp_path, monkeypatch, outcome):
         w.render_queue.set_paused(True)
         def render(request, **kwargs):
             requests.append(request)
-            path=tmp_path/f'completed-{len(requests)}.mp4';path.write_bytes(b'fixture')
+            path=tmp_path/f'completed-{len(requests)}.mp4';shutil.copyfile(movie, path)
             return {'path':str(path)}
         def reference(path,marked,overlap,**kwargs):
             tails.append(path)
-            return dict(kind='video',path=path,audio_path=path,timeline_time=0,start=marked-overlap,duration=overlap)
+            return dict(kind='video',path=path,audio_path=path,timeline_time=0,start=(marked or 4)-overlap,duration=overlap)
         with patch('ltx_prompt_director.ui.run_request',side_effect=render),patch('ltx_prompt_director.video_extensions.continuation_reference',side_effect=reference),patch.object(w,'attach_group_video'),patch.object(w.project_preview_panel,'set_project'):
             for group in range(3):
                 w.render_scope.setCurrentIndex(w.render_scope.findData(group))
@@ -45,18 +60,21 @@ def test_text_only_head_and_queued_group_chain(tmp_path, monkeypatch, outcome):
             assert jobs[0].dependencies==()  # Text-only sequence head needs no start image.
             assert jobs[1].dependencies==(jobs[0].id,) and jobs[2].dependencies==(jobs[1].id,)
             assert all(job.state=='Waiting' for job in jobs) and not runs and not tails
-            w.render_queue.set_paused(False);APP.processEvents()
+            w.render_queue.set_paused(False);wait_until(lambda:len(runs)==1)
             assert len(runs)==1 and jobs[1].state=='Waiting'
             if outcome=='Complete':
                 for index in range(3):
+                    wait_until(lambda: len(runs) > index)
                     op,args,ready,failed=runs[index]
                     ready(op(*args));APP.processEvents()
                 assert all(job.state=='Complete' for job in jobs)
                 assert requests[0]['conditioning']==[] and requests[0]['references']==[]
-                assert tails==[jobs[0].output_path,jobs[1].output_path]
+                assert tails == [request['conditioning'][0]['path'] for request in requests[1:]]
                 for index in (1,2):
                     condition=requests[index]['conditioning'][0]
-                    assert condition['path']==jobs[index-1].output_path and condition['timeline_time']==0
+                    assert Path(condition['path']).is_relative_to(requests[index]['job_dir'])
+                    assert Path(condition['path']).read_bytes() == Path(jobs[index-1].output_path).read_bytes()
+                    assert condition['timeline_time']==0
                     assert 'audio_path' not in condition
                 assert all(request['profile']['video_variant']=='fl2va' for request in requests)
             else:
@@ -71,6 +89,7 @@ def test_text_only_head_and_queued_group_chain(tmp_path, monkeypatch, outcome):
 
 def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_path, monkeypatch):
     import json
+    import shutil
     from PIL import Image
     from ltx_prompt_director.local_conditioning import align_conditioning_timeline
     from ltx_prompt_director.local_worker import read_reference_video
@@ -95,6 +114,16 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
     try:
         window.set_project_type('minimax_frames')
         window.current_project_id = 'extension-fixture'
+        window.current_project_name = 'Queued project backup'
+        library_root = tmp_path / 'projects'
+        library_root.mkdir(exist_ok=True)
+        workflow = tmp_path / 'workflow.json'
+        workflow.write_text('{"nodes": []}', encoding='utf-8')
+        (library_root / 'extension-fixture.meta.json').write_text(json.dumps({
+            'id': window.current_project_id, 'name': window.current_project_name,
+            'previewVideoPath': str(movie), 'previewVideoName': movie.name,
+            'projectFiles': [{'name': workflow.name, 'path': str(workflow)}],
+        }), encoding='utf-8')
         window.output_width.setValue(1280)
         window.output_height.setValue(704)
         window.requested_length.setValue(4)
@@ -103,6 +132,12 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
             Segment('Closing image', str(end_path), str(end_path), 'image', 'end', 'End', 4, render_group=1),
         ]
         window.minimax_prompt_text = 'Continue from the attached clip and reach the closing image.'
+        from ltx_prompt_director.media import data_url
+        reference = tmp_path / 'unused-reference.png'
+        Image.new('RGB', (20, 12), 'red').save(reference)
+        window.minimax_reference_images = [
+            dict(kind='image', role='identity', name='Still reference', path=str(reference), image=data_url(str(reference)))
+        ]
         context = window.capture_render_group()
         window.render_group_options = {
             '0': dict(requestedLength=4, context=context, clip=dict(path=str(movie), duration=3.5, trim_start=12)),
@@ -115,34 +150,87 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
         job, = window.render_queue.jobs
         assert job.render_group == '1' and not job.dependencies
 
+        from ltx_prompt_director.video_job_bundle import job_directory
+        from ltx_prompt_director.project_archive import materialize_source, project_segments, read_project
+        wait_until(lambda: not job.packing_inputs)
+        assert job.state == 'Waiting', job.error
+        directory = job_directory(job.id)
+        from ltx_prompt_director.project_transfer import import_library_archives
+
+        standalone = tmp_path / 'standalone.ltxd'
+        shutil.copyfile(directory / 'inputs/project.ltxd', standalone)
+        original_image = end_path.read_bytes()
+        reference_data = data_url(str(reference))
+        reference_bytes = reference.read_bytes()
+        end_path.unlink()
+        reference.unlink()
+        workflow.unlink()
+        archived = read_project(standalone)
+        archived_segments = project_segments(archived, 'queued-bundle')
+        assert [item.prompt for item in archived_segments] == ['Opening', 'End']
+        assert archived['minimaxH3']['prompt'].startswith('Continue from the attached clip and reach the closing image.')
+        assert archived['minimaxH3']['referenceImages'][0]['image'] == reference_data
+        assert any(path.read_bytes() == reference_bytes for path in (directory / 'inputs/media').rglob('*.png'))
+        assert Path(materialize_source(archived_segments[1])).read_bytes() == original_image
+        assert Path(archived['renderGroupOptions']['0']['clip']['path']).read_bytes() == movie.read_bytes()
+        restored = tmp_path / 'restored-library'
+        restored.mkdir()
+        assert import_library_archives([standalone], restored, '') == (1, {}, [])
+        restored_meta = json.loads(next(restored.glob('*.meta.json')).read_text())
+        assert restored_meta['name'] == window.current_project_name
+        assert Path(restored_meta['projectFiles'][0]['path']).read_text() == '{"nodes": []}'
+        assert Path(restored_meta['previewVideoPath']).read_bytes() == movie.read_bytes()
+        window.segments[1].prompt = 'An edit made after queuing'
+        window.minimax_prompt_text = 'A different prompt'
+        records = json.loads((directory / 'inputs/segments.json').read_text())
+        assert [row['prompt'] for row in records] == ['End']
+        assert records[0]['media_path'].startswith('media/')
+
+        saved_prompt = (directory / 'inputs/prompt.txt').read_text()
+        assert 'Continue from the attached clip and reach the closing image.' in saved_prompt
         requests = []
         def capture(request, **kwargs):
             requests.append(request)
             return {'path': str(movie)}
 
         with patch.object(ui, 'run_request', side_effect=capture):
-            job.operation(*job.args)
-        job.portable = json.loads(json.dumps(job.portable))
-        window.queue_store.bind(job)
-        with patch.object(local_generation, 'run_request', side_effect=capture):
-            job.operation(*job.args)
+            window.prepare_queued_video(job)()
+            job.portable = json.loads(json.dumps(job.portable))
+            window.queue_store.bind(job)
+            window.prepare_queued_video(job)()
 
         assert len(requests) == 2
         for request in requests:
             assert request['references'] == []
+            assert request['prompt'] == saved_prompt
+            assert request['seed'] == requests[0]['seed'] >= 0
             assert (request['width'], request['height']) == (960, 544)
             assert 'conditioning_aspect' not in request
             incoming, ending = align_conditioning_timeline(request['conditioning'], request['duration'])
-            assert incoming['path'] == str(movie) and incoming['boundary'] == 'incoming'
+            assert Path(incoming['path']).is_relative_to(directory)
+            assert Path(incoming['path']).read_bytes() == movie.read_bytes()
+            assert incoming['boundary'] == 'incoming'
             assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 11
             assert incoming['start'] == pytest.approx(.5 + 3.5 - 22/24)
             frames = read_reference_video(incoming['path'], start=incoming['start'],
                                           duration=incoming['duration'], width=64, height=64)
             assert len(frames) == 11 and all(frame.getpixel((32, 32))[0] > 150 for frame in frames)
             assert 'audio_path' not in incoming
-            assert ending['path'] == str(end_path) and ending['role'] == 'end'
+            assert Path(ending['path']).is_relative_to(directory)
+            assert Path(ending['path']).read_bytes() == original_image and ending['role'] == 'end'
             assert ending['timeline_time'] * 24 == local_generation.align_h3_frames(4) - 1
 
+        manifest = json.loads((directory / 'render.json').read_text())
+        assert manifest['prompt_file'] == 'inputs/prompt.txt'
+        assert manifest['segments_file'] == 'inputs/segments.json'
+        assert manifest['starting_latent_file'] == 'starting-latent.safetensors'
+        assert all((directory / ref['path']).is_file() for ref in manifest['conditioning'])
+        replay, = window.render_queue.render_again(job.id)
+        wait_until(lambda: not replay.packing_inputs)
+        replay_directory = job_directory(replay.id)
+        assert (replay_directory / 'inputs/prompt.txt').read_bytes() == (directory / 'inputs/prompt.txt').read_bytes()
+
+        end_path.write_bytes(original_image)
         window.set_extension_transition(1, 0, 'cut')
         window.local_video_generate.click()
         assert window.render_queue.jobs[-1].portable['continuation'] is None

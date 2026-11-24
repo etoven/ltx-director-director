@@ -4162,6 +4162,7 @@ class MainWindow(QMainWindow):
         ])
         from .queue_persistence import QueueStore
         self.queue_store=QueueStore(self,project_library_path()/"render-queue.json")
+        self.render_queue.snapshot_video = self.snapshot_queued_video
         self.render_queue.prepare_video = self.prepare_queued_video
         self.render_queue.stage_video = self.stage_queued_video
         self.panel_rails.buttons[self.render_queue_dock].clicked.connect(self.open_selected_render_preview)
@@ -5623,8 +5624,84 @@ class MainWindow(QMainWindow):
         state=session.get('state',{})
         return state.get('segments',[]) if state.get('projectType')==workspace[2] else []
 
+    def snapshot_queued_video(self, job, original):
+        from .video_job_bundle import job_directory, snapshot
+
+        source = job_directory(original.id) if original else None
+        project = segments = project_name = None
+        library_root = project_library_path()
+        if source is None:
+            if job.project_id == self.current_project_id:
+                project = self.project_payload(include_media=False)
+                segments = copy.deepcopy(self.segments)
+                project_name = self.current_project_name
+            else:
+                project = library_root / f'{job.project_id}.LTXD'
+        job.portable['input_bundle'] = True
+        job.packing_inputs = True
+        job.message = 'Saving render inputs…'
+
+        def done(error=None):
+            job.packing_inputs = False
+            if job.state != 'Waiting':
+                return
+            job.message = ''
+            if error:
+                job.state = 'Failed'
+                job.error = f'Could not save queued video inputs: {error}'
+                job.portable.pop('input_bundle', None)
+                if job.failed:
+                    job.failed(job.error)
+                job.operation = job.finished = job.failed = job.progress = job.started = job.cancelled = None
+                job.args = ()
+            else:
+                # Render Again also snapshots the original bundle, including
+                # its authored inputs and resolved seed.
+                for key in ('request', 'segments', 'references', 'outgoing', 'continuation'):
+                    job.portable.pop(key, None)
+            self.render_queue.changed.emit()
+            self.render_queue._advance()
+
+        metadata = library_root / f'{job.project_id}.meta.json'
+        args = (job_directory(job.id), copy.deepcopy(job.portable), project, segments, source, metadata, project_name)
+        self.start_disk_job(snapshot, args, lambda _: done(), done, serialized=True, activity=('Render', 'Saving inputs'))
+
+    def prepare_bundled_video(self, job):
+        from .video_job_bundle import job_directory, render_inputs
+
+        directory = job_directory(job.id)
+        previous = job.portable.get('previous_job')
+        # Render Again remaps the queue dependency to the new take.
+        if job.dependencies and previous not in job.dependencies:
+            previous = job.dependencies[-1]
+        parent = next((candidate for candidate in self.render_queue.jobs if candidate.id == previous), None)
+        predecessor = parent.output_path if parent else self.render_queue._removed_outputs.get(previous, '')
+        profile = load_profile(self.settings)
+        cache = copy.deepcopy(self.video_render_cache) if job.project_id == self.current_project_id else {}
+
+        def render():
+            from .render_cache import cached_render
+            from .video_job_bundle import reuse_video_artifacts
+
+            if job.cancel.is_set():
+                raise InterruptedError('Video render cancelled.')
+            request, records = render_inputs(directory, profile, predecessor, job.cancel)
+            group = int(job.render_group or 0)
+            result = cached_render(cache, group, request, records, lambda: run_request(request, cancel=job.cancel),
+                                   job.cancel, media_root=directory)
+            if result.get('reused'):
+                result = reuse_video_artifacts(directory, result)
+            if job.intermediate:
+                from .video_extensions import add_block_thumbnails
+                result = add_block_thumbnails(result, request['duration'], job.cancel)
+            return {**result, '_timeline_attachment_revision': job.portable.get('attachment_revision', 0)}
+
+        return render
+
     def prepare_queued_video(self, job):
         """Capture current editor data before the worker reads media or encodes inputs."""
+        if job.portable.get('input_bundle'):
+            return self.prepare_bundled_video(job)
         spec = copy.deepcopy(job.portable)
         request = spec['request']
         request['profile'] = {**load_profile(self.settings), **request.get('profile', {})}

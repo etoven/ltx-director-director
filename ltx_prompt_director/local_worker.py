@@ -549,14 +549,18 @@ def video_generation(request):
             install_fl2va_video_conditioning(pipe, video_conditions, emit, image_conditions=image_conditions)
         from .local_memory import snapshot,observe
         initial=snapshot('conditioning and sampling')
-        video, audio = pipe(**args)
+        from .local_video_artifacts import VideoArtifacts
+        artifacts = VideoArtifacts(root)
+        with artifacts.capture(pipe):
+            video, audio = pipe(**args)
         observe(request,'video/audio decoded',initial['allocated'] if initial else 0)
         progress('Encoding finished video…', 97)
         path = root / 'video.mp4'
         if variant == 'fl2va' and len(video) != count:
             raise ValueError(f'MiniMax decoded {len(video)} frames for a {count}-frame Keyframes render.')
         write_video_audio(video=video, audio=audio, output_path=str(path), fps=24, audio_sample_rate=32000)
-        emit('result', path=str(path), media='video', duration=count / 24, seed=seed,
+        files = artifacts.transport_files() if request.get('transport_video_artifacts') else {}
+        emit('result', path=str(path), media='video', duration=count / 24, seed=seed, **files,
              completed_steps=completed_steps[0], sampling_steps=steps, diagnostic=bool(diagnostic_steps))
 
 

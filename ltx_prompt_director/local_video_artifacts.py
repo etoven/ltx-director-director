@@ -1,0 +1,100 @@
+"""Capture the exact H3 noise tensors and visual encoder inputs for a render."""
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import shutil
+from zipfile import ZipFile, ZIP_STORED
+
+
+class VideoArtifacts:
+    def __init__(self, root):
+        self.root = root
+        self.latent = root / 'starting-latent.safetensors'
+        self.frames = root / 'conditioning-frames'
+        self.batches = []
+        self.unit = None
+        self.inside_video = False
+
+    def initialize(self, shared):
+        from safetensors.torch import load_file, save_file
+
+        keys = ('video_latents', 'audio_latents')
+        if self.latent.is_file():
+            saved = load_file(str(self.latent))
+            for key in keys:
+                expected = shared[key]
+                if saved[key].shape != expected.shape or saved[key].dtype != expected.dtype:
+                    raise ValueError(f'Saved starting latent does not match this render: {key}')
+                expected.copy_(saved[key])
+        else:
+            temporary = self.latent.with_suffix('.tmp')
+            save_file({key: shared[key].detach().cpu().contiguous() for key in keys}, str(temporary))
+            temporary.replace(self.latent)
+
+    def save_frames(self, frames):
+        number = len(self.batches) + 1
+        directory = self.frames / f'{number:03d}'
+        directory.mkdir(parents=True)
+        self.batches.append(dict(directory=directory.name, encoder=self.unit, frames=len(frames)))
+        for index, frame in enumerate(frames):
+            frame.save(directory / f'{index:04d}.png', format='PNG', compress_level=1)
+
+    @contextmanager
+    def capture(self, pipe):
+        shutil.rmtree(self.frames, ignore_errors=True)
+        self.frames.mkdir()
+        from PIL import Image
+
+        preprocess_image = pipe.preprocess_image
+        preprocess_video = pipe.preprocess_video
+        run_unit = pipe.unit_runner
+        original = {name: vars(pipe)[name] for name in ('preprocess_image', 'preprocess_video', 'unit_runner')
+                    if name in vars(pipe)}
+
+        def image(value, *args, **kwargs):
+            if self.unit and not self.inside_video and isinstance(value, Image.Image):
+                self.save_frames([value])
+            return preprocess_image(value, *args, **kwargs)
+
+        def video(values, *args, **kwargs):
+            if self.unit and values and isinstance(values[0], Image.Image):
+                self.save_frames(values)
+            self.inside_video = True
+            try:
+                return preprocess_video(values, *args, **kwargs)
+            finally:
+                self.inside_video = False
+
+        def unit_runner(unit, *args, **kwargs):
+            name = type(unit).__name__
+            conditioning = ('MiniMaxH3Unit_KeyframeEncoder', 'MiniMaxH3Unit_ReferenceEncoder',
+                            'MiniMaxH3Unit_VideoRetakeEmbedder')
+            self.unit = name.removeprefix('MiniMaxH3Unit_') if name in conditioning else None
+            try:
+                result = run_unit(unit, *args, **kwargs)
+                if name == 'MiniMaxH3Unit_NoiseInitializer':
+                    self.initialize(result[0])
+                return result
+            finally:
+                self.unit = None
+
+        pipe.preprocess_image = image
+        pipe.preprocess_video = video
+        pipe.unit_runner = unit_runner
+        try:
+            yield
+        finally:
+            for name in ('preprocess_image', 'preprocess_video', 'unit_runner'):
+                if name in original:
+                    setattr(pipe, name, original[name])
+                else:
+                    delattr(pipe, name)
+            (self.frames / 'index.json').write_text(json.dumps(self.batches, indent=2), encoding='utf-8')
+
+    def transport_files(self):
+        path = self.root / 'conditioning-frames.zip'
+        with ZipFile(path, 'w', compression=ZIP_STORED) as archive:
+            for frame in sorted(self.frames.rglob('*')):
+                if frame.is_file():
+                    archive.write(frame, frame.relative_to(self.frames).as_posix())
+        return dict(starting_latent=str(self.latent), conditioning_archive=str(path))

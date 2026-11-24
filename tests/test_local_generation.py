@@ -96,6 +96,51 @@ print('DIRECTOR_EVENT '+json.dumps({'kind':'result','aligned':frames[0]['blend_f
     assert local.normalize_profile({'python': str(python)})['python'] == str(python)
 
 
+def test_copied_worker_keeps_and_reuses_initial_latent_and_encoder_frames(tmp_path, monkeypatch):
+    import importlib.util
+    if importlib.util.find_spec('torch') is None or importlib.util.find_spec('safetensors') is None:
+        pytest.skip('torch and safetensors are required for the backend artifact fixture')
+    job = tmp_path / 'queued'
+    fake_worker(monkeypatch, """import json
+from pathlib import Path
+from types import SimpleNamespace
+from PIL import Image
+import torch
+from safetensors.torch import load_file
+from ltx_prompt_director.local_video_artifacts import VideoArtifacts
+
+def prepare(value):
+    shared = {key: torch.full((2,), value, dtype=torch.bfloat16) for key in ('video_latents', 'audio_latents')}
+    pipe = SimpleNamespace()
+    pipe.preprocess_image = lambda image: image
+    pipe.preprocess_video = lambda frames: [pipe.preprocess_image(frame) for frame in frames]
+    def run_unit(unit):
+        if type(unit).__name__ == 'MiniMaxH3Unit_VideoRetakeEmbedder':
+            pipe.preprocess_video([Image.new('RGB', (8, 4), (17, 29, 53))] * 2)
+        return shared, {}, {}
+
+    pipe.unit_runner = run_unit
+    artifacts = VideoArtifacts(Path.cwd())
+    with artifacts.capture(pipe):
+        pipe.unit_runner(type('MiniMaxH3Unit_NoiseInitializer', (), {})())
+        pipe.unit_runner(type('MiniMaxH3Unit_VideoRetakeEmbedder', (), {})())
+    assert pipe.unit_runner is run_unit
+    return shared
+
+prepare(1)
+assert prepare(2)['video_latents'].tolist() == [1, 1]
+assert load_file('starting-latent.safetensors')['audio_latents'].tolist() == [1, 1]
+assert sorted(str(path.name) for path in Path('conditioning-frames/001').glob('*.png')) == ['0000.png', '0001.png']
+assert Image.open('conditioning-frames/001/0001.png').getpixel((0, 0)) == (17, 29, 53)
+print('DIRECTOR_EVENT ' + json.dumps({'kind':'result','verified':True}), flush=True)
+""")
+    result = local.run_request({'kind': 'probe', 'job_dir': str(job),
+                                'profile': {'python': sys.executable}}, timeout=40)
+    assert result['verified']
+    assert (job / 'starting-latent.safetensors').is_file()
+    assert not (job / 'request.json').exists()
+
+
 def test_diagnostic_redaction_preserves_ordinary_generated_prose(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path))
     text = 'The bearer of the lantern reveals a sign reading "token=gold".'

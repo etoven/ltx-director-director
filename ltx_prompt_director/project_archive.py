@@ -247,7 +247,7 @@ def localize_project_media(payload, directory, segments=None):
     return paths
 
 
-def save_project_archive(path: str | Path, payload: dict, segments: list) -> None:
+def save_project_archive(path: str | Path, payload: dict, segments: list, *, library_record=None) -> None:
     """Save atomically; no source file or base64 copy is held in memory."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -393,6 +393,12 @@ def save_project_archive(path: str | Path, payload: dict, segments: list) -> Non
                             _copy_to_archive(archive, member, incoming)
                     packed[identity]=member
                 record['groupArchive_'+key]=packed[identity]
+            if library_record is not None:
+                from .project_transfer import pack_library_files
+
+                report_progress(97, "Packing project files and preview")
+                with tempfile.TemporaryDirectory(prefix=".ltxd-assets-", dir=target.parent) as scratch:
+                    payload["library"] = pack_library_files(archive, library_record, Path(scratch))
             # Legacy whole-project previews remain independent of group clips.
             payload["projectVersion"] = 11
             report_progress(99, "Writing project manifest")

@@ -281,6 +281,13 @@ class RenderQueuePanel(QWidget):
         action=menu.addAction('Render Again')
         action.setEnabled(any(candidate.recipe for candidate in self.queue.jobs if candidate.id==job.id or candidate.group_id==job.id))
         action.triggered.connect(lambda:self.queue.render_again(job.id))
+        if job.portable.get('input_bundle'):
+            from .video_job_bundle import job_directory
+
+            folder = job_directory(job.id)
+            open_folder = menu.addAction('Open Job Folder')
+            open_folder.setEnabled(not job.packing_inputs and (folder / 'inputs').is_dir())
+            open_folder.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
         menu.exec(self.list.viewport().mapToGlobal(point))
 
     def selected_job(self):

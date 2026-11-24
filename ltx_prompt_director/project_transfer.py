@@ -59,6 +59,36 @@ def _project_files(record, preview):
     return files
 
 
+def pack_library_files(archive, record, scratch, files=None, advance=lambda _size: None):
+    """Embed project files and preview in a library-importable LTXD manifest."""
+    preview = record.get("previewVideoPath")
+    if files is None:
+        files = _project_files(record, preview)
+    library = {key: record[key] for key in LIBRARY_FIELDS if key in record}
+    if preview:
+        name = record.get("previewVideoName") or Path(preview).name
+        source_file = Path(preview)
+        if not source_file.is_file():
+            source_file = orphan_file(source_file, scratch, kind="video")
+            name = Path(name).stem + source_file.suffix
+        member = "library-transfer/preview/" + safe_media_filename(name, "Preview", suffix=source_file.suffix)
+        with source_file.open("rb") as stream:
+            _copy_to_archive(archive, member, ProgressReader(stream, advance))
+        library.update(previewVideoName=name, archivePreviewVideo=member)
+    library["projectFiles"] = []
+    for index, file in enumerate(files):
+        source_file = Path(file["path"])
+        name = file.get("name") or source_file.name
+        if not source_file.is_file():
+            source_file = orphan_file(source_file, scratch)
+            name = Path(name).stem + source_file.suffix
+        member = f"library-transfer/files/{index}/" + safe_media_filename(name, "Attachment", suffix=source_file.suffix)
+        with source_file.open("rb") as stream:
+            _copy_to_archive(archive, member, ProgressReader(stream, advance))
+        library["projectFiles"].append({"name": name, "archiveFile": member})
+    return library
+
+
 def _pack_group_attachments(portable, payload, attachments, scratch):
     """Carry forward the latest group clips, including changes recorded in the library."""
     for group, entry in attachments.items():
@@ -169,29 +199,7 @@ def _write_portable_project(target, record, start=0, end=99):
 
         _pack_group_attachments(portable, payload, record.get("groupAttachments") or {}, scratch)
         _pack_orphans(portable, payload, scratch)
-        library = {key: record[key] for key in LIBRARY_FIELDS if key in record}
-        if preview:
-            name = record.get("previewVideoName") or Path(preview).name
-            source_file = Path(preview)
-            if not source_file.is_file():
-                source_file = orphan_file(source_file, scratch, kind="video")
-                name = Path(name).stem + source_file.suffix
-            member = "library-transfer/preview/" + safe_media_filename(name, "Preview", suffix=source_file.suffix)
-            with source_file.open("rb") as stream:
-                _copy_to_archive(portable, member, ProgressReader(stream, meter.advance))
-            library.update(previewVideoName=name, archivePreviewVideo=member)
-        library["projectFiles"] = []
-        for index, file in enumerate(files):
-            source_file = Path(file["path"])
-            name = file.get("name") or source_file.name
-            if not source_file.is_file():
-                source_file = orphan_file(source_file, scratch)
-                name = Path(name).stem + source_file.suffix
-            member = f"library-transfer/files/{index}/" + safe_media_filename(name, "Attachment", suffix=source_file.suffix)
-            with source_file.open("rb") as stream:
-                _copy_to_archive(portable, member, ProgressReader(stream, meter.advance))
-            library["projectFiles"].append({"name": name, "archiveFile": member})
-        payload["library"] = library
+        payload["library"] = pack_library_files(portable, record, scratch, files, meter.advance)
         payload.pop("downloadDirectory", None)
         payload.pop("videoRenderCache", None)
         portable.writestr(MANIFEST, json.dumps(payload, ensure_ascii=False), compress_type=zipfile.ZIP_DEFLATED)

@@ -48,13 +48,14 @@ class RenderJob:
     expected_seconds: float | None = None
     started_at: float | None = None
     elapsed_seconds: float | None = None
+    packing_inputs: bool = field(default=False, repr=False)
     reused: bool = False
     remote_target: dict = field(default_factory=dict,repr=False)
 
     @property
     def progress_event(self):
         if self.state=='Waiting':
-            return dict(percent=None,eta_seconds=None,message='Pending')
+            return dict(percent=None,eta_seconds=None,message=self.message or 'Pending')
         return dict(percent=self.percent,
                     eta_seconds=self.eta_seconds if self.state=='Rendering' else None,
                     message=self.message or 'Preparing…')
@@ -71,6 +72,7 @@ class RenderQueue(QObject):
 
     def __init__(self,executor,parent=None):
         super().__init__(parent);self.executor=executor;self.jobs=[];self.active=None
+        self.snapshot_video = None
         self.prepare_video = None
         self.stage_video = None
         self.paused=False;self.closing=False
@@ -116,7 +118,7 @@ class RenderQueue(QObject):
             else:estimate=fallback
             job.expected_seconds=estimate
 
-    def enqueue(self,operation,args,finished,failed,*,title,project_id='',source='local',model='',kind='Image',details='',progress=None,cancel=None,started=None,cancelled=None,group_id='',group_title='',dependencies=(),intermediate=False,workspace_key=(),generation_number=0,mode='',remote_target=None,render_group=None,replay_factory=None,force_render=False,portable=None):
+    def enqueue(self,operation,args,finished,failed,*,title,project_id='',source='local',model='',kind='Image',details='',progress=None,cancel=None,started=None,cancelled=None,group_id='',group_title='',dependencies=(),intermediate=False,workspace_key=(),generation_number=0,mode='',remote_target=None,render_group=None,replay_factory=None,force_render=False,portable=None,bundle_source=None):
         if self.closing:raise RuntimeError('Render queue is closing')
         job=RenderJob(title,str(project_id or ''),source,model,kind,details,
                       operation=operation,args=args,finished=finished,failed=failed,
@@ -130,7 +132,10 @@ class RenderQueue(QObject):
         job.recipe=dict(operation=operation,args=args,finished=finished,failed=failed,progress=progress,
             started=started,cancelled=cancelled,factory=replay_factory)
         if cancel is not None:job.cancel=cancel
-        self.jobs.append(job);self.changed.emit();self._advance()
+        self.jobs.append(job)
+        if self.snapshot_video and job.portable.get('type') == 'video':
+            self.snapshot_video(job, bundle_source)
+        self.changed.emit();self._advance()
         return job
 
     def set_paused(self,paused):
@@ -160,6 +165,8 @@ class RenderQueue(QObject):
             self.cancel_job(job.id);QTimer.singleShot(0,self._advance);return
         if any(state!='Complete' for state in parents):return
         if job.cancel.is_set():self.cancel_job(job.id);QTimer.singleShot(0,self._advance);return
+        if job.packing_inputs:
+            self._release_gpu();return
         if job.source=='local':self._admit_local(job)
         else:self._start_job(job)
 
@@ -380,7 +387,8 @@ class RenderQueue(QObject):
                     dependencies=tuple(mapping[key].id if key in mapping else key for key in original.dependencies),
                     intermediate=original.intermediate,workspace_key=original.workspace_key,generation_number=original.generation_number,
                     mode=original.mode,remote_target=original.remote_target,render_group=original.render_group,
-                    replay_factory=recipe.get('factory'),force_render=True,portable=portable)
+                    replay_factory=recipe.get('factory'),force_render=True,portable=portable,
+                    bundle_source=original if original.portable.get('input_bundle') else None)
                 if recipe.get("rebind"):recipe["rebind"](job)
                 root=recipe.get("origin_id",original.id)
                 job.recipe["origin_id"]=root

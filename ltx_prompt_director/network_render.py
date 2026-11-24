@@ -20,6 +20,7 @@ SERVICE='_promptdirector._tcp.local.'
 CHUNK=256*1024
 MAX_FILE=4*1024**3
 MEDIA={'.png','.jpg','.jpeg','.webp','.mp4','.mov','.mkv','.webm','.wav','.mp3','.flac','.ogg','.rgb'}
+VIDEO_ARTIFACTS={'.safetensors','.zip'}
 
 
 def json_message(connection,value):connection.send(json.dumps(value,ensure_ascii=False))
@@ -33,9 +34,9 @@ def receive_json(connection,timeout=None):
     return result
 
 
-def map_files(value,files,root=None):
-    if isinstance(value,dict):return {k:v if k in {'prompt','text','message','name','details'} else map_files(v,files,root) for k,v in value.items() if k not in {'hf_token','api_key','access_token','worker_job_id','job_dir'}}
-    if isinstance(value,list):return [map_files(v,files,root) for v in value]
+def map_files(value,files,root=None,*,artifacts=False):
+    if isinstance(value,dict):return {k:v if k in {'prompt','text','message','name','details'} else map_files(v,files,root,artifacts=artifacts) for k,v in value.items() if k not in {'hf_token','api_key','access_token','worker_job_id','job_dir'}}
+    if isinstance(value,list):return [map_files(v,files,root,artifacts=artifacts) for v in value]
     if root is not None and isinstance(value,str) and value.startswith(('data:image/','data:video/','data:audio/')):
         import mimetypes
         header,encoded=value.split(',',1);suffix=mimetypes.guess_extension(header[5:].split(';')[0]) or ''
@@ -45,7 +46,7 @@ def map_files(value,files,root=None):
         if len(data)>MAX_FILE:raise ValueError('Inline reference media is too large.')
         key=uuid4().hex;path=Path(root)/(key+suffix);path.write_bytes(data);files[key]=path
         return {'$asset':key}
-    if isinstance(value,str) and 0<len(value)<4096 and Path(value).suffix.lower() in MEDIA:
+    if isinstance(value,str) and 0<len(value)<4096 and Path(value).suffix.lower() in (MEDIA | VIDEO_ARTIFACTS if artifacts else MEDIA):
         try:
             path=Path(value)
             if path.is_file():
@@ -73,9 +74,9 @@ def send_file(connection,key,path,cancel=None):
             connection.send(data)
 
 
-def receive_file(connection,header,root,cancel=None):
+def receive_file(connection,header,root,cancel=None,*,artifacts=False):
     size=header.get('size');suffix=header.get('suffix')
-    if not isinstance(size,int) or not 0<=size<=MAX_FILE or suffix not in MEDIA:raise ValueError('Invalid network render file.')
+    if not isinstance(size,int) or not 0<=size<=MAX_FILE or suffix not in (MEDIA | VIDEO_ARTIFACTS if artifacts else MEDIA):raise ValueError('Invalid network render file.')
     path=Path(root)/(uuid4().hex+suffix)
     try:
         with path.open('wb') as stream:
@@ -128,7 +129,7 @@ def _run_legacy_request(request,target,on_event,cancel,timeout):
                 try:message=receive_json(connection,.2)
                 except TimeoutError:continue
                 kind=message.get('type')
-                if kind=='file':incoming[message['id']]=receive_file(connection,message,root,cancel)
+                if kind=='file':incoming[message['id']]=receive_file(connection,message,root,cancel,artifacts=True)
                 elif kind=='event':
                     if on_event:on_event(restore_files(message['event'],incoming))
                 elif kind=='result':return restore_files(message['result'],incoming)
@@ -167,6 +168,13 @@ def run_remote_request(request,target,on_event,cancel,timeout):
     from .local_generation import data_root
     from .remote_jobs import FEATURE,read_receipt,save_receipt
     target=dict(target);record=REMOTE_JOB_RECORD.get()
+    directory = request.get('job_dir')
+    if record and record.get('portable', {}).get('input_bundle'):
+        from .video_job_bundle import job_directory
+        directory = job_directory(record['id'])
+    if directory:
+        from .video_job_bundle import store_remote_artifacts
+        request = {**request, 'transport_video_artifacts': True}
     request_id=(record or {}).get('portable',{}).get('remote_request_id') or uuid4().hex
     resume_only=bool((record or {}).get('portable',{}).get('remote_resume_only'))
     if resume_only:target['features']=list(set(target.get('features',[]))|{FEATURE})
@@ -180,7 +188,8 @@ def run_remote_request(request,target,on_event,cancel,timeout):
             json_message(connection,dict(type='describe',token=target['token']))
             target['features']=receive_json(connection,10).get('features',[])
     if FEATURE not in target['features']:
-        return _run_legacy_request(request,target,on_event,cancel,timeout)
+        result = _run_legacy_request(request,target,on_event,cancel,timeout)
+        return store_remote_artifacts(Path(directory), result) if directory else result
     receipt=receipt or dict(request_id=request_id,record=record,target={'name':target.get('name'),'url':target['url']},status='created')
     if record:save_receipt(request_id,receipt)  # durable identity before host submission
     root=data_root()/'remote'/request_id;root.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -218,11 +227,13 @@ def run_remote_request(request,target,on_event,cancel,timeout):
                             action='resume';announced=False
                             receipt.update(status='submitted',host_job_id=message.get('job_id'))
                             if record:save_receipt(request_id,receipt)
-                        elif kind=='file':incoming[message['id']]=receive_file(connection,message,root,cancel)
+                        elif kind=='file':incoming[message['id']]=receive_file(connection,message,root,cancel,artifacts=True)
                         elif kind=='event':
                             if on_event:on_event(restore_files(message['event'],incoming))
                         elif kind=='result':
                             result=restore_files(message['result'],incoming)
+                            if directory:
+                                result = store_remote_artifacts(Path(directory), result)
                             receipt.update(status='downloaded',result=result)
                             if record:save_receipt(request_id,receipt)
                             with contextlib.suppress(Exception):json_message(connection,dict(type='ack'))
@@ -380,7 +391,7 @@ class NetworkRenderController(QObject):
             for sequence,kind,value in mailbox.updates(cursor):
                 if kind=='retry':json_message(connection,dict(type='not_found'));return
                 if kind=='error':json_message(connection,dict(type='error',message=str(value)));return
-                outgoing={};encoded=map_files(value,outgoing)
+                outgoing={};encoded=map_files(value,outgoing,artifacts=kind=='result')
                 for key,path in outgoing.items():send_file(connection,key,path)
                 if kind=='result':
                     json_message(connection,dict(type='result',result=encoded))
@@ -452,7 +463,11 @@ class NetworkRenderController(QObject):
             validate_profile(config,request['kind'])
             # Build a strict request, excluding caller-controlled runtime/execution paths.
             allowed_request={'kind','prompt','source','references','width','height','duration','steps','seed','segments','conditioning','reference_images','referenceImages','fps','audio','transition','continuation'}
+            transport_artifacts = request['kind'] == 'video' and request.get('transport_video_artifacts') is True
             request={key:value for key,value in request.items() if key in allowed_request}
+            if transport_artifacts:
+                request['transport_video_artifacts'] = True
+                request['job_dir'] = str(root)
             request['profile']=config
             events=mailbox;accepted=queue.Queue()
             self.submit_requested.emit(dict(type='render',request=request,events=events,accepted=accepted))

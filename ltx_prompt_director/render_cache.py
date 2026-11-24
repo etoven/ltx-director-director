@@ -36,12 +36,19 @@ def file_identity(path):
     except OSError:return None
 
 
-def block_signature(request,segments,previous_token=''):
+def block_signature(request,segments,previous_token='',*,media_root=None):
     profile=request.get('profile',{})
     selected={key:value for key,value in profile.items() if key.startswith('video_') and not key.startswith('video_preview') and key!='video_duration'}
     references=copy.deepcopy(request.get('references',[]))
     conditioning = copy.deepcopy(request.get('conditioning', []))
     media=[]
+    def input_media(path):
+        if media_root is not None and Path(path).is_relative_to(media_root):
+            # Bundled originals live under content-hash directories. Their job
+            # ID and copy timestamps do not describe the generation input.
+            return Path(path).relative_to(media_root).as_posix()
+        media.append([path,file_identity(path)])
+        return path
     for index,reference in enumerate(conditioning + references):
         for field in tuple(reference):
             if field.startswith('archive'):reference.pop(field,None)
@@ -49,7 +56,7 @@ def block_signature(request,segments,previous_token=''):
         for key in ('path','audio_path'):
             if reference.get(key):
                 if previous:reference[key]='<previous-block>'
-                else:media.append([reference[key],file_identity(reference[key])])
+                else:reference[key]=input_media(reference[key])
     records=[]
     for segment in segments:
         records.append({key:value for key,value in segment.to_dict().items()
@@ -57,10 +64,10 @@ def block_signature(request,segments,previous_token=''):
         # Origin labels are archive metadata, not model inputs. Keep the
         # original empty fields so existing block signatures remain compatible.
         records[-1]['source_project_id']='';records[-1]['source_prompt_type']=''
-        if segment.media_path:media.append([segment.media_path,file_identity(segment.media_path)])
+        if segment.media_path:records[-1]['media_path']=input_media(segment.media_path)
     for key in ('video_model',):
         if selected.get(key):media.append([selected[key],file_identity(selected[key])])
-    value=dict(request={key:value for key,value in request.items() if key not in {'profile','references','conditioning'}},
+    value=dict(request={key:value for key,value in request.items() if key not in {'profile','references','conditioning','job_dir'}},
                profile=selected,references=references,conditioning=conditioning,segments=records,media=media,previous=previous_token)
     if profile.get('video_variant') == 'fl2va' and conditioning:
         value['conditioning_geometry'] = 'native-crop-to-output-aspect'
@@ -76,8 +83,8 @@ def block_signature(request,segments,previous_token=''):
     return hashlib.sha256(json.dumps(canonical(value),sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
 
 
-def cached_render(cache,group,request,segments,render,cancel,previous_token=''):
-    signature=block_signature(request,segments,previous_token)
+def cached_render(cache,group,request,segments,render,cancel,previous_token='',*,media_root=None):
+    signature=block_signature(request,segments,previous_token,media_root=media_root)
     entry=cache.get(str(group),{})
     if not isinstance(entry,dict):entry={}
     result=entry.get('result',{})
@@ -85,7 +92,11 @@ def cached_render(cache,group,request,segments,render,cancel,previous_token=''):
     path=result.get('path','')
     if (not FORCE_RENDER.get() and path and Path(path).is_file() and entry.get('signature')==signature and entry.get('identity')==file_identity(path)
             and file_identity(path) is not None):
-        return {**result,'reused':True,'_cache_record':entry}
+        if media_root is None:
+            return {**result,'reused':True,'_cache_record':entry}
+        source = Path(path).parent
+        if (source / 'starting-latent.safetensors').is_file() and (source / 'conditioning-frames' / 'index.json').is_file():
+            return {**result,'reused':True,'_cache_record':entry}
     if cancel.is_set():raise RuntimeError('Video render cancelled.')
     result=render()
     path=Path(result['path'])

@@ -196,8 +196,9 @@ def _run_request(request, on_event=None, cancel=None, timeout=None, manager=None
     if not Path(python).is_file():
         raise RuntimeError('Prepare the local engine in Settings → Local models, or select an inference Python interpreter.')
     root = data_root()
-    job = root / 'jobs' / uuid4().hex
-    job.mkdir(parents=True, mode=0o700)
+    run_id = uuid4().hex
+    job = Path(request['job_dir']) if request.get('job_dir') else root / 'jobs' / run_id
+    job.mkdir(parents=True, mode=0o700, exist_ok=True)
     request = {**request, 'profile': profile, 'job_dir': str(job)}
     path = job / 'request.json'
     env = dict(os.environ, PYTHONUNBUFFERED='1', TOKENIZERS_PARALLELISM='false',
@@ -255,7 +256,7 @@ def _run_request(request, on_event=None, cancel=None, timeout=None, manager=None
     readers = []
     keep_session=False
     result_event=None;error_event=None
-    if manager is not None:request['worker_job_id']=job.name
+    if manager is not None:request['worker_job_id']=run_id
     try:
         path.write_text(json.dumps(request), encoding='utf-8')
         if os.name != 'nt': path.chmod(0o600)
@@ -291,7 +292,7 @@ def _run_request(request, on_event=None, cancel=None, timeout=None, manager=None
             except queue.Empty: continue
             if event is None:
                 ended += 1; continue
-            if event.get('job_id') and event['job_id']!=job.name:continue
+            if event.get('job_id') and event['job_id']!=run_id:continue
             event = deliver(event)
             if event.get('kind') == 'log':
                 tail.append(event.get('message', '')); tail = tail[-12:]

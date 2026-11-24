@@ -68,7 +68,17 @@ def test_remote_video_and_flux_transfer_conditioning_live_frames_eta_and_result(
         while not gate.wait(.01):
             if cancel.is_set():raise InterruptedError('Cancelled')
         output=tmp_path/('output.mp4' if kind=='video' else 'output.png');output.write_bytes(b'fixture output '+kind.encode())
-        return dict(path=str(output),media=kind)
+        result = dict(path=str(output), media=kind)
+        if request.get('transport_video_artifacts'):
+            from zipfile import ZipFile
+            latent = tmp_path / 'starting-latent.safetensors'
+            latent.write_bytes(b'latent fixture')
+            frames = tmp_path / 'frames.zip'
+            with ZipFile(frames, 'w') as archive:
+                archive.writestr('index.json', '[]')
+                archive.writestr('001/0000.png', b'frame fixture')
+            result.update(starting_latent=str(latent), conditioning_archive=str(frames))
+        return result
     monkeypatch.setattr(local_generation,'run_request',inference)
     owner=Window();controller=NetworkRenderController(owner);owner.show()
     target=dict(id='peer',name='Etoven-PC2',url=f'ws://127.0.0.1:{controller.server.socket.getsockname()[1]}',token=controller.token,profile=public_profile(profile))
@@ -85,6 +95,9 @@ def test_remote_video_and_flux_transfer_conditioning_live_frames_eta_and_result(
     source=tmp_path/'conditioning.mp4';source.write_bytes(b'preceding video')
     audio=tmp_path/'conditioning.wav';audio.write_bytes(b'aligned audio')
     request=dict(kind=kind,prompt='Keep authored direction.',profile=dict(video_variant='fl2va',video_steps=4),conditioning=[dict(path=str(source),audio_path=str(audio),duration=22/24,timeline_time=0)])
+    bundle = tmp_path / 'queued-job'
+    if kind == 'video':
+        request['job_dir'] = str(bundle)
     def client():
         try:result.append(run_remote_request(request,dict(target),events.append,threading.Event(),30))
         except Exception as error:errors.append(error)
@@ -106,6 +119,11 @@ def test_remote_video_and_flux_transfer_conditioning_live_frames_eta_and_result(
         wait_for(lambda:result or errors);assert not errors
         assert Path(result[0]['path']).read_bytes()==b'fixture output '+kind.encode()
         assert Path(result[0]['path'])!=tmp_path/('output.mp4' if kind=='video' else 'output.png')
+        if kind == 'video':
+            assert Path(seen[0]['conditioning'][0]['path']).parent == Path(seen[0]['job_dir'])
+            assert Path(result[0]['path']).parent == bundle
+            assert (bundle / 'starting-latent.safetensors').read_bytes() == b'latent fixture'
+            assert (bundle / 'conditioning-frames/001/0000.png').read_bytes() == b'frame fixture'
         owner.grab().save(str(tmp_path/('network-'+kind+'.png')))
     finally:
         gate.set();controller.close();owner.render_queue.shutdown();owner.close()
