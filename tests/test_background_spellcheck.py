@@ -7,8 +7,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QSettings, QTimer, Qt
+from PySide6.QtGui import QContextMenuEvent, QTextCharFormat
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QComboBox, QDialogButtonBox, QMenu, QWidget
 
 from ltx_prompt_director import ui
 from ltx_prompt_director.models import Segment
@@ -72,6 +74,44 @@ class BackgroundSpellcheckTests(unittest.TestCase):
             self.assertTrue(checker.misspelled('spelingg'))
             self.assertFalse(checker.misspelled('correctly'))
             self.assertEqual(install_spellcheck(editor), checker)
+
+    def test_effect_instruction_can_correct_spelling_and_save(self):
+        from ltx_prompt_director.effects_library import load_effects
+        from ltx_prompt_director.effects_widgets import EffectDialog
+        from test_spellcheck_diff import Dictionary
+
+        owner = QWidget()
+        owner.provider_button = QComboBox(owner)
+        owner.settings = QSettings()
+        with patch('ltx_prompt_director.spellcheck.system_dictionary', return_value=Dictionary()):
+            dialog = EffectDialog(owner)
+        dialog.name.setText('Spelling test effect')
+        dialog.prompt.setPlainText('Check spelingg in the frame.')
+        dialog.show()
+        self.addCleanup(dialog.close)
+        self.app.processEvents()
+        editor = dialog.prompt
+        formats = editor.document().firstBlock().layout().formats()
+        self.assertTrue(any(r.start == 6 and r.length == 8 and r.format.underlineStyle()
+                            == QTextCharFormat.UnderlineStyle.SpellCheckUnderline for r in formats))
+        point = editor.cursorRect(editor.document().find('spelingg')).center()
+        point.setX(point.x() - 3)
+
+        def correct_word():
+            menu = self.app.activePopupWidget()
+            if isinstance(menu, QMenu):
+                suggestion = next((action for action in menu.actions() if action.text() == 'spelling'), None)
+                if suggestion:
+                    QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(suggestion).center())
+                menu.close()
+
+        QTimer.singleShot(20, correct_word)
+        self.app.sendEvent(editor.viewport(), QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, point, editor.viewport().mapToGlobal(point)))
+        self.assertEqual(editor.toPlainText(), 'Check spelling in the frame.')
+        dialog.buttons.button(QDialogButtonBox.StandardButton.Save).click()
+        saved = next(entry for entry in load_effects(owner.settings) if entry['id'] == dialog.entry['id'])
+        self.assertEqual(EffectDialog(owner, saved).prompt.toPlainText(), 'Check spelling in the frame.')
 
     def test_selecting_current_project_cancels_inflight_project_read(self):
         window = self.make_window()

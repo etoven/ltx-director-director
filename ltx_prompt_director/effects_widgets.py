@@ -18,6 +18,7 @@ from .effects_library import (MIME, ROOT, catalog, media_path, load_effects,
                               save_effect, remove_effect, refinement, preview_sources, AUDIO_SUFFIXES)
 from .effects_media import prepare_effect_media
 from .quick_fixes import TARGETS
+from .spellcheck import install_spellcheck
 
 
 class EffectDialog(QDialog):
@@ -40,6 +41,7 @@ class EffectDialog(QDialog):
         self.prompt = QTextEdit()
         self.prompt.setPlainText(self.entry.get('prompt', ''))
         self.prompt.setAcceptRichText(False)
+        install_spellcheck(self.prompt)
         self.thumbnail = QLineEdit(self.entry.get('thumbnail', ''))
         self.preview = QLineEdit(self.entry.get('preview', self.entry.get('audio', '')))
         form.addRow('Name', self.name)
