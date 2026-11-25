@@ -116,10 +116,11 @@ class VideoArtifacts:
                     delattr(pipe, name)
             self.write_index()
 
-    def transport_files(self):
-        path = self.root / 'conditioning-frames.zip'
+    def frame_archive(self):
+        self.write_index()
+        path = self.root / f'conditioning-frames-{len(self.batches)}.zip'
         with ZipFile(path, 'w', compression=ZIP_STORED) as archive:
             for frame in sorted(self.frames.rglob('*')):
                 if frame.is_file():
                     archive.write(frame, frame.relative_to(self.frames).as_posix())
-        return dict(starting_latent=str(self.latent), conditioning_archive=str(path))
+        return str(path)

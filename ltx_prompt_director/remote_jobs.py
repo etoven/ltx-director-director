@@ -12,21 +12,22 @@ class DetachedJob:
     def __init__(self,request_id):
         self.request_id=request_id;self.job_id=None;self.sequence=0;self.acknowledged=False
         self.condition=threading.Condition();self.logs=deque(maxlen=32)
-        self.preview=None;self.progress=None;self.artifact=None;self.terminal=None
+        self.preview=None;self.progress=None;self.artifacts={};self.terminal=None
     def put(self,item):
         kind,value=item
         with self.condition:
             self.sequence+=1;event=(self.sequence,kind,value)
             if kind=='event' and value.get('kind')=='preview':self.preview=event
             elif kind=='event' and value.get('kind')=='progress':self.progress=event
-            elif kind=='event' and value.get('kind')=='artifact':self.artifact=event
+            elif kind=='event' and value.get('kind')=='artifact':
+                self.artifacts[tuple(sorted(value))]=event
             elif kind in {'result','error','retry'}:self.terminal=event
             else:self.logs.append(event)
             self.condition.notify_all()
     def updates(self,after):
         with self.condition:
             self.condition.wait_for(lambda:self.sequence>after,timeout=.05)
-            events=[*self.logs,self.progress,self.preview,self.artifact,self.terminal]
+            events=[*self.logs,self.progress,self.preview,*self.artifacts.values(),self.terminal]
             return sorted((event for event in events if event and event[0]>after),key=lambda event:event[0])
 
 

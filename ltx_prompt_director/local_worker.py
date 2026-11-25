@@ -545,7 +545,16 @@ def video_generation(request):
                 last_video[0] = output.detach()
             return output
         pipe.step = step
+        streamed_batches = None
+
+        def publish_frames():
+            nonlocal streamed_batches
+            if request.get('stream_conditioning_frames') and streamed_batches != len(artifacts.batches):
+                emit('artifact', conditioning_archive=artifacts.frame_archive())
+                streamed_batches = len(artifacts.batches)
+
         def iterate(values):
+            publish_frames()
             total = len(values); started[0] = time.monotonic()
             for index, value in enumerate(values):
                 from .local_memory import sampling_boundary
@@ -586,14 +595,21 @@ def video_generation(request):
 
         artifacts = VideoArtifacts(root, latent_ready if request.get('transport_video_artifacts') else None)
         with artifacts.capture(pipe):
-            video, audio = pipe(**args)
+            try:
+                video, audio = pipe(**args)
+            finally:
+                publish_frames()
         observe(request,'video/audio decoded',initial['allocated'] if initial else 0)
         progress('Encoding finished video…', 97)
         path = root / 'video.mp4'
         if variant == 'fl2va' and len(video) != count:
             raise ValueError(f'MiniMax decoded {len(video)} frames for a {count}-frame Keyframes render.')
         write_video_audio(video=video, audio=audio, output_path=str(path), fps=24, audio_sample_rate=32000)
-        files = artifacts.transport_files() if request.get('transport_video_artifacts') else {}
+        files = {}
+        if request.get('transport_video_artifacts'):
+            files['starting_latent'] = str(artifacts.latent)
+            if not request.get('stream_conditioning_frames'):
+                files['conditioning_archive'] = artifacts.frame_archive()
         emit('result', path=str(path), media='video', duration=count / 24, seed=seed, **files,
              completed_steps=completed_steps[0], sampling_steps=steps, diagnostic=bool(diagnostic_steps))
 

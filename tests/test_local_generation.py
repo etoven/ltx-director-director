@@ -167,7 +167,11 @@ pipe.unit_runner = run_unit
 artifacts = VideoArtifacts(Path.cwd())
 with artifacts.capture(pipe):
     pipe.unit_runner(type('MiniMaxH3Unit_VideoRetakeEmbedder', (), {})())
-    index, = json.loads(Path('conditioning-frames/index.json').read_text())
+    from zipfile import ZipFile
+    with ZipFile(artifacts.frame_archive()) as archive:
+        index, = json.loads(archive.read('index.json'))
+        assert len(archive.namelist()) == 12
+        assert archive.read('001/0010.png') == Path('conditioning-frames/001/0010.png').read_bytes()
 
 frames = sorted(Path('conditioning-frames/001').glob('*.png'))
 assert len(frames) == 11

@@ -174,7 +174,7 @@ def run_remote_request(request,target,on_event,cancel,timeout):
         directory = job_directory(record['id'])
     if directory:
         from .video_job_bundle import store_remote_artifacts
-        request = {**request, 'transport_video_artifacts': True}
+        request = {**request, 'transport_video_artifacts': True, 'stream_conditioning_frames': True}
     def deliver_event(event):
         if directory and event.get('kind') == 'artifact':
             event = store_remote_artifacts(Path(directory), event)
@@ -472,9 +472,11 @@ class NetworkRenderController(QObject):
             # Build a strict request, excluding caller-controlled runtime/execution paths.
             allowed_request={'kind','prompt','source','references','width','height','duration','steps','seed','segments','conditioning','reference_images','referenceImages','fps','audio','transition','continuation'}
             transport_artifacts = request['kind'] == 'video' and request.get('transport_video_artifacts') is True
+            stream_frames = request.get('stream_conditioning_frames') is True
             request={key:value for key,value in request.items() if key in allowed_request}
             if transport_artifacts:
                 request['transport_video_artifacts'] = True
+                request['stream_conditioning_frames'] = stream_frames
                 request['job_dir'] = str(root)
             request['profile']=config
             events=mailbox;accepted=queue.Queue()
