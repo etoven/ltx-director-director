@@ -1,9 +1,9 @@
 """Markdown editing controls shared by the plain and structured prompt documents."""
 from collections import deque
+import re
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import (QFont, QKeySequence, QTextCharFormat, QTextCursor, QTextDocument,
-                           QTextFormat, QTextListFormat)
+from PySide6.QtGui import QKeySequence, QTextCursor
 from PySide6.QtWidgets import QHBoxLayout, QTextEdit, QToolButton
 
 
@@ -63,64 +63,48 @@ class MarkdownEdit(QTextEdit):
 
 
 class MasterPromptEdit(MarkdownEdit):
-    """Edit rendered instructions while retaining the original Markdown until edited."""
+    """Edit the literal Markdown used for workspace instructions."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptRichText(False)
 
     def load_markdown(self, source):
-        features = QTextDocument.MarkdownFeature
-        self.document().setMarkdown(source, features.MarkdownDialectGitHub | features.MarkdownNoHTML)
-        self._source = source
-        self.document().setModified(False)
+        self.setPlainText(source)
 
     def markdown(self):
-        if not self.document().isModified():
-            return getattr(self, '_source', '')
-        return self.document().toMarkdown().rstrip('\n')
+        return self.toPlainText()
 
-    def apply_markdown(self, command):
+    def apply_markdown(self, marker):
         if self.isReadOnly():
             return
         cursor = self.textCursor()
-        if command in ('**', '*'):
-            style = QTextCharFormat()
-            if command == '**':
-                bold = self.fontWeight() >= QFont.Weight.Bold
-                style.setFontWeight(QFont.Weight.Normal if bold else QFont.Weight.Bold)
-            else:
-                style.setFontItalic(not self.fontItalic())
-            self.mergeCurrentCharFormat(style)
+        cursor.beginEditBlock()
+        if marker in ('**', '*'):
+            text = cursor.selectedText().replace('\u2029', '\n')
+            wrapped = len(text) >= 2 * len(marker) and text.startswith(marker) and text.endswith(marker)
+            cursor.insertText(text[len(marker):-len(marker)] if wrapped else marker + text + marker)
+            if not text:
+                cursor.movePosition(QTextCursor.MoveOperation.Left, n=len(marker))
+            self.setTextCursor(cursor)
         else:
-            first = self.document().findBlock(cursor.selectionStart())
-            last = self.document().findBlock(max(cursor.selectionStart(), cursor.selectionEnd() - 1))
-            block = first
-            cursor.beginEditBlock()
-            if command == '## ':
-                level = 0 if first.blockFormat().headingLevel() else 2
-                while block.isValid():
-                    line = QTextCursor(block)
-                    fmt = line.blockFormat()
-                    fmt.setHeadingLevel(level)
-                    line.setBlockFormat(fmt)
-                    line.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-                    style = QTextCharFormat()
-                    style.setProperty(QTextFormat.Property.FontSizeAdjustment, 2 if level else 0)
-                    style.setFontWeight(QFont.Weight.Bold if level else QFont.Weight.Normal)
-                    line.mergeCharFormat(style)
-                    line.mergeBlockCharFormat(style)
-                    if block == last:
-                        break
-                    block = block.next()
-            elif first.textList() and first.textList().format().style() == QTextListFormat.Style.ListDisc:
-                while block.isValid():
-                    if block.textList():
-                        block.textList().remove(block)
-                    if block == last:
-                        break
-                    block = block.next()
-            else:
-                selection = QTextCursor(first)
-                selection.setPosition(last.position(), QTextCursor.MoveMode.KeepAnchor)
-                selection.createList(QTextListFormat.Style.ListDisc)
-            cursor.endEditBlock()
+            block = self.document().findBlock(cursor.selectionStart())
+            end = max(cursor.selectionStart(), cursor.selectionEnd() - 1)
+            pattern = r'^#{1,6} ' if marker.startswith('#') else r'^(?:[0-9]+\. |[-+*] )'
+            edits = []
+            while block.isValid() and block.position() <= end:
+                match = re.match(pattern, block.text())
+                prefix = match.group() if match else ''
+                edits.append((block, prefix))
+                block = block.next()
+            numbered = marker == '1. '
+            remove = all(prefix[:1].isdigit() if numbered else prefix == marker for _, prefix in edits)
+            for number, (block, prefix) in enumerate(edits, 1):
+                line = QTextCursor(block)
+                line.setPosition(block.position() + len(prefix), QTextCursor.MoveMode.KeepAnchor)
+                replacement = f'{number}. ' if numbered else marker
+                line.insertText('' if remove else replacement)
+        cursor.endEditBlock()
         self.setFocus()
 
 
@@ -129,8 +113,8 @@ def formatting_bar(editor):
     row.setContentsMargins(0, 0, 0, 0)
     row.setSpacing(2)
     for label, name, command in (
-        ('B', 'Bold', '**'), ('I', 'Italic', '*'), ('H', 'Heading', '## '),
-        ('•', 'Bullet list', '- '),
+        ('B', 'Bold', '**'), ('I', 'Italic', '*'), ('H1', 'Heading 1', '# '), ('H2', 'Heading 2', '## '),
+        ('•', 'Bullet list', '- '), ('1.', 'Numbered list', '1. '),
     ):
         button = QToolButton()
         button.setText(label)
