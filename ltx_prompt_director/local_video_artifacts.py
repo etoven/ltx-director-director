@@ -1,9 +1,22 @@
 """Capture the exact H3 noise tensors and visual encoder inputs for a render."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
-from pathlib import Path
 import shutil
 from zipfile import ZipFile, ZIP_STORED
+
+
+_FRAME_WINDOW = ContextVar('h3_conditioning_frame_window', default=None)
+
+
+@contextmanager
+def conditioning_frame_window(first, count):
+    """Tell the capture hook which encoder frames came from the selected media."""
+    token = _FRAME_WINDOW.set((first, count))
+    try:
+        yield
+    finally:
+        _FRAME_WINDOW.reset(token)
 
 
 class VideoArtifacts:
@@ -31,13 +44,22 @@ class VideoArtifacts:
             save_file({key: shared[key].detach().cpu().contiguous() for key in keys}, str(temporary))
             temporary.replace(self.latent)
 
-    def save_frames(self, frames):
+    def write_index(self):
+        temporary = self.frames / '.index.tmp'
+        temporary.write_text(json.dumps(self.batches, indent=2), encoding='utf-8')
+        temporary.replace(self.frames / 'index.json')
+
+    def save_frames(self, frames, window=None):
+        first, count = window if window is not None else (0, len(frames))
         number = len(self.batches) + 1
         directory = self.frames / f'{number:03d}'
         directory.mkdir(parents=True)
-        self.batches.append(dict(directory=directory.name, encoder=self.unit, frames=len(frames)))
-        for index, frame in enumerate(frames):
+        for index, frame in enumerate(frames[first:first + count]):
             frame.save(directory / f'{index:04d}.png', format='PNG', compress_level=1)
+        self.batches.append(dict(directory=directory.name, encoder=self.unit, frames=count,
+                                 encoder_frames=len(frames), padding_before=first,
+                                 padding_after=len(frames) - first - count))
+        self.write_index()
 
     @contextmanager
     def capture(self, pipe):
@@ -58,7 +80,7 @@ class VideoArtifacts:
 
         def video(values, *args, **kwargs):
             if self.unit and values and isinstance(values[0], Image.Image):
-                self.save_frames(values)
+                self.save_frames(values, _FRAME_WINDOW.get())
             self.inside_video = True
             try:
                 return preprocess_video(values, *args, **kwargs)
@@ -89,7 +111,7 @@ class VideoArtifacts:
                     setattr(pipe, name, original[name])
                 else:
                     delattr(pipe, name)
-            (self.frames / 'index.json').write_text(json.dumps(self.batches, indent=2), encoding='utf-8')
+            self.write_index()
 
     def transport_files(self):
         path = self.root / 'conditioning-frames.zip'

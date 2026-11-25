@@ -69,8 +69,12 @@ def block_signature(request,segments,previous_token='',*,media_root=None):
         if selected.get(key):media.append([selected[key],file_identity(selected[key])])
     value=dict(request={key:value for key,value in request.items() if key not in {'profile','references','conditioning','job_dir'}},
                profile=selected,references=references,conditioning=conditioning,segments=records,media=media,previous=previous_token)
+    if media_root is not None:
+        value['conditioning_artifacts'] = 'real-frames'
     if profile.get('video_variant') == 'fl2va' and conditioning:
         value['conditioning_geometry'] = 'native-crop-to-output-aspect'
+        if any(ref.get('boundary') == 'outgoing' and ref.get('kind') == 'video' for ref in conditioning):
+            value['outgoing_grid'] = 'output-temporal-phase'
     if (profile.get('video_variant') == 'ref2va'
             and any(ref.get('kind') == 'video' and ref.get('boundary') in {'incoming', 'outgoing'}
                     for ref in conditioning)):

@@ -141,6 +141,45 @@ print('DIRECTOR_EVENT ' + json.dumps({'kind':'result','verified':True}), flush=T
     assert not (job / 'request.json').exists()
 
 
+def test_copied_worker_saves_only_real_conditioning_frames(tmp_path, monkeypatch):
+    job = tmp_path / 'queued'
+    fake_worker(monkeypatch, """import json
+from pathlib import Path
+from types import SimpleNamespace
+from PIL import Image
+from ltx_prompt_director.local_video_artifacts import VideoArtifacts, conditioning_frame_window
+from ltx_prompt_director.local_conditioning import pad_video_conditioning_frames
+
+pipe = SimpleNamespace(preprocess_image=lambda image: image)
+
+def preprocess_video(frames):
+    assert len(frames) == 22
+    return [pipe.preprocess_image(frame) for frame in frames]
+
+def run_unit(unit):
+    real = [Image.new('RGB', (8, 4), (17, 29, 53))] * 11
+    extra = Image.new('RGB', (8, 4), 'red')
+    with conditioning_frame_window(3, len(real)):
+        pipe.preprocess_video(pad_video_conditioning_frames([extra] * 3 + real))
+
+pipe.preprocess_video = preprocess_video
+pipe.unit_runner = run_unit
+artifacts = VideoArtifacts(Path.cwd())
+with artifacts.capture(pipe):
+    pipe.unit_runner(type('MiniMaxH3Unit_VideoRetakeEmbedder', (), {})())
+    index, = json.loads(Path('conditioning-frames/index.json').read_text())
+
+frames = sorted(Path('conditioning-frames/001').glob('*.png'))
+assert len(frames) == 11
+assert all(Image.open(frame).getpixel((0, 0)) == (17, 29, 53) for frame in frames)
+assert (index['frames'], index['encoder_frames'], index['padding_before'], index['padding_after']) == (11, 22, 3, 8)
+print('DIRECTOR_EVENT ' + json.dumps({'kind':'result','verified':True}), flush=True)
+""")
+    result = local.run_request({'kind': 'probe', 'job_dir': str(job),
+                                'profile': {'python': sys.executable}}, timeout=40)
+    assert result['verified']
+
+
 def test_diagnostic_redaction_preserves_ordinary_generated_prose(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path))
     text = 'The bearer of the lantern reveals a sign reading "token=gold".'

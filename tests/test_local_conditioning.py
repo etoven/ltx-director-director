@@ -59,6 +59,22 @@ def test_video_padding_never_discards_source_frames(count):
     assert all(frame==frames[-1] for frame in padded[count:])
 
 
+@pytest.mark.parametrize('output_frames', [345, 362])
+def test_outgoing_11_frame_blend_uses_output_token_grid(output_frames):
+    import numpy as np
+    from ltx_prompt_director.local_conditioning import blend_token_window, outgoing_conditioning_grid
+
+    scale = 5 / 3
+    local_starts = np.array([0, 1, 5, 9, 13, 17, 18])
+    start = output_frames - 11
+    origin, prefix = outgoing_conditioning_grid({'timeline_time': start / 24})
+    assert origin % 17 == 0 and origin + prefix == start
+    chosen = blend_token_window(local_starts * scale, prefix, 11, scale)
+    assert (origin + local_starts[chosen]).tolist() == [output_frames - 9, output_frames - 5, output_frames - 4]
+    short = blend_token_window(local_starts * scale, 21, 1, scale)
+    assert local_starts[short].tolist() == [18]
+
+
 def test_memory_allowance_counts_video_temporal_rows():
     from ltx_prompt_director.local_conditioning import reference_token_budget
     image=reference_token_budget([dict(kind='image')],960,544,362)

@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import math
 
+from .local_video_artifacts import conditioning_frame_window
+
 
 def center_crop_box(source_size, aspect):
     """Return the largest centered, whole-pixel crop for an output aspect."""
@@ -21,6 +23,23 @@ def pad_video_conditioning_frames(frames):
     if not frames:raise ValueError('Video conditioning has no frames in the selected trim.')
     count=max(5,len(frames));count+=(5-count)%17
     return frames+[frames[-1]]*(count-len(frames))
+
+
+def outgoing_conditioning_grid(segment):
+    """Start encoding outgoing media on the same temporal cycle as the output."""
+    start = round(float(segment['timeline_time']) * 24)
+    prefix = start % 17
+    return start - prefix, prefix
+
+
+def blend_token_window(times, first, count, scale):
+    """Select token starts within real frames, including a very short final trim."""
+    start = first * scale
+    end = (first + count) * scale
+    left = int((times < start - 1e-6).sum())
+    right = int((times < end - 1e-6).sum())
+    return slice(left if right > left else max(0, left - 1), right)
+
 
 
 def h3_checkpoint_frame(frame, output_frames):
@@ -175,8 +194,14 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
             size = (width, height)
             model_frames = [frame if frame.size == size else frame.resize(size, Image.Resampling.LANCZOS)
                             for frame in frames]
-            padded = pad_video_conditioning_frames(model_frames)
-            tensor = pipe.preprocess_video(padded, torch_dtype=torch.float32, min_value=0, device=pipe.device)
+            boundary = segment.get('boundary')
+            origin = float(segment.get('timeline_time', 0)) * 24
+            prefix = 0
+            if boundary == 'outgoing':
+                origin, prefix = outgoing_conditioning_grid(segment)
+            padded = pad_video_conditioning_frames([model_frames[0]] * prefix + model_frames)
+            with conditioning_frame_window(prefix, len(model_frames)):
+                tensor = pipe.preprocess_video(padded, torch_dtype=torch.float32, min_value=0, device=pipe.device)
             latents = pipe.video_vae.encode_video(tensor, dtype=pipe.torch_dtype,
                                                   tiled=True, tile_size=128, tile_overlap=64)
             latents = latents.to(device=pipe.device, dtype=pipe.torch_dtype)
@@ -188,16 +213,16 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
             anchors.append(rows)
             times = builder._video_t_grid(int(latents.shape[2]), 0)
             last_time = (len(frames) - 1) * builder._FRAME_RESCALE
-            if segment.get('boundary') in {'incoming', 'outgoing'}:
-                # Temporal padding satisfies the VAE grid. Its synthetic tail
-                # must not add conditioning tokens outside the authored window.
-                real_slices = int((times <= last_time + 1e-6).sum())
-                times = times[:real_slices]
+            if boundary in {'incoming', 'outgoing'}:
+                # Padding supplies the VAE's temporal phase without adding
+                # anchor tokens beyond the authored blend window.
+                real = blend_token_window(times, prefix, len(model_frames), builder._FRAME_RESCALE)
+                times = times[real]
                 frame_rows = (latents.shape[3] // 2) * (latents.shape[4] // 2)
-                anchors[-1] = rows[:real_slices * frame_rows]
+                anchors[-1] = rows[real.start * frame_rows:real.stop * frame_rows]
             else:
                 times.clamp_(max=last_time)
-            times += float(segment.get('timeline_time', 0)) * 24 * builder._FRAME_RESCALE
+            times += origin * builder._FRAME_RESCALE
             condition_times.extend(times.tolist())
             indices.extend([0] * len(times))
             emit('log', message=f"FL2VA video conditioning: {segment.get('name', 'video')} · "
@@ -232,7 +257,8 @@ def configure_video_conditioning_encoder(pipe, references):
     encode_ref=encoder._encode_video_ref
     def encode_reference(pipe,frames,target_frame_count,short_edge,max_pixels):
         padded=pad_video_conditioning_frames(frames)
-        result=encode_ref(pipe,padded,max(target_frame_count,len(padded)),short_edge,max_pixels)
+        with conditioning_frame_window(0, len(frames)):
+            result=encode_ref(pipe,padded,max(target_frame_count,len(padded)),short_edge,max_pixels)
         # The VAE sees the padded full clip. Vision/text preparation sees only
         # real frames, and timed guide positions can clamp the artificial tail.
         return (*result[:4],result[4][:len(frames)])
@@ -320,7 +346,8 @@ def install_ref2va_conditioning(pipe, clips, emit, *, image_conditions=(), audio
                 tensor=pipe.preprocess_image(frames[0],torch_dtype=torch.float32,min_value=0)
             else:
                 source_frames=pad_video_conditioning_frames(frames)
-                tensor=pipe.preprocess_video(source_frames,torch_dtype=torch.float32,min_value=0,device=pipe.device)
+                with conditioning_frame_window(0, len(frames)):
+                    tensor=pipe.preprocess_video(source_frames,torch_dtype=torch.float32,min_value=0,device=pipe.device)
             encoded=pipe.video_vae.encode_video(tensor,dtype=pipe.torch_dtype,**({'process_image':True} if is_image else dict(tiled=True,tile_size=128,tile_overlap=64))).to(video_latents)
             start=float(ref.get('timeline_time',0));length=float(ref.get('duration',len(frames)/24))
             if ref.get('kind')=='image':
