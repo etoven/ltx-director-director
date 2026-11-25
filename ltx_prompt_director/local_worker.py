@@ -368,32 +368,6 @@ def _fit_timeline_image(image, size, crop_aspect=None):
     return image.resize(size, Image.Resampling.LANCZOS)
 
 
-def decode_h3_full_frames(vae, decode_video, *args, **kwargs):
-    """Decode the entire H3 latent and retain the native output frame grid."""
-    def decode_complete(latents):
-        pixels = vae.decode(latents)
-        # H3 discards three prefix frames per 20 raw frames. On an aligned
-        # latent this keeps 17 frames per complete cycle and five at the end.
-        cycle = vae.tokens_chunk_size * vae.vae_ratio_t
-        frames = [frame for frame in range(pixels.shape[2]) if frame % cycle >= vae.frame_pre_padding]
-        return pixels[:, :, frames]
-
-    # DiffSynth uses these dispatchers even when tiled=False. Preserve the
-    # public method's latent normalization and postprocessing around one call.
-    replacements = dict(tiled_decode=vae.decode, decode_temporal=decode_complete)
-    original = {name: vars(vae)[name] for name in replacements if name in vars(vae)}
-    for name, method in replacements.items():
-        setattr(vae, name, method)
-    try:
-        return decode_video(*args, **{**kwargs, 'tiled': False})
-    finally:
-        for name in replacements:
-            if name in original:
-                setattr(vae, name, original[name])
-            else:
-                delattr(vae, name)
-
-
 def video_generation(request):
     from .local_conditioning import align_conditioning_timeline
     conditioning = align_conditioning_timeline(request.get('conditioning', []),request.get('duration',5))
@@ -451,12 +425,7 @@ def video_generation(request):
                 else: emit('log', message=label)
                 return method(*args, **kwargs)
             return decode
-        decode_video = pipe.video_vae.decode_video
-
-        def decode_full_frames(*args, **kwargs):
-            return decode_h3_full_frames(pipe.video_vae, decode_video, *args, **kwargs)
-
-        pipe.video_vae.decode_video = trace_decode(decode_full_frames, 'Decoding video latents · full sequence…', 95)
+        pipe.video_vae.decode_video = trace_decode(pipe.video_vae.decode_video, 'Decoding video with native H3 VAE…', 95)
         pipe.audio_vae.decode_audio = trace_decode(pipe.audio_vae.decode_audio, 'Decoding audio latents…', 96)
         run_unit = pipe.unit_runner
         def unit_runner(unit, *args, **kwargs):
@@ -576,7 +545,7 @@ def video_generation(request):
         seed = resolve_video_seed(request.get('seed', profile.get('video_seed', -1)))
         progress(f'MiniMax seed: {seed}')
         args = dict(prompt=generation_prompt(request['prompt'], profile, 'video'), height=height, width=width,
-            num_frames=count, num_inference_steps=steps, seed=seed, progress_bar_cmd=iterate, tiled=False,
+            num_frames=count, num_inference_steps=steps, seed=seed, progress_bar_cmd=iterate,
             ref_image_short_edge=min(768, height, width),
             ref_video_short_edge=min(480, height, width),
             ref_video_max_pixels=height * width)

@@ -184,59 +184,27 @@ print('DIRECTOR_EVENT ' + json.dumps({'kind':'result','verified':True}), flush=T
     assert result['verified']
 
 
-def test_copied_h3_decoder_runs_once_and_keeps_the_native_frame_grid(monkeypatch):
+def test_copied_h3_preview_calls_native_decoder_with_its_defaults(monkeypatch):
     fake_worker(monkeypatch, """import json
-from ltx_prompt_director.local_worker import decode_h3_full_frames
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+from ltx_prompt_director.local_previews import H3VideoPreview
+from ltx_prompt_director import local_worker
 
-class Pixels:
-    def __init__(self, raw):
-        self.shape = (1, 3, raw, 544, 960)
-
-    def __getitem__(self, key):
-        assert key[:2] == (slice(None), slice(None))
-        return key[2]
-
-class Vae:
-    tokens_chunk_size = 5
-    vae_ratio_t = 4
-    frame_pre_padding = 3
-
-    def __init__(self):
-        self.calls = []
-
-    def tiled_decode(self, value):
-        raise AssertionError('A spatial tile was used')
-
-    def decode_temporal(self, value):
-        raise AssertionError('A temporal chunk was used')
-
-    def decode(self, full):
-        length, height, width = full
-        assert (height, width) == (34, 60)
-        self.calls.append(full)
-        return Pixels(length * self.vae_ratio_t)
-
-    def decode_video(self, latent, *, tiled=True):
-        assert tiled is False
-        # The native wrapper invokes its temporal dispatcher irrespective of tiled.
-        return self.decode_temporal(latent)
-
-vae = Vae()
-for count in (5, 107, 345, 362):
-    groups = (count - 5) // 17
-    latent = (5 * groups + 2, 34, 60)
-    frames = decode_h3_full_frames(vae, vae.decode_video, latent, tiled=True)
-    assert vae.calls.pop() == latent and not vae.calls
-    assert len(frames) == count and frames[0] == 3 and frames[-1] == latent[0] * 4 - 1
-    assert 'tiled_decode' not in vars(vae) and 'decode_temporal' not in vars(vae)
-original = vae.decode_temporal
-vae.decode_temporal = original
-try:
-    decode_h3_full_frames(vae, vae.decode_video, (102, 16, 16))
-except AssertionError:
-    assert vae.decode_temporal is original
-else:
-    raise AssertionError('Invalid geometry did not fail')
+data = ModuleType('diffsynth.utils.data')
+data.save_video = Mock()
+sys.modules['diffsynth.utils.data'] = data
+decode = Mock(return_value='decoded')
+pipe = SimpleNamespace(video_vae=SimpleNamespace(decode_video=decode),
+                       load_models_to_device=Mock(), vae_output_to_video=Mock(),
+                       in_iteration_models=[])
+preview = H3VideoPreview(pipe, {}, Path.cwd(), 96, 64, 20, 'bf16', lambda *a, **kw: None)
+preview.clean = 'predicted latent'
+preview.finish_step(None, 5)
+decode.assert_called_once_with('predicted latent', dtype='bf16')
+data.save_video.assert_called_once()
 print('DIRECTOR_EVENT ' + json.dumps({'kind':'result','verified':True}), flush=True)
 """)
     assert local.run_request({'kind': 'probe', 'profile': {'python': sys.executable}}, timeout=30)['verified']
