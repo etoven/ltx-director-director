@@ -46,6 +46,8 @@ def test_text_only_head_and_queued_group_chain(tmp_path, monkeypatch, outcome):
         w.render_queue.set_paused(True)
         def render(request, **kwargs):
             requests.append(request)
+            for condition in request['conditioning']:
+                assert Path(condition['path']).read_bytes() == movie.read_bytes()
             path=tmp_path/f'completed-{len(requests)}.mp4';shutil.copyfile(movie, path)
             return {'path':str(path)}
         def reference(path,marked,overlap,**kwargs):
@@ -72,8 +74,13 @@ def test_text_only_head_and_queued_group_chain(tmp_path, monkeypatch, outcome):
                 assert tails == [request['conditioning'][0]['path'] for request in requests[1:]]
                 for index in (1,2):
                     condition=requests[index]['conditioning'][0]
-                    assert Path(condition['path']).is_relative_to(requests[index]['job_dir'])
-                    assert Path(condition['path']).read_bytes() == Path(jobs[index-1].output_path).read_bytes()
+                    from zipfile import ZipFile
+                    directory = Path(requests[index]['job_dir'])
+                    assert not Path(condition['path']).exists()
+                    assert not (directory / 'dependency-media').exists()
+                    with ZipFile(directory / 'inputs/project.ltxd') as project:
+                        member, = [name for name in project.namelist() if name.startswith('render-inputs/predecessor-')]
+                        assert project.read(member) == Path(jobs[index-1].output_path).read_bytes()
                     assert condition['timeline_time']==0
                     assert 'audio_path' not in condition
                 assert all(request['profile']['video_variant']=='fl2va' for request in requests)
@@ -161,7 +168,6 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
         shutil.copyfile(directory / 'inputs/project.ltxd', standalone)
         original_image = end_path.read_bytes()
         reference_data = data_url(str(reference))
-        reference_bytes = reference.read_bytes()
         end_path.unlink()
         reference.unlink()
         workflow.unlink()
@@ -170,7 +176,7 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
         assert [item.prompt for item in archived_segments] == ['Opening', 'End']
         assert archived['minimaxH3']['prompt'].startswith('Continue from the attached clip and reach the closing image.')
         assert archived['minimaxH3']['referenceImages'][0]['image'] == reference_data
-        assert any(path.read_bytes() == reference_bytes for path in (directory / 'inputs/media').rglob('*.png'))
+        assert not (directory / 'inputs/media').exists()
         assert Path(materialize_source(archived_segments[1])).read_bytes() == original_image
         assert Path(archived['renderGroupOptions']['0']['clip']['path']).read_bytes() == movie.read_bytes()
         restored = tmp_path / 'restored-library'
@@ -191,6 +197,12 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
         requests = []
         def capture(request, **kwargs):
             requests.append(request)
+            incoming, ending = align_conditioning_timeline(request['conditioning'], request['duration'])
+            assert Path(incoming['path']).read_bytes() == movie.read_bytes()
+            assert Path(ending['path']).read_bytes() == original_image
+            frames = read_reference_video(incoming['path'], start=incoming['start'],
+                                          duration=incoming['duration'], width=64, height=64)
+            assert len(frames) == 11 and all(frame.getpixel((32, 32))[0] > 150 for frame in frames)
             return {'path': str(movie)}
 
         with patch.object(ui, 'run_request', side_effect=capture):
@@ -207,24 +219,24 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
             assert (request['width'], request['height']) == (960, 544)
             assert 'conditioning_aspect' not in request
             incoming, ending = align_conditioning_timeline(request['conditioning'], request['duration'])
-            assert Path(incoming['path']).is_relative_to(directory)
-            assert Path(incoming['path']).read_bytes() == movie.read_bytes()
+            assert not Path(incoming['path']).exists()
             assert incoming['boundary'] == 'incoming'
             assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 11
             assert incoming['start'] == pytest.approx(.5 + 3.5 - 22/24)
-            frames = read_reference_video(incoming['path'], start=incoming['start'],
-                                          duration=incoming['duration'], width=64, height=64)
-            assert len(frames) == 11 and all(frame.getpixel((32, 32))[0] > 150 for frame in frames)
             assert 'audio_path' not in incoming
-            assert Path(ending['path']).is_relative_to(directory)
-            assert Path(ending['path']).read_bytes() == original_image and ending['role'] == 'end'
+            assert not Path(ending['path']).exists() and ending['role'] == 'end'
             assert ending['timeline_time'] * 24 == local_generation.align_h3_frames(4) - 1
 
         manifest = json.loads((directory / 'render.json').read_text())
         assert manifest['prompt_file'] == 'inputs/prompt.txt'
         assert manifest['segments_file'] == 'inputs/segments.json'
         assert manifest['starting_latent_file'] == 'starting-latent.safetensors'
-        assert all((directory / ref['path']).is_file() for ref in manifest['conditioning'])
+        from zipfile import ZipFile
+        with ZipFile(directory / 'inputs/project.ltxd') as archive:
+            for ref in manifest['conditioning']:
+                project_file, member = ref['path'].split('#', 1)
+                assert project_file == 'inputs/project.ltxd'
+                assert archive.getinfo(member).file_size > 0
         replay, = window.render_queue.render_again(job.id)
         wait_until(lambda: not replay.packing_inputs)
         replay_directory = job_directory(replay.id)

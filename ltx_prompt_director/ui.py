@@ -5685,10 +5685,10 @@ class MainWindow(QMainWindow):
 
             if job.cancel.is_set():
                 raise InterruptedError('Video render cancelled.')
-            request, records = render_inputs(directory, profile, predecessor, job.cancel)
             group = int(job.render_group or 0)
-            result = cached_render(cache, group, request, records, lambda: run_request(request, cancel=job.cancel),
-                                   job.cancel, media_root=directory)
+            with render_inputs(directory, profile, predecessor, job.cancel) as (request, records, media_root):
+                result = cached_render(cache, group, request, records, lambda: run_request(request, cancel=job.cancel),
+                                       job.cancel, media_root=media_root)
             if result.get('reused'):
                 result = reuse_video_artifacts(directory, result)
             if job.intermediate:

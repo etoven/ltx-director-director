@@ -581,7 +581,10 @@ def video_generation(request):
         from .local_memory import snapshot,observe
         initial=snapshot('conditioning and sampling')
         from .local_video_artifacts import VideoArtifacts
-        artifacts = VideoArtifacts(root)
+        def latent_ready(path):
+            emit('artifact', starting_latent=str(path))
+
+        artifacts = VideoArtifacts(root, latent_ready if request.get('transport_video_artifacts') else None)
         with artifacts.capture(pipe):
             video, audio = pipe(**args)
         observe(request,'video/audio decoded',initial['allocated'] if initial else 0)

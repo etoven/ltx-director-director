@@ -20,8 +20,9 @@ def conditioning_frame_window(first, count):
 
 
 class VideoArtifacts:
-    def __init__(self, root):
+    def __init__(self, root, latent_ready=None):
         self.root = root
+        self.latent_ready = latent_ready
         self.latent = root / 'starting-latent.safetensors'
         self.frames = root / 'conditioning-frames'
         self.batches = []
@@ -43,6 +44,8 @@ class VideoArtifacts:
             temporary = self.latent.with_suffix('.tmp')
             save_file({key: shared[key].detach().cpu().contiguous() for key in keys}, str(temporary))
             temporary.replace(self.latent)
+        if self.latent_ready:
+            self.latent_ready(self.latent)
 
     def write_index(self):
         temporary = self.frames / '.index.tmp'

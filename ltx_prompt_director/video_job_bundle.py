@@ -1,14 +1,16 @@
 """Portable, queue-time inputs for MiniMax video jobs."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import shutil
 import tempfile
-from io import BytesIO
+from zipfile import ZipFile
+from contextlib import contextmanager
 
 from .models import Segment
-from .project_archive import localize_project_media, materialize_source, reference_image_bytes, save_project_archive
-from .media import MEDIA_SUFFIXES, store_project_media, store_project_media_stream
+from .project_archive import _grouped_media, _reference_records, materialize_source, reference_image_bytes, save_project_archive
+from .media import MEDIA_SUFFIXES
 from .queue_persistence import clean
 
 _PATHS = {'path', 'audio_path', 'media_path', 'preview_path'}
@@ -43,7 +45,7 @@ def snapshot(directory, spec, project, segments, source, metadata_path, project_
     with tempfile.TemporaryDirectory(dir=directory, prefix='.packing-') as work:
         root = Path(work) / 'inputs'
         if source is not None:
-            shutil.copytree(source / 'inputs', root)
+            _clone_inputs(source / 'inputs', root)
             latent = source / 'starting-latent.safetensors'
             if latent.is_file():
                 shutil.copyfile(latent, directory / latent.name)
@@ -67,117 +69,204 @@ def snapshot(directory, spec, project, segments, source, metadata_path, project_
         root.rename(target)
 
 
+def _clone_inputs(source, target):
+    """Replay legacy jobs without bringing their loose media forward."""
+    target.mkdir()
+    for name in ('project.ltxd', 'job.json', 'segments.json', 'prompt.txt'):
+        shutil.copyfile(source / name, target / name)
+    spec = json.loads((target / 'job.json').read_text(encoding='utf-8'))
+    if spec.get('media_in_archive'):
+        return
+    import zlib
+
+    records = json.loads((target / 'segments.json').read_text(encoding='utf-8'))
+    with ZipFile(target / 'project.ltxd', 'a') as archive:
+        identities = {(entry.file_size, entry.CRC): entry.filename for entry in archive.infolist()}
+        resolved = {}
+
+        def member_for(path):
+            if path not in resolved:
+                media = source / path
+                size = media.stat().st_size
+                crc = 0
+                with media.open('rb') as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b''):
+                        crc = zlib.crc32(block, crc)
+                identity = size, crc
+                if identity not in identities:
+                    member = f'render-inputs/legacy-{size}-{crc:08x}{media.suffix.lower()}'
+                    archive.write(media, member)
+                    identities[identity] = member
+                resolved[path] = identities[identity]
+            return resolved[path]
+
+        write_json(target / 'segments.json', _map_media(records, member_for))
+        spec['media_in_archive'] = True
+        write_json(target / 'job.json', _map_media(spec, member_for))
+
+
+
 def _pack(root, spec, project, segments, library):
     from .local_generation import resolve_video_seed
 
     project.pop('videoRenderCache', None)
     if project.get('library'):
         project['library'].pop('videoRenderCache', None)
-    media = root / 'media'
-    paths = localize_project_media(project, media, segments)
+    # Keep the standard project archive as the only permanent source of media.
+    reference_paths = [(ref, ref.get('path'), ref.get('audio_path'), ref.get('image'))
+                       for ref in _reference_records(project)]
+    archive_path = root / 'project.ltxd'
+    save_project_archive(archive_path, project, segments, library_record=library)
+    members = {}
+    for frame, segment in zip(project['frames'], segments):
+        for path, field in ((segment.media_path, 'archiveSource'), (segment.preview_path, 'archivePreview')):
+            if path and frame.get(field):
+                members.setdefault(path, frame[field])
+    for record, key in _grouped_media(project):
+        members.setdefault(record[key], record['groupArchive_' + key])
+    for ref, path, audio, image in reference_paths:
+        for source, field in ((path, 'archiveMedia' if ref.get('kind', 'image') != 'image' else 'archiveImage'),
+                              (audio, 'archiveAudio'), (image, 'archiveImage')):
+            if source and ref.get(field):
+                members.setdefault(source, ref[field])
 
-    def copy_media(path):
-        if path in paths:
-            return paths[path]
-        source = Path(path)
-        if source.is_file():
-            paths[path] = str(source if source.is_relative_to(root) else store_project_media(source, media))
-        return paths.get(path, path)
-
-    for audio in project.get('conditioningAudio', {}).get('clips', []):
-        if audio.get('media_path'):
-            audio['media_path'] = copy_media(audio['media_path'])
-    for segment in segments:
-        if segment.preview_path:
-            segment.preview_path = copy_media(segment.preview_path)
-    save_project_archive(root / 'project.ltxd', project, segments, library_record=library)
-
-    spec = copy.deepcopy(spec)
     request = spec['request']
     request['seed'] = resolve_video_seed(request.get('seed', -1))
     (root / 'prompt.txt').write_text(request.pop('prompt'), encoding='utf-8')
     request['prompt_file'] = 'prompt.txt'
-
-    def resolve_segment(row, archive):
-        if archive:
-            segment = Segment.from_dict(row)
-            segment._archive_source = tuple(archive)
-            row['media_path'] = copy_media(materialize_source(segment))
-
     records = spec.pop('segments', [])
-    for row in records:
-        resolve_segment(row, row.pop('_archive_source', None))
-    outgoing = spec.get('outgoing')
-    if outgoing and outgoing.get('archive_source'):
-        row = outgoing.pop('segment')
-        resolve_segment(row, outgoing.pop('archive_source'))
-        outgoing['path'] = row['media_path']
-    for ref in spec.get('references', []):
-        image = ref.get('image', '')
-        if ref.get('kind', 'image') == 'image' and not Path(ref.get('path') or '').is_file() and image.startswith('data:image/'):
-            mime, data = reference_image_bytes(ref)
-            suffix = MEDIA_SUFFIXES.get(mime, '.png')
-            ref['path'] = str(store_project_media_stream(BytesIO(data), media, f'reference{suffix}'))
-        if ref.get('path') and Path(ref['path']).is_file():
-            ref.pop('image', None)
+    with ZipFile(archive_path, 'a') as archive:
+        def member_for(path):
+            if path in members:
+                return members[path]
+            source = Path(path)
+            if not source.is_file():
+                return ''
+            member = f'render-inputs/{len(members):04d}{source.suffix.lower()}'
+            archive.write(source, member)
+            members[path] = member
+            return member
 
-    def relative(path):
-        local = Path(copy_media(path))
-        if local.is_relative_to(root):
-            return local.relative_to(root).as_posix()
-        return ''  # The source was already missing when the job was queued.
+        def resolve_segment(row, source):
+            path = row.get('media_path')
+            if source and path not in members:
+                segment = Segment.from_dict(row)
+                segment._archive_source = tuple(source)
+                row['media_path'] = materialize_source(segment)
 
-    write_json(root / 'segments.json', _map_media(records, relative))
-    spec['segments_file'] = 'segments.json'
-    spec['project_file'] = 'project.ltxd'
-    write_json(root / 'job.json', _map_media(spec, relative))
+        for row in records:
+            resolve_segment(row, row.pop('_archive_source', None))
+        outgoing = spec.get('outgoing')
+        if outgoing and outgoing.get('archive_source'):
+            row = outgoing.pop('segment')
+            resolve_segment(row, outgoing.pop('archive_source'))
+            outgoing['path'] = row['media_path']
+        for ref in spec.get('references', []):
+            image = ref.pop('image', '')
+            if ref.get('kind', 'image') == 'image' and ref.get('path') not in members and image.startswith('data:image/'):
+                if image not in members:
+                    mime, data = reference_image_bytes({**ref, 'image': image})
+                    member = f'render-inputs/{len(members):04d}{MEDIA_SUFFIXES.get(mime, ".png")}'
+                    archive.writestr(member, data)
+                    members[image] = member
+                ref['path'] = image
+        write_json(root / 'segments.json', _map_media(records, member_for))
+        spec['segments_file'] = 'segments.json'
+        spec['project_file'] = 'project.ltxd'
+        spec['media_in_archive'] = True
+        write_json(root / 'job.json', _map_media(spec, member_for))
 
 
 def load_inputs(directory):
     root = directory / 'inputs'
     spec = json.loads((root / 'job.json').read_text(encoding='utf-8'))
-    records = json.loads((root / spec.pop('segments_file')).read_text(encoding='utf-8'))
-    spec['segments'] = records
+    spec['segments'] = json.loads((root / spec.pop('segments_file')).read_text(encoding='utf-8'))
     request = spec['request']
     request['prompt'] = (root / request.pop('prompt_file')).read_text(encoding='utf-8')
-    return _map_media(spec, lambda path: str(root / path))
+    return spec
 
 
+def _archive_predecessor(archive_path, predecessor):
+    prefix = 'render-inputs/predecessor-'
+    with ZipFile(archive_path) as archive:
+        entries = [name for name in archive.namelist() if name.startswith(prefix)]
+    if not predecessor or not Path(predecessor).is_file():
+        return entries[-1] if entries else ''
+    digest = hashlib.sha256()
+    with Path(predecessor).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    member = prefix + digest.hexdigest() + Path(predecessor).suffix.lower()
+    if member in entries:
+        return member
+    # Commit a dependent input atomically so a failed copy leaves a valid LTXD.
+    with tempfile.TemporaryDirectory(dir=archive_path.parent, prefix='.dependency-') as work:
+        replacement = Path(work) / archive_path.name
+        shutil.copyfile(archive_path, replacement)
+        with ZipFile(replacement, 'a') as archive:
+            archive.write(predecessor, member)
+        replacement.replace(archive_path)
+    return member
+
+
+@contextmanager
 def render_inputs(directory, profile, predecessor, cancel):
     from .blend_conditioning import append_incoming, append_outgoing
     from .local_conditioning import video_references
 
     spec = load_inputs(directory)
-    request = spec['request']
-    request['profile'] = {**profile, **request.get('profile', {})}
-    records = [Segment.from_dict(row) for row in spec['segments']]
-    duration = request['duration']
-    variant = request['profile']['video_variant']
-    conditioning = video_references(records, [], duration)
+    archive_path = directory / 'inputs/project.ltxd'
     continuation = spec.get('continuation')
-    if continuation:
-        path = continuation.get('path')
-        length = continuation['duration']
-        trim = continuation['trim_start']
-        if predecessor:
-            if cancel.is_set():
-                raise InterruptedError('Video render cancelled.')
-            path = str(store_project_media(predecessor, directory / 'dependency-media'))
-            length, trim = None, 0
-        if not path:
-            raise FileNotFoundError('The queued blend source is missing.')
-        append_incoming(conditioning, path, length, continuation['overlap'], variant, trim, continuation['side'])
-    append_outgoing(conditioning, spec.get('outgoing'), duration, variant)
-    request.update(conditioning=conditioning, references=spec.get('references', []), job_dir=str(directory))
-    manifest = {key: value for key, value in request.items() if key not in {'prompt', 'job_dir'}}
-    manifest['prompt_file'] = 'inputs/prompt.txt'
-    manifest['segments_file'] = 'inputs/segments.json'
-    manifest['project_file'] = 'inputs/project.ltxd'
-    manifest['starting_latent_file'] = 'starting-latent.safetensors'
-    manifest['conditioning_frames'] = 'conditioning-frames'
-    manifest = _map_media(manifest, lambda path: Path(path).relative_to(directory).as_posix())
-    write_json(directory / 'render.json', clean(manifest))
-    return request, records
+    if continuation and not continuation.get('path'):
+        if cancel.is_set():
+            raise InterruptedError('Video render cancelled.')
+        dependency = _archive_predecessor(archive_path, predecessor)
+    else:
+        dependency = ''
+    with tempfile.TemporaryDirectory(prefix='director-render-media-') as work, ZipFile(archive_path) as archive:
+        scratch = Path(work)
+        archived = {}
+        def extract(member):
+            info = archive.getinfo(member)
+            path = scratch / f'{info.CRC:08x}-{info.file_size}' / Path(member).name
+            if not path.is_file():
+                path.parent.mkdir(exist_ok=True)
+                with archive.open(info) as source, path.open('wb') as output:
+                    shutil.copyfileobj(source, output)
+            archived[str(path)] = f'inputs/project.ltxd#{member}'
+            return str(path)
+
+        if spec.get('media_in_archive'):
+            spec = _map_media(spec, extract)
+        else:
+            # Previously queued jobs retain their resolved paths.
+            spec = _map_media(spec, lambda path: str(directory / 'inputs' / path))
+        request = spec['request']
+        request['profile'] = {**profile, **request.get('profile', {})}
+        records = [Segment.from_dict(row) for row in spec['segments']]
+        duration = request['duration']
+        variant = request['profile']['video_variant']
+        conditioning = video_references(records, [], duration)
+        continuation = spec.get('continuation')
+        if continuation:
+            path = continuation.get('path')
+            length = continuation['duration']
+            trim = continuation['trim_start']
+            if dependency:
+                path, length, trim = extract(dependency), None, 0
+            if not path:
+                raise FileNotFoundError('The queued blend source is missing.')
+            append_incoming(conditioning, path, length, continuation['overlap'], variant, trim, continuation['side'])
+        append_outgoing(conditioning, spec.get('outgoing'), duration, variant)
+        request.update(conditioning=conditioning, references=spec.get('references', []), job_dir=str(directory))
+        manifest = {key: value for key, value in request.items() if key not in {'prompt', 'job_dir'}}
+        manifest.update(prompt_file='inputs/prompt.txt', segments_file='inputs/segments.json',
+                        project_file='inputs/project.ltxd', starting_latent_file='starting-latent.safetensors',
+                        conditioning_frames='conditioning-frames')
+        manifest = _map_media(manifest, lambda path: archived[path] if path in archived
+                              else Path(path).relative_to(directory).as_posix())
+        write_json(directory / 'render.json', clean(manifest))
+        yield request, records, scratch if spec.get('media_in_archive') else directory
 
 
 def store_remote_artifacts(directory, result):

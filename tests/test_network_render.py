@@ -62,6 +62,10 @@ def test_remote_video_and_flux_transfer_conditioning_live_frames_eta_and_result(
     gate=threading.Event();seen=[];events=[];result=[];errors=[]
     def inference(request,on_event,cancel):
         seen.append(request)
+        if request.get('transport_video_artifacts'):
+            latent = tmp_path / 'starting-latent.safetensors'
+            latent.write_bytes(b'latent fixture')
+            on_event(dict(kind='artifact', starting_latent=str(latent)))
         preview=tmp_path/('preview.rgb' if kind=='video' else 'preview.png');preview.write_bytes(bytes([35,180,90])*24)
         on_event(dict(kind='preview',media='latent_frames' if kind=='video' else 'image',path=str(preview),width=6,height=4,frames=22,latent_frames=1,fps=24))
         on_event(dict(kind='progress',percent=25,eta_seconds=120,message='Sampling'))
@@ -71,8 +75,6 @@ def test_remote_video_and_flux_transfer_conditioning_live_frames_eta_and_result(
         result = dict(path=str(output), media=kind)
         if request.get('transport_video_artifacts'):
             from zipfile import ZipFile
-            latent = tmp_path / 'starting-latent.safetensors'
-            latent.write_bytes(b'latent fixture')
             frames = tmp_path / 'frames.zip'
             with ZipFile(frames, 'w') as archive:
                 archive.writestr('index.json', '[]')
@@ -113,7 +115,10 @@ def test_remote_video_and_flux_transfer_conditioning_live_frames_eta_and_result(
         preview=next(event for event in events if event.get('kind')=='preview')
         assert Path(preview['path']).read_bytes()==bytes([35,180,90])*24
         assert owner.render_queue.active.percent==25 and owner.render_queue.active.eta_seconds==120
-        if kind=='video':assert seen[0]['profile']['video_variant']=='fl2va'
+        if kind == 'video':
+            assert seen[0]['profile']['video_variant'] == 'fl2va'
+            assert (bundle / 'starting-latent.safetensors').read_bytes() == b'latent fixture'
+            assert not (bundle / 'video.mp4').exists()
         # Changing the UI destination cannot retarget an already submitted job.
         controller.combo.setCurrentIndex(0);gate.set()
         wait_for(lambda:result or errors);assert not errors
@@ -121,6 +126,7 @@ def test_remote_video_and_flux_transfer_conditioning_live_frames_eta_and_result(
         assert Path(result[0]['path'])!=tmp_path/('output.mp4' if kind=='video' else 'output.png')
         if kind == 'video':
             assert Path(seen[0]['conditioning'][0]['path']).parent == Path(seen[0]['job_dir'])
+            assert not Path(seen[0]['conditioning'][0]['path']).exists()
             assert Path(result[0]['path']).parent == bundle
             assert (bundle / 'starting-latent.safetensors').read_bytes() == b'latent fixture'
             assert (bundle / 'conditioning-frames/001/0000.png').read_bytes() == b'frame fixture'

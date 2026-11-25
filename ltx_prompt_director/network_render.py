@@ -175,6 +175,12 @@ def run_remote_request(request,target,on_event,cancel,timeout):
     if directory:
         from .video_job_bundle import store_remote_artifacts
         request = {**request, 'transport_video_artifacts': True}
+    def deliver_event(event):
+        if directory and event.get('kind') == 'artifact':
+            event = store_remote_artifacts(Path(directory), event)
+        if on_event:
+            on_event(event)
+
     request_id=(record or {}).get('portable',{}).get('remote_request_id') or uuid4().hex
     resume_only=bool((record or {}).get('portable',{}).get('remote_resume_only'))
     if resume_only:target['features']=list(set(target.get('features',[]))|{FEATURE})
@@ -188,7 +194,7 @@ def run_remote_request(request,target,on_event,cancel,timeout):
             json_message(connection,dict(type='describe',token=target['token']))
             target['features']=receive_json(connection,10).get('features',[])
     if FEATURE not in target['features']:
-        result = _run_legacy_request(request,target,on_event,cancel,timeout)
+        result = _run_legacy_request(request,target,deliver_event,cancel,timeout)
         return store_remote_artifacts(Path(directory), result) if directory else result
     receipt=receipt or dict(request_id=request_id,record=record,target={'name':target.get('name'),'url':target['url']},status='created')
     if record:save_receipt(request_id,receipt)  # durable identity before host submission
@@ -229,7 +235,7 @@ def run_remote_request(request,target,on_event,cancel,timeout):
                             if record:save_receipt(request_id,receipt)
                         elif kind=='file':incoming[message['id']]=receive_file(connection,message,root,cancel,artifacts=True)
                         elif kind=='event':
-                            if on_event:on_event(restore_files(message['event'],incoming))
+                            deliver_event(restore_files(message['event'],incoming))
                         elif kind=='result':
                             result=restore_files(message['result'],incoming)
                             if directory:
@@ -391,7 +397,9 @@ class NetworkRenderController(QObject):
             for sequence,kind,value in mailbox.updates(cursor):
                 if kind=='retry':json_message(connection,dict(type='not_found'));return
                 if kind=='error':json_message(connection,dict(type='error',message=str(value)));return
-                outgoing={};encoded=map_files(value,outgoing,artifacts=kind=='result')
+                outgoing={}
+                artifacts = kind == 'result' or kind == 'event' and value.get('kind') == 'artifact'
+                encoded=map_files(value,outgoing,artifacts=artifacts)
                 for key,path in outgoing.items():send_file(connection,key,path)
                 if kind=='result':
                     json_message(connection,dict(type='result',result=encoded))
@@ -470,7 +478,8 @@ class NetworkRenderController(QObject):
                 request['job_dir'] = str(root)
             request['profile']=config
             events=mailbox;accepted=queue.Queue()
-            self.submit_requested.emit(dict(type='render',request=request,events=events,accepted=accepted))
+            self.submit_requested.emit(dict(type='render',request=request,events=events,accepted=accepted,
+                                            uploads=tuple(files.values())))
             job_id=accepted.get(timeout=10);mailbox.job_id=job_id
             json_message(connection,dict(type='accepted',request_id=request_id,job_id=job_id))
             self._stream_detached(connection,mailbox)
@@ -488,12 +497,27 @@ class NetworkRenderController(QObject):
         if message['type']!='render':message['response'].put(load_profile(self.owner.settings));return
         request=message['request'];events=message['events']
         def progress(event):events.put(('event',event))
-        def operation():return self._run_host_request(request,cancel)
+
+        def discard_uploads():
+            for path in message.get('uploads', ()):
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+
+        def operation():
+            try:
+                return self._run_host_request(request,cancel)
+            finally:
+                discard_uploads()
+
+        def cancelled():
+            discard_uploads()
+            events.put(('error', 'Remote render cancelled.'))
+
         cancel=threading.Event()
         job=self.owner.render_queue.enqueue(operation,(),lambda result:events.put(('result',result)),lambda error:events.put(('error',error)),
             title='Network render · '+self.name,source='local',model='MiniMax H3' if request['kind']=='video' else 'Flux 2 Klein',
             kind=request['kind'].title(),mode=request['profile'].get('video_variant','') if request['kind']=='video' else '',
-            progress=progress,cancel=cancel,cancelled=lambda:events.put(('error','Remote render cancelled.')))
+            progress=progress,cancel=cancel,cancelled=cancelled)
         events.job_id=job.id
         self.inbound[job.id]=(job,events);message['accepted'].put(job.id);self._queue_changed()
         self.owner.render_queue_dock.show()
