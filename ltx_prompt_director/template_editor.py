@@ -1,6 +1,6 @@
 """One visual document: interlocking sections, pill fields and local output preview."""
 from collections import deque
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QPlainTextEdit, QStackedWidget, QScrollArea)
@@ -9,7 +9,6 @@ from .template_blocks import TemplateCanvas, PalettePill
 
 
 class TemplateEditor(QWidget):
-    save_requested=Signal()
     def __init__(self, owner=None, parent=None):
         super().__init__(parent);self.owner=owner;self.engine='minimax_frames';self.setMinimumWidth(0)
         outer=QVBoxLayout(self);outer.setContentsMargins(0,0,0,0);outer.setSpacing(7)
@@ -52,7 +51,7 @@ class TemplateEditor(QWidget):
         self.stack.addWidget(self.preview);right.addWidget(self.stack,1);body.addWidget(canvas,1);self.canvas_area=canvas
         footer=QHBoxLayout();self.status=QLabel('Matching sockets highlight as you drag.');self.status.setWordWrap(True);self.status.setStyleSheet('font:12px "Roboto Condensed";color:#a6b5c5;');footer.addWidget(self.status,1)
         self.reset=QPushButton('↺');self.reset.setToolTip('Use model default layout');self.reset.setFixedWidth(30);self.reset.clicked.connect(self.reset_layout);footer.addWidget(self.reset)
-        self.save_button=QPushButton('Save workspace');self.save_button.setStyleSheet('QPushButton{font:14px "Roboto Condensed";background:#235d60;color:#e0e8ef;border:1px solid #378b8b;border-radius:5px;padding:6px 10px;min-height:24px;}');self.save_button.clicked.connect(self.save_requested);footer.addWidget(self.save_button);outer.addLayout(footer)
+        outer.addLayout(footer)
         self.editor.status_changed.connect(self.status.setText);self.editor.changed.connect(self.changed)
         self.set_value(default_layout(self.engine))
     def reset_layout(self):
@@ -83,10 +82,13 @@ class TemplateEditor(QWidget):
             self._current = source
         if self.preview_button.isChecked():self.show_preview(True)
     def set_value(self,value):
+        self.set_draft(validate_layout(value))
+
+    def set_draft(self, value):
         self.preview_button.setChecked(False)
         self._past.clear()
         self._future.clear()
-        self._restore(validate_layout(value))
+        self._restore(value)
     def value(self):return validate_layout(self.editor.toPlainText())
     def show_preview(self,enabled):
         self.preview_button.setText('←  Back to template' if enabled else '◉  Preview output')

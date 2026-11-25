@@ -92,7 +92,7 @@ def test_settings_native_switch_save_reopen(tmp_path):
     editor.engine.setCurrentIndex(editor.engine.findData('minimax_frames'))
     assert 'LTX' not in editor.generate.toPlainText()
     assert 'LTX' not in editor.refine.toPlainText()
-    next(b for b in editor.findChildren(QPushButton) if b.text()=='Save / rename').click()
+    assert editor.save()
     app.processEvents()
     reopened=WorkspaceEditor(WorkspaceStore(tmp_path),Owner())
     reopened.populate(store.load()['native_minimax'])

@@ -38,6 +38,7 @@ class WorkspaceEditor(QWidget):
         super().__init__(parent)
         self.store, self.owner = store, owner
         self.current_id = None
+        self.drafts = {}
         outer = QVBoxLayout(self)
         note = QLabel("Workspace definitions control prompt layout, references, audio and AI instructions.")
         note.setWordWrap(True); outer.addWidget(note)
@@ -45,7 +46,7 @@ class WorkspaceEditor(QWidget):
         self.list = QListWidget()
         self.list.setMinimumWidth(170)
         self.list.setMaximumWidth(220)
-        self.list.currentRowChanged.connect(self.select)
+        self.list.currentRowChanged.connect(self.switch_workspace)
         body.addWidget(self.list)
         form = QFormLayout()
         self.identifier, self.name = QLineEdit(), QLineEdit()
@@ -111,12 +112,11 @@ class WorkspaceEditor(QWidget):
         self.sections.addWidget(configuration)
         from .template_editor import TemplateEditor
         self.output_template = TemplateEditor(owner)
-        self.output_template.save_requested.connect(self.save)
         self.sections.addWidget(self.output_template)
         body.addWidget(self.sections, 1)
         outer.addLayout(body, 1)
         buttons = QHBoxLayout()
-        for title, action in (("New", self.new), ("Save / rename", self.save), ("Delete", self.delete),
+        for title, action in (("New", self.new), ("Delete", self.delete),
                               ("Import…", self.import_definition), ("Export", self.export), ("Restore stock", self.restore)):
             button = QPushButton(title)
             button.clicked.connect(action)
@@ -181,7 +181,7 @@ class WorkspaceEditor(QWidget):
         self.values = self.store.load()
         self.list.blockSignals(True)
         self.list.clear()
-        for key, value in self.values.items():
+        for key, value in (self.values | self.drafts).items():
             self.list.addItem(value["name"])
             self.list.item(self.list.count() - 1).setData(Qt.ItemDataRole.UserRole, key)
         row = next((i for i in range(self.list.count()) if self.list.item(i).data(Qt.ItemDataRole.UserRole) == selected), 0)
@@ -190,17 +190,31 @@ class WorkspaceEditor(QWidget):
         self.select(row)
         self.status.setText("\n".join(self.store.errors))
 
+    def stage(self):
+        if self.current_id is None and not self.list.count():
+            return
+        draft = self.form_data()
+        if draft != self.baseline or self.current_id not in self.values:
+            self.drafts[self.current_id or draft["id"]] = draft
+
+    def switch_workspace(self, row):
+        self.stage()
+        self.select(row)
+
     def select(self, row):
         if row < 0 or row >= self.list.count():
             self.current_id = None
             return
         self.current_id = self.list.item(row).data(Qt.ItemDataRole.UserRole)
-        self.populate(self.values[self.current_id])
+        self.populate(self.drafts.get(self.current_id) or self.values[self.current_id])
 
     def populate(self, value):
         from .output_templates import layout_for
         self.output_template.engine = value['engine']
-        self.output_template.set_value(layout_for(value))
+        if self.current_id in self.drafts:
+            self.output_template.set_draft(value["output_template"])
+        else:
+            self.output_template.set_value(layout_for(value))
         from .timing_limits import sequence_limit, shot_limit
         self.max_shots.setValue(shot_limit(value) or 0)
         maximum = sequence_limit(value)
@@ -224,44 +238,70 @@ class WorkspaceEditor(QWidget):
         self.generate.load_markdown(value["generation_prompts"]["generate"])
         self.refine.load_markdown(value["generation_prompts"].get("refine", ""))
 
+        self.baseline = self.form_data()
+
     def value(self):
-        existing = self.values.get(self.current_id, {})
-        return validate_definition(dict(**{key: value for key, value in existing.items() if key not in {"schema_version", "id", "name", "engine", "prompt_mode", "global_prompt", "audio_generation", "references", "generation_prompts", "max_sequence_duration", "max_shots", "output_template"}}, schema_version=1, id=self.identifier.text().strip(), name=self.name.text().strip(),
-            output_template=self.output_template.value(),
+        return validate_definition(self.form_data())
+
+    def form_data(self):
+        existing = self.drafts.get(self.current_id, self.values.get(self.current_id, {}))
+        return dict(**{key: value for key, value in existing.items() if key not in {"schema_version", "id", "name", "engine", "prompt_mode", "global_prompt", "audio_generation", "references", "generation_prompts", "max_sequence_duration", "max_shots", "output_template"}}, schema_version=1, id=self.identifier.text().strip(), name=self.name.text().strip(),
+            output_template=self.output_template.editor.toPlainText(),
             engine=self.engine.currentData(), prompt_mode=self.mode.currentData(), global_prompt=self.global_prompt.isChecked(),
             max_sequence_duration=None if self.no_length_limit.isChecked() else self.max_length.value(),
             max_shots=self.max_shots.value(),
             audio_generation=self.audio.isChecked(), references=dict(enabled=self.references.isChecked(),
             kinds=[kind.strip() for kind in self.kinds.text().split(",") if kind.strip()], untimed_slots=self.slots.value()),
-            generation_prompts=dict(generate=self.generate.markdown(), refine=self.refine.markdown())))
+            generation_prompts=dict(generate=self.generate.markdown(), refine=self.refine.markdown()))
 
     def new(self):
+        self.stage()
         value = copy.deepcopy(next(iter(self.values.values()))) if self.values else dict(schema_version=1, engine="ltx", prompt_mode="segmented", global_prompt=True, audio_generation=True, references=dict(enabled=True, kinds=["image", "video"], untimed_slots=0), generation_prompts=dict(generate="Describe the supplied timeline.", refine="Apply the requested changes."))
         value.update(id="workspace_" + uuid4().hex[:8], name="New workspace")
-        self.current_id = None
-        self.populate(value)
+        from .output_templates import layout_for
+        value.setdefault("output_template", layout_for(value))
+        self.drafts[value["id"]] = value
+        self.reload(value["id"])
         self.name.setFocus()
         self.name.selectAll()
 
     def save(self):
         try:
-            value = self.value()
-            if self.current_id is None and value["id"] in self.values:
-                raise ValueError("This ID already exists. Select it to edit or choose a new ID.")
-            self.store.save(value, self.current_id)
-            self.owner.reload_workspace_definitions(previous_id=self.current_id, new_id=value["id"])
-            self.reload(value["id"])
-            self.status.setText("Workspace saved.")
+            self.stage()
+            changes = {}
+            targets = set()
+            for key, draft in self.drafts.items():
+                value = validate_definition(copy.deepcopy(draft))
+                target = value["id"]
+                if target in targets or (target != key and target in self.values):
+                    raise ValueError(f"Another workspace already uses the ID {target}.")
+                changes[key] = value
+                targets.add(target)
+            selected = self.identifier.text().strip()
+            for key, value in changes.items():
+                previous = key if key in self.values else None
+                self.store.save(value, previous)
+                del self.drafts[key]
+                self.owner.reload_workspace_definitions(previous_id=previous, new_id=value["id"])
+            if changes:
+                self.reload(selected)
+            return True
         except (ValueError, OSError) as error:
             QMessageBox.warning(self, "Workspace", str(error))
+            return False
 
     def delete(self):
         if self.current_id:
+            self.drafts.pop(self.current_id, None)
             self.store.delete(self.current_id)
             self.owner.reload_workspace_definitions()
             self.reload()
 
     def restore(self):
+        from .workspaces import FACTORY_IDS
+        self.stage()
+        for key in FACTORY_IDS:
+            self.drafts.pop(key, None)
         self.store.restore_stock()
         self.owner.reload_workspace_definitions()
         self.reload()
@@ -272,7 +312,9 @@ class WorkspaceEditor(QWidget):
         if path:
             try:
                 value = validate_definition(json.loads(Path(path).read_text(encoding="utf-8")))
+                self.stage()
                 self.store.save(value)
+                self.drafts.pop(value["id"], None)
                 self.owner.reload_workspace_definitions()
                 self.reload(value["id"])
             except (ValueError, OSError) as error:

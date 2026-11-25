@@ -2986,7 +2986,8 @@ class SettingsDialog(QDialog):
         def scroll_page(widget, title):
             scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(widget); tabs.addTab(scroll, title)
         scroll_page(ChatGPTSettingsPanel(parent.chatgpt_auth, settings, tabs), "ChatGPT plan")
-        scroll_page(WorkspaceEditor(parent.workspace_store, parent, tabs), "Workspaces")
+        self.workspace_editor = WorkspaceEditor(parent.workspace_store, parent, tabs)
+        scroll_page(self.workspace_editor, "Workspaces")
         from .storage_widgets import StorageSettingsPanel
         self.storage_panel=StorageSettingsPanel(parent,tabs)
         scroll_page(self.storage_panel,"Storage and backups")
@@ -3129,6 +3130,9 @@ class SettingsDialog(QDialog):
                 raise ValueError("Status and other tag names must be unique, and Archive is reserved.")
         except ValueError as error:
             QMessageBox.warning(self, "Invalid project tags", str(error))
+            return
+        if not self.workspace_editor.save():
+            self.surface.select_workspace_section(0)
             return
         save_profile(self.settings, self.local_models.value())
         self.audio_models.save()
