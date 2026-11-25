@@ -93,7 +93,7 @@ class MarkdownEdit(QTextEdit):
         self.setFocus()
 
 
-def formatting_bar(current_editor):
+def formatting_bar(editor):
     row = QHBoxLayout()
     row.setContentsMargins(0, 0, 0, 0)
     row.setSpacing(2)
@@ -107,7 +107,6 @@ def formatting_bar(current_editor):
         button.setToolTip(name)
         button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         def activate(checked=False, action=command):
-            editor = current_editor()
             if action in ('undo', 'redo'):
                 getattr(editor, action)()
             else:

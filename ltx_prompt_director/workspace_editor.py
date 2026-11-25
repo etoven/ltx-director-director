@@ -10,11 +10,12 @@ from uuid import uuid4
 
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QFormLayout, QListWidget,
-                              QLineEdit, QComboBox, QCheckBox, QTextEdit, QPushButton,
+                              QLineEdit, QComboBox, QCheckBox, QPushButton,
                               QMessageBox, QLabel, QSpinBox, QDoubleSpinBox, QStackedWidget, QSizePolicy)
 
 from .workspaces import WorkspaceStore, KINDS, validate_definition
 from .spellcheck import install_spellcheck
+from .markdown_editor import MarkdownEdit, formatting_bar
 from .prompt_templates import stock_prompt
 
 
@@ -87,16 +88,20 @@ class WorkspaceEditor(QWidget):
         self.variables = QLabel()
         self.variables.setWordWrap(True)
         form.addRow("Template fields", self.variables)
-        self.generate, self.refine = QTextEdit(), QTextEdit()
-        install_spellcheck(self.generate)
-        install_spellcheck(self.refine)
-        self.generate.setAcceptRichText(False)
-        self.refine.setAcceptRichText(False)
         for title, control in (("ID", self.identifier), ("Name", self.name), ("Generation engine", self.engine),
                                ("Prompt layout", self.mode), ("", self.global_prompt), ("", self.audio),
-                               ("", self.references), ("Reference kinds", self.kinds), ("Untimed media slots", self.slots),
-                               ("Generation instructions", self.generate), ("Refinement instructions", self.refine)):
+                               ("", self.references), ("Reference kinds", self.kinds), ("Untimed media slots", self.slots)):
             form.addRow(title, control)
+        self.generate, self.refine = MarkdownEdit(), MarkdownEdit()
+        for title, editor in (("Generation instructions", self.generate), ("Refinement instructions", self.refine)):
+            editor.setAccessibleName(title)
+            editor.setAcceptRichText(False)
+            install_spellcheck(editor)
+            field = QVBoxLayout()
+            field.setContentsMargins(0, 0, 0, 0)
+            field.addLayout(formatting_bar(editor))
+            field.addWidget(editor)
+            form.addRow(title, field)
         self.sections = WorkspaceSectionStack()
         self.sections.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.list.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)

@@ -7,7 +7,6 @@ from .panel_design import PromptSurface
 from .structured_prompt_panel import StructuredPromptPanel
 from .responsive_layout import ControlRow, control_size
 from .studio_ui import icon
-from .markdown_editor import formatting_bar
 
 
 class DockPromptSurface(PromptSurface):
@@ -88,7 +87,6 @@ class DockPromptSurface(PromptSurface):
             marquee = {'global': owner.director_ai_marquee, 'segment': owner.segment_ai_marquee,
                        'unified': owner.minimax_panel.ai_marquee}[scope]
             layout.addWidget(marquee)
-            layout.addLayout(formatting_bar(lambda k=scope: self.format_editor(k)))
             if scope == 'segment':
                 editor_row=QHBoxLayout();self.segment_add=QPushButton('+');self.segment_add.setFixedWidth(30)
                 self.segment_add.setToolTip('Add a blank timeline entry');self.segment_add.clicked.connect(self.structured.add_segment)
@@ -107,14 +105,6 @@ class DockPromptSurface(PromptSurface):
         self.hide()
         for editor in (owner.intent, owner.segment_prompt, owner.intent_segment_prompt, owner.unified_prompt):
             editor.installEventFilter(self)
-
-    def format_editor(self, scope):
-        if scope == 'global':
-            return self.owner.intent
-        if scope == 'segment':
-            return self.segment_stack.currentWidget()
-        current = self.unified_stack.currentWidget()
-        return self.structured.editor if current is self.structured else current
 
     def set_segment_toolbar(self, quick, generate, refine, copy):
         owner = self.owner
