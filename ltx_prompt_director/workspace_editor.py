@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QFormLayout, Q
 
 from .workspaces import WorkspaceStore, KINDS, validate_definition
 from .spellcheck import install_spellcheck
-from .markdown_editor import MarkdownEdit, formatting_bar
+from .markdown_editor import MasterPromptEdit, formatting_bar
 from .prompt_templates import stock_prompt
 
 
@@ -92,10 +92,9 @@ class WorkspaceEditor(QWidget):
                                ("Prompt layout", self.mode), ("", self.global_prompt), ("", self.audio),
                                ("", self.references), ("Reference kinds", self.kinds), ("Untimed media slots", self.slots)):
             form.addRow(title, control)
-        self.generate, self.refine = MarkdownEdit(), MarkdownEdit()
+        self.generate, self.refine = MasterPromptEdit(), MasterPromptEdit()
         for title, editor in (("Generation instructions", self.generate), ("Refinement instructions", self.refine)):
             editor.setAccessibleName(title)
-            editor.setAcceptRichText(False)
             install_spellcheck(editor)
             field = QVBoxLayout()
             field.setContentsMargins(0, 0, 0, 0)
@@ -138,14 +137,14 @@ class WorkspaceEditor(QWidget):
             engine = self.engine.currentData()
             from .workspaces import upgrade_h3_instructions
             value = dict(engine=engine, generation_prompts={
-                'generate': self.generate.toPlainText(), 'refine': self.refine.toPlainText()})
+                'generate': self.generate.markdown(), 'refine': self.refine.markdown()})
             upgrade_h3_instructions(value)
             for kind, editor in (('generate', self.generate), ('refine', self.refine)):
-                if any(editor.toPlainText() == stock_prompt(other, kind)
+                if any(editor.markdown() == stock_prompt(other, kind)
                        for other in ('ltx', 'minimax_frames', 'minimax_references', 'generic')):
-                    editor.setPlainText(stock_prompt(engine, kind))
+                    editor.load_markdown(stock_prompt(engine, kind))
                 else:
-                    editor.setPlainText(value['generation_prompts'][kind])
+                    editor.load_markdown(value['generation_prompts'][kind])
             self.mode.setCurrentIndex(self.mode.findData('unified'))
             return
         if self.engine.currentData() == "shot_sequence":
@@ -156,9 +155,9 @@ class WorkspaceEditor(QWidget):
             return
         if self.engine.currentData() == "minimax_prompt":
             for kind, editor in (("generate", self.generate), ("refine", self.refine)):
-                if any(editor.toPlainText() == stock_prompt(engine, kind)
+                if any(editor.markdown() == stock_prompt(engine, kind)
                        for engine in ("ltx", "minimax_frames", "minimax_references", "generic")):
-                    editor.setPlainText(stock_prompt("minimax_prompt_refinement", kind))
+                    editor.load_markdown(stock_prompt("minimax_prompt_refinement", kind))
             self.mode.setCurrentIndex(self.mode.findData("prompt_only"))
             self.global_prompt.setChecked(False)
             self.audio.setChecked(False)
@@ -171,8 +170,8 @@ class WorkspaceEditor(QWidget):
             return
         # Replace only untouched stock prompts; custom instructions remain authoritative.
         for kind, editor in (("generate", self.generate), ("refine", self.refine)):
-            if any(editor.toPlainText() == stock_prompt(engine, kind) for engine in ("ltx", "minimax_frames", "minimax_references")):
-                editor.setPlainText(stock_prompt("generic", kind))
+            if any(editor.markdown() == stock_prompt(engine, kind) for engine in ("ltx", "minimax_frames", "minimax_references")):
+                editor.load_markdown(stock_prompt("generic", kind))
         self.variables.setText("${director_intent}, ${global_direction}, ${asset_map}, ${ordered_plan}, ${total_duration}, ${current_prompt}, ${refinement_instructions}, ${sound_effects}, ${dialogue}, ${music}")
 
     def reload(self, selected=None):
@@ -219,8 +218,8 @@ class WorkspaceEditor(QWidget):
         fields = value.get("template_variables", {})
         names = sorted(set(fields.get("generate", []) + fields.get("refine", [])) | set(re.findall(r"\$\{(\w+)\}", value["generation_prompts"]["generate"] + value["generation_prompts"].get("refine", ""))))
         self.variables.setText(", ".join("${" + name + "}" for name in names) or "Plain instructions or supported ${field} substitutions")
-        self.generate.setPlainText(value["generation_prompts"]["generate"])
-        self.refine.setPlainText(value["generation_prompts"].get("refine", ""))
+        self.generate.load_markdown(value["generation_prompts"]["generate"])
+        self.refine.load_markdown(value["generation_prompts"].get("refine", ""))
 
     def value(self):
         existing = self.values.get(self.current_id, {})
@@ -231,7 +230,7 @@ class WorkspaceEditor(QWidget):
             max_shots=self.max_shots.value(),
             audio_generation=self.audio.isChecked(), references=dict(enabled=self.references.isChecked(),
             kinds=[kind.strip() for kind in self.kinds.text().split(",") if kind.strip()], untimed_slots=self.slots.value()),
-            generation_prompts=dict(generate=self.generate.toPlainText(), refine=self.refine.toPlainText())))
+            generation_prompts=dict(generate=self.generate.markdown(), refine=self.refine.markdown())))
 
     def new(self):
         value = copy.deepcopy(next(iter(self.values.values()))) if self.values else dict(schema_version=1, engine="ltx", prompt_mode="segmented", global_prompt=True, audio_generation=True, references=dict(enabled=True, kinds=["image", "video"], untimed_slots=0), generation_prompts=dict(generate="Describe the supplied timeline.", refine="Apply the requested changes."))

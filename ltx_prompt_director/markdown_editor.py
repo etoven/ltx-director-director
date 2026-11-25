@@ -2,7 +2,8 @@
 from collections import deque
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QKeySequence, QTextCursor
+from PySide6.QtGui import (QFont, QKeySequence, QTextCharFormat, QTextCursor, QTextDocument,
+                           QTextFormat, QTextListFormat)
 from PySide6.QtWidgets import QHBoxLayout, QTextEdit, QToolButton
 
 
@@ -60,36 +61,66 @@ class MarkdownEdit(QTextEdit):
             return
         event.accept()
 
-    def apply_markdown(self, marker):
+
+class MasterPromptEdit(MarkdownEdit):
+    """Edit rendered instructions while retaining the original Markdown until edited."""
+
+    def load_markdown(self, source):
+        features = QTextDocument.MarkdownFeature
+        self.document().setMarkdown(source, features.MarkdownDialectGitHub | features.MarkdownNoHTML)
+        self._source = source
+        self.document().setModified(False)
+
+    def markdown(self):
+        if not self.document().isModified():
+            return getattr(self, '_source', '')
+        return self.document().toMarkdown().rstrip('\n')
+
+    def apply_markdown(self, command):
         if self.isReadOnly():
             return
         cursor = self.textCursor()
-        inline = marker in ('**', '*')
-        if not inline:
-            start = self.document().findBlock(cursor.selectionStart()).position()
-            end = cursor.selectionEnd()
-            cursor.setPosition(start)
-            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        if hasattr(self, 'can_replace') and not self.can_replace(cursor):
-            return
-        if hasattr(self, '_protect_timecode'):
-            self.setTextCursor(cursor)
-            if self._protect_timecode():
-                return
-        text = cursor.selectedText().replace('\u2029', '\n')
-        if inline:
-            remove = len(text) >= 2 * len(marker) and text.startswith(marker) and text.endswith(marker)
-            replacement = text[len(marker):-len(marker)] if remove else marker + text + marker
+        if command in ('**', '*'):
+            style = QTextCharFormat()
+            if command == '**':
+                bold = self.fontWeight() >= QFont.Weight.Bold
+                style.setFontWeight(QFont.Weight.Normal if bold else QFont.Weight.Bold)
+            else:
+                style.setFontItalic(not self.fontItalic())
+            self.mergeCurrentCharFormat(style)
         else:
-            lines = text.split('\n')
-            remove = all(line.startswith(marker) for line in lines)
-            replacement = '\n'.join(line[len(marker):] if remove else marker + line for line in lines)
-        cursor.beginEditBlock()
-        cursor.insertText(replacement)
-        cursor.endEditBlock()
-        if inline and not text:
-            cursor.movePosition(QTextCursor.MoveOperation.Left, n=len(marker))
-        self.setTextCursor(cursor)
+            first = self.document().findBlock(cursor.selectionStart())
+            last = self.document().findBlock(max(cursor.selectionStart(), cursor.selectionEnd() - 1))
+            block = first
+            cursor.beginEditBlock()
+            if command == '## ':
+                level = 0 if first.blockFormat().headingLevel() else 2
+                while block.isValid():
+                    line = QTextCursor(block)
+                    fmt = line.blockFormat()
+                    fmt.setHeadingLevel(level)
+                    line.setBlockFormat(fmt)
+                    line.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+                    style = QTextCharFormat()
+                    style.setProperty(QTextFormat.Property.FontSizeAdjustment, 2 if level else 0)
+                    style.setFontWeight(QFont.Weight.Bold if level else QFont.Weight.Normal)
+                    line.mergeCharFormat(style)
+                    line.mergeBlockCharFormat(style)
+                    if block == last:
+                        break
+                    block = block.next()
+            elif first.textList() and first.textList().format().style() == QTextListFormat.Style.ListDisc:
+                while block.isValid():
+                    if block.textList():
+                        block.textList().remove(block)
+                    if block == last:
+                        break
+                    block = block.next()
+            else:
+                selection = QTextCursor(first)
+                selection.setPosition(last.position(), QTextCursor.MoveMode.KeepAnchor)
+                selection.createList(QTextListFormat.Style.ListDisc)
+            cursor.endEditBlock()
         self.setFocus()
 
 
