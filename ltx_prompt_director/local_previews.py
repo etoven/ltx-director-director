@@ -128,8 +128,7 @@ class H3VideoPreview:
         self.emit('log', message=f'Denoised preview · VAE decode · step {done}/{self.total}')
         try:
             self.pipe.load_models_to_device(['video_vae'])
-            decoded = self.pipe.video_vae.decode_video(self.clean, dtype=self.dtype,
-                tiled=True, tile_size=256, tile_overlap=64)
+            decoded = self.pipe.video_vae.decode_video(self.clean, dtype=self.dtype, tiled=False)
             frames = self.pipe.vae_output_to_video(decoded, min_value=0, max_value=1)
             path = self.root / f'preview-{done}.mp4'
             save_video(frames, str(path), fps=24, quality=5)

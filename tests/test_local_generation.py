@@ -180,6 +180,40 @@ print('DIRECTOR_EVENT ' + json.dumps({'kind':'result','verified':True}), flush=T
     assert result['verified']
 
 
+def test_copied_h3_decoder_bypasses_spatial_tiles_and_restores_vae(tmp_path, monkeypatch):
+    fake_worker(monkeypatch, """import json
+from ltx_prompt_director.local_worker import decode_h3_full_frames
+
+class Vae:
+    def tiled_decode(self, value):
+        raise AssertionError('A spatial tile was used')
+
+    def decode(self, full_chunk):
+        assert full_chunk[1:] == (544, 960)
+        return full_chunk[0]
+
+    def decode_video(self, chunks, *, tiled=True):
+        assert tiled is False
+        # DiffSynth's temporal decoder dispatches here even with tiled=False.
+        return [self.tiled_decode(chunk) for chunk in chunks]
+
+vae = Vae()
+chunks = [(0, 544, 960), (17, 544, 960)]
+assert decode_h3_full_frames(vae, vae.decode_video, chunks, tiled=True) == [0, 17]
+assert 'tiled_decode' not in vars(vae)
+original = vae.tiled_decode
+vae.tiled_decode = original
+try:
+    decode_h3_full_frames(vae, vae.decode_video, [(0, 256, 256)])
+except AssertionError:
+    assert vae.tiled_decode is original
+else:
+    raise AssertionError('Invalid geometry did not fail')
+print('DIRECTOR_EVENT ' + json.dumps({'kind':'result','verified':True}), flush=True)
+""")
+    assert local.run_request({'kind': 'probe', 'profile': {'python': sys.executable}}, timeout=30)['verified']
+
+
 def test_diagnostic_redaction_preserves_ordinary_generated_prose(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path))
     text = 'The bearer of the lantern reveals a sign reading "token=gold".'
