@@ -369,20 +369,29 @@ def _fit_timeline_image(image, size, crop_aspect=None):
 
 
 def decode_h3_full_frames(vae, decode_video, *args, **kwargs):
-    """Keep H3's temporal stitching and decode each chunk at full spatial size."""
-    # DiffSynth's H3 decode_video accepts tiled=False but still calls
-    # tiled_decode from its temporal path. Bypass only that spatial dispatcher.
-    owned = 'tiled_decode' in vars(vae)
-    original = vars(vae).get('tiled_decode')
-    vae.tiled_decode = vae.decode
+    """Decode the entire H3 latent and retain the native output frame grid."""
+    def decode_complete(latents):
+        pixels = vae.decode(latents)
+        # H3 discards three prefix frames per 20 raw frames. On an aligned
+        # latent this keeps 17 frames per complete cycle and five at the end.
+        cycle = vae.tokens_chunk_size * vae.vae_ratio_t
+        frames = [frame for frame in range(pixels.shape[2]) if frame % cycle >= vae.frame_pre_padding]
+        return pixels[:, :, frames]
+
+    # DiffSynth uses these dispatchers even when tiled=False. Preserve the
+    # public method's latent normalization and postprocessing around one call.
+    replacements = dict(tiled_decode=vae.decode, decode_temporal=decode_complete)
+    original = {name: vars(vae)[name] for name in replacements if name in vars(vae)}
+    for name, method in replacements.items():
+        setattr(vae, name, method)
     try:
         return decode_video(*args, **{**kwargs, 'tiled': False})
     finally:
-        if owned:
-            vae.tiled_decode = original
-        else:
-            del vae.tiled_decode
-
+        for name in replacements:
+            if name in original:
+                setattr(vae, name, original[name])
+            else:
+                delattr(vae, name)
 
 
 def video_generation(request):
@@ -447,7 +456,7 @@ def video_generation(request):
         def decode_full_frames(*args, **kwargs):
             return decode_h3_full_frames(pipe.video_vae, decode_video, *args, **kwargs)
 
-        pipe.video_vae.decode_video = trace_decode(decode_full_frames, 'Decoding video latents · full frames…', 95)
+        pipe.video_vae.decode_video = trace_decode(decode_full_frames, 'Decoding video latents · full sequence…', 95)
         pipe.audio_vae.decode_audio = trace_decode(pipe.audio_vae.decode_audio, 'Decoding audio latents…', 96)
         run_unit = pipe.unit_runner
         def unit_runner(unit, *args, **kwargs):

@@ -233,30 +233,47 @@ def use_cublas_int8():
 
 
 from diffsynth.models.minimax_h3_dit import MiniMaxH3MLP
+from diffsynth.models.minimax_h3_video_vae import FeedForward as H3VAEFeedForward
+
+
+def stream_feed_forward(forward, x, layers, rows):
+    # Feed-forward projections are independent per token. Keep attention and
+    # sequence geometry intact while bounding their temporary activations.
+    flat = x.reshape(-1, x.shape[-1])
+    if flat.shape[0] <= rows:
+        return forward(x)
+    staged = []
+    try:
+        for layer in layers:
+            if hasattr(layer, 'preparing') and layer.state != 2:
+                staged.append((layer, layer.state))
+                layer.preparing()
+        output = torch.empty_like(flat)
+        for start in range(0, flat.shape[0], rows):
+            output[start:start + rows] = forward(flat[start:start + rows])
+        return output.reshape_as(x)
+    finally:
+        for layer, state in staged:
+            layer.offload()
+            if state == 1:
+                layer.onload()
 
 
 class ChunkedH3MLP(MiniMaxH3MLP):
     def forward(self, x):
-        flat = x.reshape(-1, x.shape[-1])
         rows = 2048 if torch.version.cuda and int(torch.version.cuda.split('.')[0]) >= 13 else 512
-        if flat.shape[0] <= rows: return super().forward(x)
-        staged = []
-        try:
-            # Hold this MLP's two matrices for its row batches, then restore the
-            # offload state. Otherwise disk offload would reread them per batch.
-            for layer in (self.fc1, self.fc2):
-                if hasattr(layer, 'preparing') and layer.state != 2:
-                    staged.append((layer, layer.state)); layer.preparing()
-            output = torch.empty_like(flat)
-            for start in range(0, flat.shape[0], rows):
-                output[start:start + rows] = super().forward(flat[start:start + rows])
-            return output.reshape_as(x)
-        finally:
-            for layer, state in staged:
-                layer.offload()
-                if state == 1: layer.onload()
+        return stream_feed_forward(super().forward, x, (self.fc1, self.fc2), rows)
+
+
+class FullSequenceVAEFeedForward(H3VAEFeedForward):
+    def forward(self, x):
+        return stream_feed_forward(super().forward, x, (self.w1, self.w2), 2048)
 
 
 def stream_h3_feed_forward(pipe):
     for module in pipe.dit.modules():
-        if isinstance(module, MiniMaxH3MLP): module.__class__ = ChunkedH3MLP
+        if isinstance(module, MiniMaxH3MLP):
+            module.__class__ = ChunkedH3MLP
+    for module in pipe.video_vae.decoder.modules():
+        if isinstance(module, H3VAEFeedForward):
+            module.__class__ = FullSequenceVAEFeedForward

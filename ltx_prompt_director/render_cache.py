@@ -69,7 +69,7 @@ def block_signature(request,segments,previous_token='',*,media_root=None):
         if selected.get(key):media.append([selected[key],file_identity(selected[key])])
     value=dict(request={key:value for key,value in request.items() if key not in {'profile','references','conditioning','job_dir'}},
                profile=selected,references=references,conditioning=conditioning,segments=records,media=media,previous=previous_token)
-    value['video_decode'] = 'full-spatial-frame'
+    value['video_decode'] = 'full-latent-sequence'
     if media_root is not None:
         value['conditioning_artifacts'] = 'real-frames'
     if profile.get('video_variant') == 'fl2va' and conditioning:

@@ -180,33 +180,57 @@ print('DIRECTOR_EVENT ' + json.dumps({'kind':'result','verified':True}), flush=T
     assert result['verified']
 
 
-def test_copied_h3_decoder_bypasses_spatial_tiles_and_restores_vae(tmp_path, monkeypatch):
+def test_copied_h3_decoder_runs_once_and_keeps_the_native_frame_grid(monkeypatch):
     fake_worker(monkeypatch, """import json
 from ltx_prompt_director.local_worker import decode_h3_full_frames
 
+class Pixels:
+    def __init__(self, raw):
+        self.shape = (1, 3, raw, 544, 960)
+
+    def __getitem__(self, key):
+        assert key[:2] == (slice(None), slice(None))
+        return key[2]
+
 class Vae:
+    tokens_chunk_size = 5
+    vae_ratio_t = 4
+    frame_pre_padding = 3
+
+    def __init__(self):
+        self.calls = []
+
     def tiled_decode(self, value):
         raise AssertionError('A spatial tile was used')
 
-    def decode(self, full_chunk):
-        assert full_chunk[1:] == (544, 960)
-        return full_chunk[0]
+    def decode_temporal(self, value):
+        raise AssertionError('A temporal chunk was used')
 
-    def decode_video(self, chunks, *, tiled=True):
+    def decode(self, full):
+        length, height, width = full
+        assert (height, width) == (34, 60)
+        self.calls.append(full)
+        return Pixels(length * self.vae_ratio_t)
+
+    def decode_video(self, latent, *, tiled=True):
         assert tiled is False
-        # DiffSynth's temporal decoder dispatches here even with tiled=False.
-        return [self.tiled_decode(chunk) for chunk in chunks]
+        # The native wrapper invokes its temporal dispatcher irrespective of tiled.
+        return self.decode_temporal(latent)
 
 vae = Vae()
-chunks = [(0, 544, 960), (17, 544, 960)]
-assert decode_h3_full_frames(vae, vae.decode_video, chunks, tiled=True) == [0, 17]
-assert 'tiled_decode' not in vars(vae)
-original = vae.tiled_decode
-vae.tiled_decode = original
+for count in (5, 107, 345, 362):
+    groups = (count - 5) // 17
+    latent = (5 * groups + 2, 34, 60)
+    frames = decode_h3_full_frames(vae, vae.decode_video, latent, tiled=True)
+    assert vae.calls.pop() == latent and not vae.calls
+    assert len(frames) == count and frames[0] == 3 and frames[-1] == latent[0] * 4 - 1
+    assert 'tiled_decode' not in vars(vae) and 'decode_temporal' not in vars(vae)
+original = vae.decode_temporal
+vae.decode_temporal = original
 try:
-    decode_h3_full_frames(vae, vae.decode_video, [(0, 256, 256)])
+    decode_h3_full_frames(vae, vae.decode_video, (102, 16, 16))
 except AssertionError:
-    assert vae.tiled_decode is original
+    assert vae.decode_temporal is original
 else:
     raise AssertionError('Invalid geometry did not fail')
 print('DIRECTOR_EVENT ' + json.dumps({'kind':'result','verified':True}), flush=True)
