@@ -130,19 +130,14 @@ def formatting_bar(editor):
     row.setSpacing(2)
     for label, name, command in (
         ('B', 'Bold', '**'), ('I', 'Italic', '*'), ('H', 'Heading', '## '),
-        ('•', 'Bullet list', '- '), ('↶', 'Undo (Ctrl+Z)', 'undo'), ('↷', 'Redo (Ctrl+Y)', 'redo'),
+        ('•', 'Bullet list', '- '),
     ):
         button = QToolButton()
         button.setText(label)
         button.setAccessibleName(name)
         button.setToolTip(name)
         button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        def activate(checked=False, action=command):
-            if action in ('undo', 'redo'):
-                getattr(editor, action)()
-            else:
-                editor.apply_markdown(action)
-        button.clicked.connect(activate)
+        button.clicked.connect(lambda checked=False, action=command: editor.apply_markdown(action))
         row.addWidget(button)
     row.addStretch()
     return row

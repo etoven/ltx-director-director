@@ -4169,6 +4169,8 @@ class MainWindow(QMainWindow):
         self.render_queue_panel.list.currentItemChanged.connect(self.render_preview_selection_changed)
         self.render_queue_panel.list.itemClicked.connect(lambda _: self.open_selected_render_preview())
         self.tabifiedDockWidgetActivated.connect(lambda *_: self.queue_project_panel_width_restore())
+        from .project_history import ProjectHistory
+        self.project_history = ProjectHistory(self)
         QTimer.singleShot(0, self.restore_startup_workspace)
         self.update_window_title()
         # In particular on Wayland, restoring maximized geometry before moving
@@ -8020,6 +8022,7 @@ class MainWindow(QMainWindow):
                 self.update_project_preview()
                 self.settings.setValue("last_project_id", project_id)
                 self.queue_settings_sync()
+                self.project_history.reset()
                 self.statusBar().showMessage(f"Project opened: {meta['name']}")
             except Exception as error:
                 self._loading = False
@@ -8387,6 +8390,8 @@ class MainWindow(QMainWindow):
             return
         if hasattr(self, "prompt_surface"):
             self.prompt_surface.schedule_sync()
+        if hasattr(self, "project_history"):
+            self.project_history.changed()
         self._edit_serial += 1
         was_dirty = self.project_dirty
         self.project_dirty = True
@@ -8454,6 +8459,7 @@ class MainWindow(QMainWindow):
         self.project_dirty = False
         self.refresh_timeline()
         self.initialize_empty_library_project(anchor)
+        self.project_history.reset()
         self.update_window_title()
         self.statusBar().showMessage("New project ready")
 
@@ -13325,6 +13331,7 @@ class MainWindow(QMainWindow):
             self.refresh_timeline()
             self.project_dirty = False
             self.mark_dirty()
+            self.project_history.reset()
             self.statusBar().showMessage(f"Imported: {self.current_project_name} · save to Library from toolbar or when closing")
         except Exception as error:
             QMessageBox.critical(self, "Import failed", str(error))
@@ -13578,6 +13585,7 @@ class MainWindow(QMainWindow):
                 self.update_window_title()
                 self.project_dirty = False
                 self.mark_dirty()
+                self.project_history.reset()
                 self.statusBar().showMessage(f"Opened: {self.current_project_name} · save to Library from toolbar or when closing")
             except Exception as error:
                 self._loading = False
