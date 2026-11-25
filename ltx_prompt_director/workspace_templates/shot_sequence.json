@@ -15,7 +15,7 @@
     "untimed_slots": 0
   },
   "generation_prompts": {
-    "generate": "Assemble completed shots in order.",
+    "generate": "Assemble completed shots in order.\n\nWrite prompt values as Markdown. Separate distinct passages with blank lines. Use concise headings, emphasis or lists where they clarify the content. Preserve model-specific tags, shot labels, timecodes and dialogue verbatim. On refinement retain the author's Markdown outside the requested edits. Keep JSON transport intact and omit enclosing code fences.",
     "refine": ""
   },
   "max_sequence_duration": null

@@ -11,6 +11,13 @@ WORKSPACE_PROMPTS = ContextVar("workspace_prompts", default=None)
 WORKSPACE_ENGINE = ContextVar("workspace_engine", default=None)
 WORKSPACE_OPERATION = ContextVar("workspace_operation", default='generate')
 
+MARKDOWN_GUIDANCE = (
+    "Write prompt values as Markdown. Separate distinct passages with blank lines. Use concise "
+    "headings, emphasis or lists where they clarify the content. Preserve model-specific tags, "
+    "shot labels, timecodes and dialogue verbatim. On refinement retain the author's Markdown "
+    "outside the requested edits. Keep JSON transport intact and omit enclosing code fences."
+)
+
 MINIMAX_FIRST_SHOT = "[Shot 1]"
 MINIMAX_SHOT_TIMING = (
     "\n\nOFFICIAL H3 SHOT TIMING: The first shot has no timestamp. "
@@ -92,6 +99,8 @@ def render_workspace_prompt(engine: str, kind: str, values: dict, *, domain='uni
                   + result + scoped_h3_rules(domain))
     elif is_h3:
         result += official_h3_rules(engine)
+    if MARKDOWN_GUIDANCE not in result:
+        result += '\n\n' + MARKDOWN_GUIDANCE
     return result + CONTENT_FIDELITY + ('' if engine == 'minimax_prompt_refinement' else FRAME_MOTION_GUIDANCE)
 
 

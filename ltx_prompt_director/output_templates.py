@@ -11,8 +11,8 @@ from .prompt_timecodes import format_timecode
 ACTIVE_OUTPUT = ContextVar('production_output_template', default=None)
 BLOCKS = ('global_prompt', 'prompt', 'index', 'name', 'start', 'end', 'duration', 'role')
 META = {'index', 'name', 'start', 'end', 'duration', 'role'}
-LOOP = re.compile(r'\{\{([#/])(subjects|segments)\}\}')
-MARKER = re.compile(r'\{\{(?:(#)(subjects|segments|section)(?:\s+("(?:\\.|[^"\\])*"))?|(/)(subjects|segments|section))\}\}')
+LOOP = re.compile(r'\{\{([#/])(subjects|first_segment|segments)\}\}')
+MARKER = re.compile(r'\{\{(?:(#)(subjects|first_segment|segments|section)(?:\s+("(?:\\.|[^"\\])*"))?|(/)(subjects|first_segment|segments|section))\}\}')
 
 
 def parse_template(source):
@@ -58,7 +58,7 @@ def flatten_sections(blocks, repeat=None):
         elif kind == 'section':
             heading = block.get('heading', '')
             label = heading.replace('$', '$$')
-            result.append(((label if label.endswith(':') else '[' + label + ']') + '\n' if heading else '')
+            result.append(((label if label.endswith(':') or label.startswith('#') else '[' + label + ']') + '\n' if heading else '')
                           + flatten_sections(block['children'], repeat) + '\n\n')
         else:
             if repeat is not None:
@@ -71,18 +71,21 @@ def default_layout(engine='ltx'):
     section = lambda heading, children: dict(type='section', heading=heading, children=children)
     text = lambda value: dict(type='text', text=value)
     subjects = dict(type='subjects', children=[text('[Subject ${index}: ${name}]\n${prompt}\n\n')])
-    shots = dict(type='segments', children=[text('[Shot ${index}] At ${start} – ${end}\n${prompt}\n\n')])
+    shots = dict(type='segments', children=[text('[Shot ${index}] At ${start},\n${prompt}\n\n')])
     h3_shots = dict(type='segments', children=[text('${prompt}\n\n')])
     if engine == 'minimax_references':
         h3_subjects = dict(type='subjects', children=[text('${prompt}\n')])
-        return serialize_template([section('subject_definitions:', [h3_subjects, text('${reference_definitions}')]), section('summary:', [text('${global_prompt}')]),
-            section('retention_analysis:', [text('${retention}')]), section('detailed_description:', [h3_shots]),
-            section('overall_soundscape:', [text('${sound}')]), section('non_diegetic_music:', [text('${music}')])])
-    if engine.startswith('minimax'):
-        return serialize_template([text('${global_prompt}\n\n'), section('integrated_multimodal_description:', [h3_shots]),
-            section('overall_soundscape:', [text('${sound}')]), section('non_diegetic_music:', [text('${music}')])])
-    return serialize_template([section('GLOBAL', [text('${global_prompt}')]), section('SUBJECTS', [subjects]),
-        section('TIMELINE', [dict(type='segments', children=[text('[Segment ${index}] ${start} – ${end}\n${prompt}\n\n')])])])
+        return serialize_template([section('## subject_definitions:', [h3_subjects, text('${reference_definitions}')]), section('## summary:', [text('${global_prompt}')]),
+            section('## retention_analysis:', [text('${retention}')]), section('## detailed_description:', [h3_shots]),
+            section('## overall_soundscape:', [text('${sound}')]), section('## non_diegetic_music:', [text('${music}')])])
+    if engine == 'minimax_prompt':
+        return '${global_prompt}'
+    if engine == 'minimax_frames':
+        first = dict(type='first_segment', children=[text('[Shot 1]\n${prompt}\n\n')])
+        return serialize_template([text('${global_prompt}\n\n'), section('## integrated_multimodal_description:', [first, shots]),
+            section('## overall_soundscape:', [text('${sound}')]), section('## non_diegetic_music:', [text('${music}')])])
+    return serialize_template([section('## GLOBAL', [text('${global_prompt}')]), section('## SUBJECTS', [subjects]),
+        section('## TIMELINE', [dict(type='segments', children=[text('[Segment ${index}] ${start} – ${end}\n${prompt}\n\n')])])])
 
 
 def upgrade_layout(value):
@@ -183,7 +186,9 @@ def document_parts(layout, global_prompt, segments, subjects=(), variables=None)
             cursor = match.end()
         if cursor < len(body):
             parts.append(dict(kind='literal', text=body[cursor:]))
-    for kind, body in nodes(layout):
+    blocks = nodes(layout)
+    split_first = any(kind == 'first_segment' for kind, _ in blocks)
+    for kind, body in blocks:
         if kind == 'text':
             expand(body, {}, '', kind)
             continue
@@ -194,8 +199,14 @@ def document_parts(layout, global_prompt, segments, subjects=(), variables=None)
             duration = float(record.get('duration', 0))
             metadata = dict(index=index, name=record.get('name', ''), start=stamp(start), end=stamp(start + duration),
                             duration=f'{duration:g}', role=record.get('role', ''))
-            expand(body, metadata, record['id'], kind, record)
+            if kind == 'segments' and split_first:
+                metadata['start'] = format_timecode(start, '00:00.000')
             start += duration
+            if kind == 'segments' and split_first and index == 1:
+                continue
+            expand(body, metadata, record['id'], 'subjects' if kind == 'subjects' else 'segments', record)
+            if kind == 'first_segment':
+                break
     return parts
 
 

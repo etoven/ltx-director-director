@@ -14,7 +14,10 @@ def passage(text, start, end):
     return text.encode('utf-16-le')[start * 2:end * 2].decode('utf-16-le')
 
 
-class ContinuousPromptEditor(QTextEdit):
+from .markdown_editor import MarkdownEdit
+
+
+class ContinuousPromptEditor(MarkdownEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptRichText(False)
@@ -119,7 +122,7 @@ class ContinuousPromptEditor(QTextEdit):
             with QSignalBlocker(self):
                 self._internal = True
                 try:
-                    self.undo()
+                    self.document().undo()
                     if self.toPlainText() != old:
                         self.setPlainText(old)
                 finally:

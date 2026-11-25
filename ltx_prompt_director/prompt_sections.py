@@ -11,9 +11,9 @@ from .prompt_timecodes import cue_timecodes, utf16_length
 
 
 SHOT = re.compile(r'\[Shot[ \t]*(\d+)\]', re.IGNORECASE)
-BODY = re.compile(r'(?im)^[ \t]*(?:integrated_multimodal_description|detailed_description)[ \t]*:?[ \t]*')
+BODY = re.compile(r'(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:integrated_multimodal_description|detailed_description)[ \t]*:?[ \t]*')
 SECTION = re.compile(
-    r'(?im)^[ \t]*(?:(?:overall_soundscape|non_diegetic_music|subject_definitions|summary|retention_analysis)\b'
+    r'(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:(?:overall_soundscape|non_diegetic_music|subject_definitions|summary|retention_analysis)\b'
     r'|\[(?!shot\b)[A-Z][A-Z _-]+\][ \t]*$)')
 
 

@@ -128,7 +128,10 @@ def _cursor_at(document, position):
     return cursor
 
 
-class PromptTextEdit(QTextEdit):
+from .markdown_editor import MarkdownEdit
+
+
+class PromptTextEdit(MarkdownEdit):
     timedPasteRequested = Signal(str)
 
     """One shared editor; protect native MiniMax timecode cells from accidental edits."""

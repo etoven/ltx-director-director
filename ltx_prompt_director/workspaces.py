@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import re
 from importlib.resources import files
@@ -71,6 +72,13 @@ def validate_definition(value: dict) -> dict:
         raise ValueError("A generation instruction is required.")
     if not isinstance(prompts.get("refine", ""), str):
         raise ValueError("Refinement instruction must be text.")
+    from .prompt_templates import MARKDOWN_GUIDANCE, stock_prompt
+    engine = value['engine']
+    stock_engine = 'minimax_prompt_refinement' if engine == 'minimax_prompt' else engine
+    for kind in ('generate', 'refine'):
+        stock = stock_prompt(stock_engine, kind)
+        if stock and prompts.get(kind) == stock.removesuffix('\n\n' + MARKDOWN_GUIDANCE):
+            prompts[kind] = stock
     upgrade_h3_instructions(value)
     if value["prompt_mode"] == "prompt_only" and not prompts.get("refine", "").strip():
         raise ValueError("Prompt-only refinement requires a refinement instruction.")
@@ -84,10 +92,15 @@ def validate_definition(value: dict) -> dict:
         raise ValueError("Maximum shots must be a nonnegative integer; use 0 for unlimited.")
     value["max_shots"] = shots
     from .output_templates import default_layout, validate_layout
-    if value['prompt_mode'] == 'unified':
-        value['output_template'] = validate_layout(value.get('output_template', default_layout(value['engine'])))
-    else:
-        value.pop('output_template', None)
+    layout = value.get('output_template')
+    prior_layouts = {
+        '8c758f8c764a4763449a27968e921d1ef341a214fa1f217c8a3dbb0e23b0dea5',
+        'b101b49f63077b780c27022880462b5838e4d7e0d1ff5651987bf9c87f673b6d',
+        'e62ae831d30e52ed55ca2df0931fa3d83756efe7bd3447060205a46ecba74dff',
+    }
+    if layout is None or isinstance(layout, str) and hashlib.sha256(layout.encode()).hexdigest() in prior_layouts:
+        layout = default_layout(value['engine'])
+    value['output_template'] = validate_layout(layout)
     return value
 
 

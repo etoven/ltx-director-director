@@ -9088,6 +9088,15 @@ class MainWindow(QMainWindow):
             card.update_resolution_badge(encoder_size if card.resolution_engine in {
                 "minimax_frames", "minimax_references"} else None)
 
+    def group_tile_starts(self):
+        elapsed = {}
+        starts = {}
+        for segment in self.segments:
+            start = elapsed.get(segment.render_group, 0.0)
+            starts[segment.id] = start
+            elapsed[segment.render_group] = start + segment.duration
+        return starts
+
     def refresh_timeline(self, selected: int = 0) -> None:
         if self.workspace_engine == "shot_sequence":
             # Recover full imported movies if an older build applied a generation cap.
@@ -9125,8 +9134,7 @@ class MainWindow(QMainWindow):
             card_height = max(100, self.timeline.viewport().height() - 2)
             preview_height = max(24, card_height - 55)
             widths = self.timeline_item_widths()
-            display_durations=self.grouped_sequence.display_durations() if hasattr(self,'grouped_sequence') else [s.duration for s in self.segments]
-            start_time = 0.0
+            starts = self.group_tile_starts()
             encoder_size = self.conditioning_encoder_size()
             missing_media_sizes = {}
             for index, segment in enumerate(self.segments):
@@ -9136,7 +9144,7 @@ class MainWindow(QMainWindow):
                 item.setSizeHint(QSize(widths[index], card_height))
                 self.timeline.addItem(item)
                 engine = self.render_group_definition(segment.render_group).get("engine", "")
-                card = SegmentCard(segment, start_time, preview_height, self.pixels_per_second,
+                card = SegmentCard(segment, starts[segment.id], preview_height, self.pixels_per_second,
                                    encoder_size=encoder_size if engine in {"minimax_frames", "minimax_references"} else None,
                                    engine=engine)
                 archive = getattr(segment, "_archive_source", None)
@@ -9154,7 +9162,7 @@ class MainWindow(QMainWindow):
                 card.set_timeline_edges(index == 0, index == len(self.segments) - 1)
                 card.resize_handle.setEnabled(self.timeline_boundary_available(index))
                 self.timeline.setItemWidget(item, card)
-                start_time += display_durations[index]
+
             self._loading = False
             if self.segments:
                 self.timeline.setCurrentRow(max(0, min(selected, len(self.segments) - 1)))
@@ -9183,8 +9191,7 @@ class MainWindow(QMainWindow):
             preview_height = max(80, card_height - 55)
             by_id = {segment.id: segment for segment in self.segments}
             widths = self.timeline_item_widths()
-            display_durations=self.grouped_sequence.display_durations() if hasattr(self,'grouped_sequence') else [s.duration for s in self.segments]
-            start_time = 0.0
+            starts = self.group_tile_starts()
             for row in range(self.timeline.count()):
                 item = self.timeline.item(row)
                 segment = by_id.get(item.data(Qt.ItemDataRole.UserRole))
@@ -9196,9 +9203,9 @@ class MainWindow(QMainWindow):
                 if isinstance(card, SegmentCard):
                     card.set_timeline_edges(row == 0, row == self.timeline.count() - 1)
                     card.resize_handle.setEnabled(self.timeline_boundary_available(row))
-                    card.set_start_time(start_time)
+                    card.set_start_time(starts[segment.id])
                     card.update_layout(preview_height, self.pixels_per_second)
-                start_time += display_durations[row]
+
             self.timeline.doItemsLayout()
             self.update_summary()
         finally:
@@ -9231,7 +9238,7 @@ class MainWindow(QMainWindow):
         self.mark_dirty()
 
     def update_segment_start_times(self) -> None:
-        start_time = 0.0
+        starts = self.group_tile_starts()
         by_id = {segment.id: segment for segment in self.segments}
         for row in range(self.timeline.count()):
             item = self.timeline.item(row)
@@ -9240,8 +9247,8 @@ class MainWindow(QMainWindow):
                 continue
             card = self.timeline.itemWidget(item)
             if isinstance(card, SegmentCard):
-                card.set_start_time(start_time)
-            start_time += segment.duration
+                card.set_start_time(starts[segment.id])
+
 
     def current_segment(self) -> Segment | None:
         row = self.timeline.currentRow()
@@ -10199,6 +10206,9 @@ class MainWindow(QMainWindow):
         self.ai_request_group_targets=group_targets if continuity_context else None
         self.ai_request_group_fingerprint=prompt_context_fingerprint(continuity_context)
         instructions = copy.deepcopy(self.workspace_definition.get("generation_prompts", {}))
+        if not self.unified_workspace or self.prompt_only_workspace:
+            from .output_templates import layout_for
+            instructions['output_layout'] = layout_for(self.workspace_definition)
         instruction_engine = self.workspace_engine if self.workspace_engine in {"minimax_frames", "minimax_references"} else None
         instruction_kind = "refine" if "refine" in operation.__name__ or "reassess" in operation.__name__ else "generate"
         maximum_shots = shot_limit(self.workspace_definition)

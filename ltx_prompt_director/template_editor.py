@@ -1,5 +1,7 @@
 """One visual document: interlocking sections, pill fields and local output preview."""
+from collections import deque
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QPlainTextEdit, QStackedWidget, QScrollArea)
 from .output_templates import default_layout, validate_layout, render, root_fields
@@ -11,13 +13,15 @@ class TemplateEditor(QWidget):
     def __init__(self, owner=None, parent=None):
         super().__init__(parent);self.owner=owner;self.engine='minimax_frames';self.setMinimumWidth(0)
         outer=QVBoxLayout(self);outer.setContentsMargins(0,0,0,0);outer.setSpacing(7)
-        self.note=QLabel('');self.note.setWordWrap(True);outer.addWidget(self.note)
+        self._past = deque(maxlen=10)
+        self._future = []
+        self._current = ''
         body=QHBoxLayout();body.setSpacing(12);outer.addLayout(body,1)
         self.blocks=QWidget();self.blocks.setFixedWidth(184);palette=QVBoxLayout(self.blocks);palette.setContentsMargins(0,0,0,0);palette.setSpacing(3)
         self.editor=TemplateCanvas()
         title=QLabel('Blocks');title.setStyleSheet('font:15px "Roboto Condensed";color:#dfe8ef;');palette.addWidget(title)
         for category,items in [
-            ('STRUCTURE',[('section','Section','section'),('segments','Each segment','segments'),('subjects','Each subject','subjects')]),
+            ('STRUCTURE',[('section','Section','section'),('first_segment','First sequence only','segments'),('segments','Loop segments','segments'),('subjects','Each subject','subjects')]),
             ('PROMPT FIELDS',[('global_prompt','Global direction','field'),('segment_prompt','Segment prompt','field'),
                               ('subject_prompt','Subject details','subjects'),('sound','Sound','field'),('music','Music','field'),('custom','Named field','field')]),
             ('TIMING',[('index','Number','segments'),('name','Name','subjects'),('start','Start time','timing'),
@@ -31,6 +35,15 @@ class TemplateEditor(QWidget):
         palette_scroll.setStyleSheet('QScrollArea{border:0;background:transparent;}');self.palette_scroll=palette_scroll;body.addWidget(palette_scroll)
         canvas=QWidget();right=QVBoxLayout(canvas);right.setContentsMargins(0,0,0,0);right.setSpacing(5)
         header=QHBoxLayout();heading=QLabel('Output layout');heading.setStyleSheet('font:14px "Roboto Condensed";color:#a6b5c5;');header.addWidget(heading);header.addStretch()
+        for label, shortcut, handler in [('↶', 'Ctrl+Z', self.undo), ('↷', 'Ctrl+Y', self.redo)]:
+            button = QPushButton(label)
+            button.setFixedWidth(28)
+            button.setToolTip(f'{handler.__name__.title()} layout edit ({shortcut})')
+            button.clicked.connect(handler)
+            header.addWidget(button)
+            key = QShortcut(QKeySequence(shortcut), self)
+            key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            key.activated.connect(handler)
         self.preview_button=QPushButton('◉  Preview output');self.preview_button.setCheckable(True)
         self.preview_button.setStyleSheet('QPushButton{font:13px "Roboto Condensed";background:transparent;border:0;padding:3px;min-height:0;color:#a6b5c5;}')
         self.preview_button.toggled.connect(self.show_preview);header.addWidget(self.preview_button);right.addLayout(header)
@@ -38,18 +51,42 @@ class TemplateEditor(QWidget):
         self.preview=QPlainTextEdit();self.preview.setReadOnly(True);self.preview.setStyleSheet('QPlainTextEdit{font:14px "Roboto Condensed";background:#151c26;color:#e0e8ef;border:0;padding:12px;}')
         self.stack.addWidget(self.preview);right.addWidget(self.stack,1);body.addWidget(canvas,1);self.canvas_area=canvas
         footer=QHBoxLayout();self.status=QLabel('Matching sockets highlight as you drag.');self.status.setWordWrap(True);self.status.setStyleSheet('font:12px "Roboto Condensed";color:#a6b5c5;');footer.addWidget(self.status,1)
-        self.reset=QPushButton('↺');self.reset.setToolTip('Use model default layout');self.reset.setFixedWidth(30);self.reset.clicked.connect(lambda:self.set_value(default_layout(self.engine)));footer.addWidget(self.reset)
+        self.reset=QPushButton('↺');self.reset.setToolTip('Use model default layout');self.reset.setFixedWidth(30);self.reset.clicked.connect(self.reset_layout);footer.addWidget(self.reset)
         self.save_button=QPushButton('Save workspace');self.save_button.setStyleSheet('QPushButton{font:14px "Roboto Condensed";background:#235d60;color:#e0e8ef;border:1px solid #378b8b;border-radius:5px;padding:6px 10px;min-height:24px;}');self.save_button.clicked.connect(self.save_requested);footer.addWidget(self.save_button);outer.addLayout(footer)
         self.editor.status_changed.connect(self.status.setText);self.editor.changed.connect(self.changed)
         self.set_value(default_layout(self.engine))
+    def reset_layout(self):
+        self.editor.setPlainText(default_layout(self.engine))
+        self.changed()
+
+    def undo(self):
+        if self._past:
+            self._future.append(self._current)
+            self._restore(self._past.pop())
+
+    def redo(self):
+        if self._future:
+            self._past.append(self._current)
+            self._restore(self._future.pop())
+
+    def _restore(self, source):
+        self._current = source
+        self.editor.setPlainText(source)
+        if self.preview_button.isChecked():
+            self.show_preview(True)
+
     def changed(self):
+        source = self.editor.toPlainText()
+        if source != self._current:
+            self._past.append(self._current)
+            self._future.clear()
+            self._current = source
         if self.preview_button.isChecked():self.show_preview(True)
-    def set_available(self,available):
-        for widget in (self.palette_scroll,self.canvas_area,self.reset,self.save_button,self.status):widget.setVisible(available)
-        self.note.setVisible(not available)
-        self.note.setText('Generic Prompt Refine works directly on the supplied text and does not use an output template.' if self.engine == 'minimax_prompt' else 'LTX uses separate global and segment prompts. A unified template does not apply to this workspace.')
     def set_value(self,value):
-        self.preview_button.setChecked(False);self.editor.setPlainText(validate_layout(value))
+        self.preview_button.setChecked(False)
+        self._past.clear()
+        self._future.clear()
+        self._restore(validate_layout(value))
     def value(self):return validate_layout(self.editor.toPlainText())
     def show_preview(self,enabled):
         self.preview_button.setText('←  Back to template' if enabled else '◉  Preview output')

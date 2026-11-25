@@ -435,7 +435,7 @@ def _check_segment_domain(prompt):
     """Reject a whole-document response instead of applying it to one beat."""
     if WORKSPACE_ENGINE.get() not in {'minimax_frames', 'minimax_references'}:
         return
-    if re.search(r'(?im)^\s*(?:subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music)\s*:', prompt):
+    if re.search(r'(?im)^\s*(?:#{1,6}[ \t]+)?(?:subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music)\s*:', prompt):
         raise AIResponseFormatError('Segment scope returned Unified production sections. Return only the selected segment action prose; the existing draft was kept.')
 
 
@@ -981,6 +981,15 @@ def _provider_raw_impl(images: list[dict], provider: str, model: str, key: str, 
 def _structured_raw(images, provider, model, key, rules, timeout, *, schema):
     """Bind an explicit operation contract for this worker's entire request."""
     from .output_templates import ACTIVE_OUTPUT, template_contract, render_response
+    from .prompt_templates import MARKDOWN_GUIDANCE
+    if MARKDOWN_GUIDANCE not in rules:
+        rules += '\n\n' + MARKDOWN_GUIDANCE
+    layout = (WORKSPACE_INSTRUCTIONS.get() or {}).get('output_layout')
+    if layout and schema.get('title') not in ('selected_timing',):
+        rules += ('\n\nWorkspace Markdown layout for prompt text: ' + layout
+                  + '\nThe first_segment block applies once to the opening sequence. With this block, '
+                  'segments loops over subsequent sequences. Use only the portion belonging to the '
+                  'requested field or sequence. Preserve the JSON schema and editing scope.')
     context = ACTIVE_OUTPUT.get()
     engine = WORKSPACE_ENGINE.get()
     domain = {'selected_segment': 'segment', 'selected_segment_text': 'segment',

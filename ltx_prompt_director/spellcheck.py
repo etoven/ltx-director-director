@@ -54,6 +54,17 @@ class SpellHighlighter(QSyntaxHighlighter):
         return self._known[key]
 
     def highlightBlock(self, text: str) -> None:
+        from .markdown_editor import MarkdownEdit
+        if isinstance(self.editor, MarkdownEdit):
+            for match in re.finditer(r'^#{1,6} .+$|\*\*[^*]+\*\*|(?<!\*)\*[^*]+\*(?!\*)', text):
+                style = QTextCharFormat()
+                if match.group().startswith(('#', '**')):
+                    style.setFontWeight(700)
+                else:
+                    style.setFontItalic(True)
+                if match.group().startswith('#'):
+                    style.setForeground(QColor('#9ad8e0'))
+                self.setFormat(utf16_length(text[:match.start()]), utf16_length(match.group()), style)
         for match in WORDS.finditer(text):
             if not any(tag.start() <= match.start() < tag.end() for tag in DIRECTIVES.finditer(text)) and self.misspelled(match.group()):
                 self.setFormat(utf16_length(text[:match.start()]), utf16_length(match.group()), self._format)

@@ -120,13 +120,16 @@ class WorkspaceEditor(QWidget):
         outer.addWidget(self.status)
         self.reload()
         self.engine.currentIndexChanged.connect(self.engine_changed)
-        self.mode.currentIndexChanged.connect(self.update_template_mode)
-
-    def update_template_mode(self):
-        self.output_template.set_available(self.mode.currentData() == 'unified')
 
     def engine_changed(self):
-        if self.engine.currentData() in {'minimax_frames', 'minimax_references'}:
+        from .output_templates import default_layout
+        engine = self.engine.currentData()
+        previous = self.output_template.engine
+        current = self.output_template.editor.toPlainText()
+        self.output_template.engine = engine
+        if not current.strip() or current == default_layout(previous):
+            self.output_template.set_value(default_layout(engine))
+        if engine in {'minimax_frames', 'minimax_references'}:
             engine = self.engine.currentData()
             from .workspaces import upgrade_h3_instructions
             value = dict(engine=engine, generation_prompts={
@@ -139,12 +142,6 @@ class WorkspaceEditor(QWidget):
                 else:
                     editor.setPlainText(value['generation_prompts'][kind])
             self.mode.setCurrentIndex(self.mode.findData('unified'))
-            from .output_templates import default_layout
-            old_layout = self.output_template.editor.toPlainText()
-            self.output_template.engine = engine
-            if not old_layout.strip() or any(old_layout == default_layout(other)
-                    for other in ('ltx', 'generic', 'minimax_frames', 'minimax_references')):
-                self.output_template.set_value(default_layout(engine))
             return
         if self.engine.currentData() == "shot_sequence":
             self.mode.setCurrentIndex(self.mode.findData("sequence"))
@@ -196,9 +193,7 @@ class WorkspaceEditor(QWidget):
     def populate(self, value):
         from .output_templates import layout_for
         self.output_template.engine = value['engine']
-        if value['prompt_mode'] == 'unified':
-            self.output_template.set_value(layout_for(value))
-        self.output_template.set_available(value['prompt_mode'] == 'unified')
+        self.output_template.set_value(layout_for(value))
         from .timing_limits import sequence_limit, shot_limit
         self.max_shots.setValue(shot_limit(value) or 0)
         maximum = sequence_limit(value)
@@ -225,7 +220,7 @@ class WorkspaceEditor(QWidget):
     def value(self):
         existing = self.values.get(self.current_id, {})
         return validate_definition(dict(**{key: value for key, value in existing.items() if key not in {"schema_version", "id", "name", "engine", "prompt_mode", "global_prompt", "audio_generation", "references", "generation_prompts", "max_sequence_duration", "max_shots", "output_template"}}, schema_version=1, id=self.identifier.text().strip(), name=self.name.text().strip(),
-            output_template=self.output_template.value() if self.mode.currentData() == 'unified' else None,
+            output_template=self.output_template.value(),
             engine=self.engine.currentData(), prompt_mode=self.mode.currentData(), global_prompt=self.global_prompt.isChecked(),
             max_sequence_duration=None if self.no_length_limit.isChecked() else self.max_length.value(),
             max_shots=self.max_shots.value(),

@@ -14,7 +14,7 @@ from .output_templates import parse_template, serialize_template, names, META
 
 MIME = 'application/x-director-template-block'
 TOKEN_PROPERTY = int(QTextFormat.Property.UserProperty) + 319
-COLORS = dict(section='#ad89e3', segments='#dba341', subjects='#6599e5', field='#28b6b1', timing='#ad89e3', text='#879bb3')
+COLORS = dict(first_segment='#dba341', section='#ad89e3', segments='#dba341', subjects='#6599e5', field='#28b6b1', timing='#ad89e3', text='#879bb3')
 FIELDS = {
     'global_prompt': ('Global direction', 'global_prompt', 'field'), 'segment_prompt': ('Segment prompt', 'prompt', 'field'),
     'subject_prompt': ('Subject details', 'prompt', 'subjects'), 'sound': ('Sound', 'sound', 'field'),
@@ -45,7 +45,7 @@ def paint_symbol(painter, key, rect, color):
         for x, y in [(2,7),(5,3),(8,5),(11,1),(14,5),(17,7)]: painter.drawLine(x,y,x,18-y)
     elif key == 'section':
         painter.drawRoundedRect(QRectF(2, 2, 14, 14), 2, 2); painter.drawLine(2,6,16,6)
-    elif key == 'segments':
+    elif key in ('segments', 'first_segment'):
         path=QPainterPath();path.moveTo(3,6);path.lineTo(3,3);path.lineTo(14,3);path.lineTo(14,8);path.moveTo(11,5);path.lineTo(14,8);path.lineTo(17,5);path.moveTo(15,12);path.lineTo(15,15);path.lineTo(4,15);path.lineTo(4,10);path.moveTo(1,13);path.lineTo(4,10);path.lineTo(7,13);painter.drawPath(path)
     elif key == 'global_prompt':
         painter.drawRoundedRect(QRectF(2, 5, 14, 11), 2, 2); painter.drawLine(2,9,16,9); painter.drawLine(4,2,2,5); painter.drawLine(9,1,7,5); painter.drawLine(15,1,12,5); painter.drawLine(3,3,16,1)
@@ -116,7 +116,7 @@ class TemplateText(QTextEdit):
         self.fit_height()
     def add_token(self, name, cursor=None):
         cursor=cursor or self.textCursor();scope=self.block.parent_zone.scope()
-        key='segment_prompt' if name=='prompt' and scope=='segments' else 'subject_prompt' if name=='prompt' else name
+        key='segment_prompt' if name=='prompt' and scope in ('segments','first_segment') else 'subject_prompt' if name=='prompt' else name
         label,_,color=FIELDS.get(key,(name.replace('_',' ').title(),name,'field'))
         image=pill_image(label,key,color);url=QUrl('director-chip:'+name)
         self.document().addResource(QTextDocument.ResourceType.ImageResource,url,image.toImage())
@@ -163,7 +163,7 @@ class TemplateText(QTextEdit):
     def mouseMoveEvent(self,event):
         if self.drag_token and event.buttons() & Qt.MouseButton.LeftButton and (event.position().toPoint()-self.press).manhattanLength()>=QApplication.startDragDistance():
             position,name=self.drag_token;drag=QDrag(self);mime=QMimeData();mime.setData(MIME,json.dumps(dict(field=name,origin=self.block.id,position=position)).encode());drag.setMimeData(mime)
-            key='segment_prompt' if name=='prompt' and self.block.parent_zone.scope()=='segments' else 'subject_prompt' if name=='prompt' else name
+            key='segment_prompt' if name=='prompt' and self.block.parent_zone.scope() in ('segments','first_segment') else 'subject_prompt' if name=='prompt' else name
             label,_,color=FIELDS.get(key,(name.replace('_',' ').title(),name,'field'));drag.setPixmap(pill_image(label,key,color));drag.setHotSpot(QPoint(15,15));self.drag_token=None;drag.exec(Qt.DropAction.MoveAction)
         else:super().mouseMoveEvent(event)
     def dragEnterEvent(self,event):self.dragMoveEvent(event)
@@ -224,7 +224,7 @@ class ContainerBlock(QFrame):
         layout=QVBoxLayout(self);layout.setContentsMargins(11,0,0,12);layout.setSpacing(0)
         head=QWidget();head.setFixedHeight(39);row=QHBoxLayout(head);row.setContentsMargins(0,3,9,0);row.setSpacing(7);row.addWidget(DragHandle(self))
         icon=QLabel();symbol=QPixmap(18,18);symbol.fill(Qt.GlobalColor.transparent);painter=QPainter(symbol);painter.setRenderHint(QPainter.RenderHint.Antialiasing);paint_symbol(painter,self.kind,QRectF(0,0,18,18),COLORS[self.kind]);painter.end();icon.setPixmap(symbol);row.addWidget(icon)
-        caption=QLabel('Section' if self.kind=='section' else 'For each timeline segment' if self.kind=='segments' else 'For each subject');caption.setStyleSheet('font:14px "Roboto Condensed";color:#e0e8ef;');row.addWidget(caption)
+        caption=QLabel('First sequence only' if self.kind=='first_segment' else 'Section' if self.kind=='section' else 'Loop timeline segments' if self.kind=='segments' else 'For each subject');caption.setStyleSheet('font:14px "Roboto Condensed";color:#e0e8ef;');row.addWidget(caption)
         if self.kind=='section':
             self.heading=QLineEdit(node.get('heading',''));self.heading.setPlaceholderText('Section heading');self.heading.setMinimumWidth(40)
             self.heading.setStyleSheet('QLineEdit{font:14px "Roboto Condensed";background:transparent;border:0;border-bottom:1px solid #7f718e;border-radius:0;padding:1px;min-height:0;}')
@@ -254,12 +254,12 @@ class DropZone(QWidget):
     def scope(self):
         block=self.owner_block
         while block:
-            if block.kind in ('segments','subjects'):return block.kind
+            if block.kind in ('first_segment','segments','subjects'):return block.kind
             block=block.parent_zone.owner_block
         return None
     def label(self):
         if self.owner_block:
-            return self.owner_block.heading.text() if self.owner_block.kind=='section' else 'each timeline segment' if self.owner_block.kind=='segments' else 'each subject'
+            return self.owner_block.heading.text() if self.owner_block.kind=='section' else 'first sequence' if self.owner_block.kind=='first_segment' else 'each timeline segment' if self.owner_block.kind=='segments' else 'each subject'
         return 'the template'
     def load(self,nodes):
         for node in nodes:self.add_node(node,emit=False)
@@ -275,15 +275,15 @@ class DropZone(QWidget):
         block=self.add_node(dict(type='text',text=''));block.editor.setFocus();self.canvas.active_zone=self
     def can_accept(self,data):
         scope=self.scope();key=data.get('palette')
-        if key in ('segments','subjects'):return scope is None and not any(block.kind==key for block in self.canvas.registry.values())
+        if key in ('first_segment','segments','subjects'):return scope is None and not any(block.kind==key for block in self.canvas.registry.values())
         if key in ('section','text','space'):return True
         if key in FIELDS or data.get('field'):
-            if key=='segment_prompt':return scope=='segments' and not self.canvas.scope_has_field(scope,'prompt')
+            if key=='segment_prompt':return scope in ('segments','first_segment') and not self.canvas.scope_has_field(scope,'prompt')
             if key=='subject_prompt':return scope=='subjects' and not self.canvas.scope_has_field(scope,'prompt')
             name=data.get('field') or FIELDS[key][1]
             origin=self.canvas.registry.get(data.get('origin'))
             if name=='prompt' and origin is not None:return scope==origin.parent_zone.scope()
-            if name in ('start','end','duration','role'):return scope=='segments'
+            if name in ('start','end','duration','role'):return scope in ('segments','first_segment')
             if name in ('index','name'):return scope is not None
             return scope is None and (bool(data.get('field')) or not self.canvas.scope_has_field(None,name))
         moving=self.canvas.registry.get(data.get('move'))
@@ -373,8 +373,8 @@ class TemplateCanvas(QScrollArea):
             if not name:return
             zone.add_node(dict(type='text',text='${'+name+'}\n'),index)
         elif key=='section':zone.add_node(dict(type='section',heading='New section',children=[]),index)
-        elif key in ('segments','subjects'):
-            body='[Shot ${index}] At ${start} – ${end}\n${prompt}\n\n' if key=='segments' else '[Subject ${index}: ${name}]\n${prompt}\n\n'
+        elif key in ('first_segment','segments','subjects'):
+            body='[Shot 1]\n${prompt}\n\n' if key=='first_segment' else '[Shot ${index}] At ${start},\n${prompt}\n\n' if key=='segments' else '[Subject ${index}: ${name}]\n${prompt}\n\n'
             zone.add_node(dict(type=key,children=[dict(type='text',text=body)]),index)
         else:zone.add_node(dict(type='text',text='\n' if key=='space' else ''),index)
         self.active_zone=zone;self.set_status('Block snapped into '+zone.label()+'.')

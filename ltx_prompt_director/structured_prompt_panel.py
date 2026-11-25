@@ -220,6 +220,8 @@ class StructuredPromptPanel(QWidget):
             self.document_spans = spans
             if self.review.editor is None:
                 self.editor.set_parts(spans)
+                if structure != self.signature:
+                    self.editor.document().clearUndoRedoStacks()
             self.signature = structure
             self.rows = {key: self.rows.get(key, [SectionText(self, key), *self.time_fields]) for key in self.specs}
             self.reviews = {row[0]: self.review for row in self.rows.values()}
