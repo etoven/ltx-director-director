@@ -5625,7 +5625,7 @@ class MainWindow(QMainWindow):
         return state.get('segments',[]) if state.get('projectType')==workspace[2] else []
 
     def snapshot_queued_video(self, job, original):
-        from .video_job_bundle import job_directory, snapshot
+        from .video_job_bundle import capture_keyframe_sources, job_directory, snapshot
 
         source = job_directory(original.id) if original else None
         project = segments = project_name = None
@@ -5663,7 +5663,14 @@ class MainWindow(QMainWindow):
             self.render_queue._advance()
 
         metadata = library_root / f'{job.project_id}.meta.json'
-        args = (job_directory(job.id), copy.deepcopy(job.portable), project, segments, source, metadata, project_name)
+        from zipfile import BadZipFile
+        spec = copy.deepcopy(job.portable)
+        try:
+            pinned = capture_keyframe_sources(spec, segments) if source is None else None
+        except (OSError, ValueError, KeyError, BadZipFile) as error:
+            done(str(error))
+            return
+        args = (job_directory(job.id), spec, project, segments, source, metadata, project_name, pinned)
         self.start_disk_job(snapshot, args, lambda _: done(), done, serialized=True, activity=('Render', 'Saving inputs'))
 
     def prepare_bundled_video(self, job):

@@ -47,6 +47,9 @@ def block_signature(request,segments,previous_token='',*,media_root=None):
             # Bundled originals live under content-hash directories. Their job
             # ID and copy timestamps do not describe the generation input.
             return Path(path).relative_to(media_root).as_posix()
+        if request.get('job_dir') and Path(path).parent == Path(request['job_dir']) / 'inputs/keyframes':
+            with Path(path).open('rb') as frame:
+                return 'keyframe/' + hashlib.sha256(frame.read()).hexdigest()
         media.append([path,file_identity(path)])
         return path
     for index,reference in enumerate(conditioning + references):

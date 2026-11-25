@@ -154,7 +154,9 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
         window.render_scope.setCurrentIndex(window.render_scope.findData(1))
         window.render_queue.set_paused(True)
         window.local_video_generate.click()
+        original_image = end_path.read_bytes()
         job, = window.render_queue.jobs
+        Image.new('RGB', (64, 64), 'green').save(end_path)
         assert job.render_group == '1' and not job.dependencies
 
         from ltx_prompt_director.video_job_bundle import job_directory
@@ -166,7 +168,9 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
 
         standalone = tmp_path / 'standalone.ltxd'
         shutil.copyfile(directory / 'inputs/project.ltxd', standalone)
-        original_image = end_path.read_bytes()
+        keyframe = directory / 'inputs/keyframes/001-end.png'
+        assert Image.open(keyframe).size == (960, 544)
+        assert Image.open(keyframe).getpixel((0, 0)) == (0, 0, 255)
         reference_data = data_url(str(reference))
         end_path.unlink()
         reference.unlink()
@@ -199,7 +203,7 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
             requests.append(request)
             incoming, ending = align_conditioning_timeline(request['conditioning'], request['duration'])
             assert Path(incoming['path']).read_bytes() == movie.read_bytes()
-            assert Path(ending['path']).read_bytes() == original_image
+            assert Path(ending['path']) == keyframe
             frames = read_reference_video(incoming['path'], start=incoming['start'],
                                           duration=incoming['duration'], width=64, height=64)
             assert len(frames) == 11 and all(frame.getpixel((32, 32))[0] > 150 for frame in frames)
@@ -224,7 +228,7 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
             assert incoming['timeline_time'] == 0 and incoming['blend_frames'] == 11
             assert incoming['start'] == pytest.approx(.5 + 3.5 - 22/24)
             assert 'audio_path' not in incoming
-            assert not Path(ending['path']).exists() and ending['role'] == 'end'
+            assert Path(ending['path']) == keyframe and ending['role'] == 'end'
             assert ending['timeline_time'] * 24 == local_generation.align_h3_frames(4) - 1
 
         manifest = json.loads((directory / 'render.json').read_text())
@@ -233,7 +237,8 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
         assert manifest['starting_latent_file'] == 'starting-latent.safetensors'
         from zipfile import ZipFile
         with ZipFile(directory / 'inputs/project.ltxd') as archive:
-            for ref in manifest['conditioning']:
+            assert manifest['conditioning'][-1]['path'] == 'inputs/keyframes/001-end.png'
+            for ref in manifest['conditioning'][:-1]:
                 project_file, member = ref['path'].split('#', 1)
                 assert project_file == 'inputs/project.ltxd'
                 assert archive.getinfo(member).file_size > 0
@@ -242,14 +247,21 @@ def test_attached_group_tail_and_end_image_reach_render_and_restored_queue(tmp_p
         replay_directory = job_directory(replay.id)
         assert (replay_directory / 'inputs/prompt.txt').read_bytes() == (directory / 'inputs/prompt.txt').read_bytes()
 
+        assert (replay_directory / 'inputs/keyframes/001-end.png').read_bytes() == keyframe.read_bytes()
         end_path.write_bytes(original_image)
         window.set_extension_transition(1, 0, 'cut')
         window.local_video_generate.click()
         assert window.render_queue.jobs[-1].portable['continuation'] is None
         window.set_extension_transition(1, 22/24, 'perceptual_crossfade')
+        Image.new('RGB', (64, 64), 'red').save(end_path)
         window.segments[1].role = 'start'
         window.local_video_generate.click()
-        assert window.render_queue.jobs[-1].portable['continuation'] is None
+        latest = window.render_queue.jobs[-1]
+        assert latest.portable['continuation'] is None
+        wait_until(lambda: not latest.packing_inputs)
+        assert latest.state == 'Waiting', latest.error
+        assert Image.open(job_directory(latest.id) / 'inputs/keyframes/001-start.png').getpixel((0, 0)) == (255, 0, 0)
+        assert Image.open(keyframe).getpixel((0, 0)) == (0, 0, 255)
     finally:
         window.queue_store.frozen = True
         window.grouped_sequence.timer.stop()

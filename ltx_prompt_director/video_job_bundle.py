@@ -9,7 +9,7 @@ from zipfile import ZipFile
 from contextlib import contextmanager
 
 from .models import Segment
-from .project_archive import _grouped_media, _reference_records, materialize_source, reference_image_bytes, save_project_archive
+from .project_archive import _source_stream, _grouped_media, _reference_records, materialize_source, reference_image_bytes, save_project_archive
 from .media import MEDIA_SUFFIXES
 from .queue_persistence import clean
 
@@ -38,7 +38,65 @@ def _map_media(value, translate):
     return value
 
 
-def snapshot(directory, spec, project, segments, source, metadata_path, project_name):
+def _keyframes(records, outgoing):
+    for index, row in enumerate(records):
+        if row.get('kind') == 'image':
+            role = row.get('role')
+            label = role if role in ('start', 'end') else 'image'
+            yield f'{index + 1:03d}-{label}', row, 'media_path'
+    if outgoing and outgoing.get('kind') == 'image':
+        yield 'outgoing-end', outgoing, 'path'
+
+
+def capture_keyframe_sources(spec, segments):
+    """Pin the compressed still bytes while the editor still owns this take."""
+    by_id = {segment.id: segment for segment in segments or ()}
+    sources = {}
+    for label, record, field in _keyframes(spec.get('segments', []), spec.get('outgoing')):
+        row = record.get('segment', record)
+        segment = by_id.get(row.get('id'))
+        if segment is None or segment.media_path != record[field]:
+            segment = Segment.from_dict(row) if 'id' in row else Segment(label, record[field], '')
+            if archive := record.get('archive_source') or row.get('_archive_source'):
+                segment._archive_source = tuple(archive)
+        source = _source_stream(segment)
+        if isinstance(source, tuple):
+            archive, stream = source
+            with archive, stream:
+                sources[label] = stream.read()
+        else:
+            with source:
+                sources[label] = source.read()
+    return sources
+
+
+def _save_keyframes(root):
+    """Publish the H3 image inputs before a render or its dependencies start."""
+    from PIL import Image
+    from .local_worker import _fit_timeline_image
+
+    records_path = root / 'segments.json'
+    records = json.loads(records_path.read_text(encoding='utf-8'))
+    spec_path = root / 'job.json'
+    spec = json.loads(spec_path.read_text(encoding='utf-8'))
+    request = spec['request']
+    with ZipFile(root / 'project.ltxd') as archive:
+        for label, row, field in _keyframes(records, spec.get('outgoing')):
+            path = root / 'keyframes' / (label + '.png')
+            path.parent.mkdir(exist_ok=True)
+            size = (request['width'], request['height'])
+            fl2va = request['profile']['video_variant'] == 'fl2va'
+            if fl2va:
+                size = tuple((value + 31) // 32 * 32 for value in size)
+            with archive.open(row[field]) as source, Image.open(source) as image:
+                frame = _fit_timeline_image(image.convert('RGB'), size, size if fl2va else None)
+                frame.resize(size, Image.Resampling.LANCZOS).save(path, compress_level=1)
+            row['keyframe_file'] = path.relative_to(root).as_posix()
+    write_json(records_path, records)
+    write_json(spec_path, spec)
+
+
+def snapshot(directory, spec, project, segments, source, metadata_path, project_name, pinned=None):
     """Publish the input directory only after the project and all inputs are packed."""
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     target = directory / 'inputs'
@@ -65,7 +123,32 @@ def snapshot(directory, spec, project, segments, source, metadata_path, project_
                 library['name'] = project_name
             library.pop('videoRenderCache', None)
             root.mkdir()
+            # Use the same pinned originals for the project backup and the render.
+            pinned_paths = {}
+            outgoing_paths = {}
+            for label, row, field in _keyframes(spec.get('segments', []), spec.get('outgoing')):
+                if pinned is None or label not in pinned:
+                    continue
+                original = row[field]
+                path = Path(work) / (label + Path(original).suffix)
+                path.write_bytes(pinned[label])
+                source_id = row.get('id') or row.get('segment', {}).get('id')
+                if source_id:
+                    pinned_paths[(source_id, original)] = str(path)
+                elif original:
+                    outgoing_paths[original] = str(path)
+                if row.get('preview_path') == original:
+                    row['preview_path'] = str(path)
+                row[field] = str(path)
+                row.pop('archive_source', None)
+                row.pop('segment', None)
+            for segment in segments:
+                if path := pinned_paths.get((segment.id, segment.media_path)) or outgoing_paths.get(segment.media_path):
+                    if segment.preview_path == segment.media_path:
+                        segment.preview_path = path
+                    segment.media_path = path
             _pack(root, spec, project, segments, library)
+        _save_keyframes(root)
         root.rename(target)
 
 
@@ -236,11 +319,22 @@ def render_inputs(directory, profile, predecessor, cancel):
             archived[str(path)] = f'inputs/project.ltxd#{member}'
             return str(path)
 
+        keyframes = {}
+        for label, row, field in _keyframes(spec['segments'], spec.get('outgoing')):
+            if file := row.get('keyframe_file'):
+                path = directory / 'inputs' / file
+                if path.resolve().parent != (directory / 'inputs/keyframes').resolve() or not path.is_file():
+                    raise FileNotFoundError(f'Queued keyframe is missing: {file}')
+                keyframes[label] = str(path)
+                row[field] = ''
         if spec.get('media_in_archive'):
             spec = _map_media(spec, extract)
         else:
             # Previously queued jobs retain their resolved paths.
             spec = _map_media(spec, lambda path: str(directory / 'inputs' / path))
+        for label, row, field in _keyframes(spec['segments'], spec.get('outgoing')):
+            if label in keyframes:
+                row[field] = keyframes[label]
         request = spec['request']
         request['profile'] = {**profile, **request.get('profile', {})}
         records = [Segment.from_dict(row) for row in spec['segments']]
