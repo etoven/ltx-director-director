@@ -11,7 +11,7 @@ from uuid import uuid4
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QFormLayout, QListWidget,
                               QLineEdit, QComboBox, QCheckBox, QPushButton,
-                              QMessageBox, QLabel, QSpinBox, QDoubleSpinBox, QStackedWidget, QSizePolicy)
+                              QMessageBox, QLabel, QSpinBox, QDoubleSpinBox, QStackedWidget, QSizePolicy, QTabWidget)
 
 from .workspaces import WorkspaceStore, KINDS, validate_definition
 from .spellcheck import install_spellcheck
@@ -92,19 +92,22 @@ class WorkspaceEditor(QWidget):
                                ("Prompt layout", self.mode), ("", self.global_prompt), ("", self.audio),
                                ("", self.references), ("Reference kinds", self.kinds), ("Untimed media slots", self.slots)):
             form.addRow(title, control)
+        configuration = QTabWidget()
+        general = QWidget()
+        general.setLayout(form)
+        configuration.addTab(general, "General")
         self.generate, self.refine = MasterPromptEdit(), MasterPromptEdit()
         for title, editor in (("Generation instructions", self.generate), ("Refinement instructions", self.refine)):
             editor.setAccessibleName(title)
             install_spellcheck(editor)
-            field = QVBoxLayout()
-            field.setContentsMargins(0, 0, 0, 0)
+            page = QWidget()
+            field = QVBoxLayout(page)
             field.addLayout(formatting_bar(editor))
-            field.addWidget(editor)
-            form.addRow(title, field)
+            field.addWidget(editor, 1)
+            configuration.addTab(page, title)
         self.sections = WorkspaceSectionStack()
         self.sections.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.list.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
-        configuration = QWidget(); configuration.setLayout(form)
         self.sections.addWidget(configuration)
         from .template_editor import TemplateEditor
         self.output_template = TemplateEditor(owner)
