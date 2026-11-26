@@ -287,9 +287,6 @@ def render_sequence(paths, options, output=None, preview=False, cancel=None, pro
     if len(join_options)!=len(clips)-1:raise ValueError('Shot identities must match the source movies.')
     joins,count=overlaps(clips,[join['overlap'] for join in join_options])
     width,height=opts['width'],opts['height']
-    if preview:
-        scale=min(1,640/width,360/height)
-        width=max(32,round(width*scale)//2*2);height=max(32,round(height*scale)//2*2)
     images=_frames(clips[0],width,height,cancel)
     report(10, 'Preparing source audio')
     audio=_audio(clips[0],cancel)

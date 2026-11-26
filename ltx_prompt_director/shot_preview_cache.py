@@ -108,9 +108,7 @@ def _shape(frame):
 
 def make_plan(shots,options):
     opts=settings(options)
-    scale=min(1,640/opts['width'],360/opts['height'])
-    width=max(32,round(opts['width']*scale)//2*2)
-    height=max(32,round(opts['height']*scale)//2*2)
+    width, height = opts['width'], opts['height']
     sources={};clips=[]
     for shot in shots:
         count=max(1,round(shot.duration*FPS))

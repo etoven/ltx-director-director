@@ -755,10 +755,10 @@ class ShotSequencePanel(QWidget):
         panel._static_latent_active = True
         panel.video.hide()
         panel.condition_text.hide()
+        panel.current_frame = image if not pending or self._latent_ready else None
         if image is not None and not image.isNull():
-            image = image.scaled(640, 360, Qt.AspectRatioMode.KeepAspectRatio,
-                                 Qt.TransformationMode.SmoothTransformation)
             if pending:
+                image = image.copy()
                 painter = QPainter(image)
                 font = painter.font()
                 font.setPixelSize(16)

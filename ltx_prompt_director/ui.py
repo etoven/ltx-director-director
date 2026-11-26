@@ -1066,6 +1066,21 @@ def video_frame_menu(surface, event):
     event.accept()
 
 
+class PreviewStill(QLabel):
+    export_frame_requested = Signal()
+    copy_frame_requested = Signal()
+
+    def contextMenuEvent(self, event):
+        video_frame_menu(self, event)
+
+    def fit_frame(self, pixmap):
+        ratio = self.devicePixelRatioF()
+        fitted = pixmap.scaled(self.size() * ratio, Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+        fitted.setDevicePixelRatio(ratio)
+        self.setPixmap(fitted)
+
+
 class WorkflowDropList(QListWidget):
     files_dropped = Signal(list)
 
@@ -1189,7 +1204,7 @@ class FullscreenVideoDialog(QDialog):
         self.video = ProjectVideoWidget(self)
         self.video.setAcceptDrops(False)
         layout.addWidget(self.video, 1)
-        self.still = QLabel()
+        self.still = PreviewStill()
         self.still.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.still.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.still.setStyleSheet('background:black;color:#e7eaf0')
@@ -1280,8 +1295,7 @@ class FullscreenVideoDialog(QDialog):
 
     def resize_still(self):
         if not self.held_frame.isNull():
-            self.still.setPixmap(self.held_frame.scaled(
-                self.still.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.still.fit_frame(self.held_frame)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1355,7 +1369,10 @@ class ProjectPreviewPanel(QWidget):
         video_stack = QStackedLayout(self.video_surface)
         video_stack.setStackingMode(QStackedLayout.StackingMode.StackAll)
         video_stack.setContentsMargins(0, 0, 0, 0)
-        self.latent_image=QLabel()
+        self.latent_image = PreviewStill()
+        for still in (self.latent_image, self.fullscreen_window.still):
+            still.export_frame_requested.connect(self.export_current_frame)
+            still.copy_frame_requested.connect(self.copy_current_frame)
         self.latent_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.latent_image.setStyleSheet('background:#000000;border:0;')
         self.latent_image.setMinimumSize(0,0)
@@ -1479,7 +1496,7 @@ class ProjectPreviewPanel(QWidget):
 
     def fit_latent_image(self):
         if (self._static_latent_active or self.latent_player.active) and self._latent_pixmap is not None:
-            self.latent_image.setPixmap(self._latent_pixmap.scaled(self.latent_image.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+            self.latent_image.fit_frame(self._latent_pixmap)
 
     def resizeEvent(self,event):
         super().resizeEvent(event)

@@ -3,7 +3,7 @@ import bisect
 import mmap
 import time
 
-from PySide6.QtCore import QObject, QTimer, Signal, Qt
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QImage, QPainter, QPixmap
 
 
@@ -19,12 +19,7 @@ def read_latent_preview_image(event, index=0):
     from PySide6.QtGui import QImageReader
 
     if event.get('media') == 'image':
-        reader = QImageReader(event['path'])
-        size = reader.size()
-        if size.isValid():
-            size.scale(640, 360, Qt.AspectRatioMode.KeepAspectRatio)
-            reader.setScaledSize(size)
-        return reader.read()
+        return QImageReader(event['path']).read()
     width, height = int(event['width']), int(event['height'])
     size = width * height * 3
     with open(event['path'], 'rb') as source:

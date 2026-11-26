@@ -63,13 +63,20 @@ def resolve_preview(segments,seconds,final_path='',block_cache=None,provenance=N
         return dict(kind='rendered',path=path,position=round((seconds-group_start)*1000),name='Rendered block')
     if segment.kind=='text':return dict(kind='text',text=segment.prompt or segment.name,name=segment.name)
     if segment.kind=='image':
-        path=segment.preview_path
-        if not path or not Path(path).is_file():path=str(segment_source(segment))
-        reader=QImageReader(str(path));size=reader.size()
-        if size.isValid() and max(size.width(),size.height())>1280:
-            from PySide6.QtCore import Qt
-            reader.setScaledSize(size.scaled(1280,1280,Qt.AspectRatioMode.KeepAspectRatio))
-        image=reader.read()
+        from .project_archive import materialize_source
+        from zipfile import BadZipFile
+        try:
+            path = materialize_source(segment)
+        except (OSError, KeyError, BadZipFile):
+            path = None
+        if not path or not Path(path).is_file():
+            path = segment.preview_path or str(segment_source(segment))
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        image = reader.read()
+        if image.isNull() and segment.preview_path and segment.preview_path != path:
+            path = segment.preview_path
+            image = QImageReader(path).read()
         if image.isNull():raise ValueError('Conditioning image is unavailable: '+segment.name)
         stat=Path(path).stat()
         return dict(kind='image',image=image,name=segment.name,identity=(str(path),stat.st_size,stat.st_mtime_ns))
