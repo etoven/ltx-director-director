@@ -270,7 +270,7 @@ class AudioCanvas(QWidget):
                 local = QPointF(header_x, event.position().y())
                 for rect, key in zip(self.header_buttons(lane), ('muted', 'solo')):
                     if rect.contains(local):
-                        clips = [clip for clip in self.panel.clips if clip.lane == lane]
+                        clips = [clip for clip in self.panel.clips if clip.lane == lane and not self.panel.linked_clip(clip)]
                         value = not any(getattr(clip, key) for clip in clips)
                         for clip in clips:
                             setattr(clip, key, value)
@@ -283,6 +283,8 @@ class AudioCanvas(QWidget):
         if clip:
             self.panel.transport.pause()
             self.panel.select(clip.id)
+            if self.panel.linked_clip(clip):
+                return
             rect = self.clip_rect(clip)
             edge = 'left' if event.position().x() - rect.left() < 7 else 'right' if rect.right() - event.position().x() < 7 else 'move'
             self.drag = (clip, copy.deepcopy(clip), self.frame_at(event.position().x()), edge)
@@ -493,13 +495,17 @@ class AudioTimelinePanel(QFrame):
     def current(self):
         return next((c for c in self.clips if c.id == self.selected), None)
 
+    def linked_clip(self, clip):
+        return clip and any(clip.id in opt.get('projectLink', {}).get('audioIds', ())
+                            for opt in self.owner.render_group_options.values())
+
     def update_fields(self):
         clip = self.current()
         properties = getattr(self, 'properties_button', None)
         if properties:
-            properties.setEnabled(clip is not None)
+            properties.setEnabled(clip is not None and not self.linked_clip(clip))
         for field in (self.start, self.end, self.source_in, self.lane, self.mute, self.remove):
-            field.setEnabled(clip is not None)
+            field.setEnabled(clip is not None and not self.linked_clip(clip))
         if clip:
             for field, value in ((self.start, clip.start_frame / FPS), (self.end, clip.end_frame / FPS),
                                  (self.source_in, clip.trim_start / FPS), (self.lane, clip.lane + 1), (self.mute, clip.muted)):
@@ -530,7 +536,7 @@ class AudioTimelinePanel(QFrame):
 
     def fields_edited(self):
         clip = self.current()
-        if not clip:
+        if not clip or self.linked_clip(clip):
             return
         before = clip.to_dict()
         start, end = round(self.start.value() * FPS), round(self.end.value() * FPS)
@@ -549,12 +555,14 @@ class AudioTimelinePanel(QFrame):
             self.edited()
 
     def mute_selected(self, value):
-        if self.current():
-            self.current().muted = value; self.edited()
+        clip = self.current()
+        if clip and not self.linked_clip(clip):
+            clip.muted = value
+            self.edited()
 
     def remove_selected(self):
         clip = self.current()
-        if clip:
+        if clip and not self.linked_clip(clip):
             self.clips.remove(clip); self.select(None); self.edited()
 
     def edited(self):

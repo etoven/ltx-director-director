@@ -338,6 +338,8 @@ class ShotSequencePanel(QWidget):
             item.setIcon(QIcon(shot.preview_path))
             self.shots.addItem(item)
         self.shots.set_shots(self.sequence_shots,opts)
+        for clip, shot in zip(self.shots.clips, self.sequence_shots):
+            clip['linked'] = bool(self.owner.linked_group(shot.render_group))
         self.shots.set_statuses(opts.get('shot_statuses',{}),tags)
         for index,shot in enumerate(self.sequence_shots):
             if shot.id==current_id:self.shots.setCurrentRow(index)
@@ -465,7 +467,7 @@ class ShotSequencePanel(QWidget):
         if status and status not in available:return
         current=getattr(self.owner,'shot_sequence_settings',{})
         statuses=dict(current.get('shot_statuses',{}))
-        existing={shot.id for shot in self.sequence_shots}
+        existing={shot.id for shot in self.sequence_shots if not self.owner.linked_group(shot.render_group)}
         for ident in ids:
             if ident not in existing:continue
             if status:statuses[ident]=status
@@ -478,7 +480,7 @@ class ShotSequencePanel(QWidget):
         if blend not in MODES:return
         current=settings(getattr(self.owner,'shot_sequence_settings',None))
         overrides=dict(current.get('shot_transitions',{}))
-        existing={shot.id for shot in self.sequence_shots}
+        existing={shot.id for shot in self.sequence_shots if not self.owner.linked_group(shot.render_group)}
         for ident in ids:
             if ident not in existing:continue
             join=dict(overrides.get(ident,{}))
@@ -491,7 +493,7 @@ class ShotSequencePanel(QWidget):
         if side not in ('source','destination'):return
         current=settings(getattr(self.owner,'shot_sequence_settings',None))
         overrides=dict(current.get('shot_transitions',{}))
-        existing={shot.id for shot in self.sequence_shots}
+        existing={shot.id for shot in self.sequence_shots if not self.owner.linked_group(shot.render_group)}
         for ident in ids:
             if ident not in existing:continue
             join=dict(overrides.get(ident,{}))
@@ -538,7 +540,7 @@ class ShotSequencePanel(QWidget):
 
     def trim_shot(self,ident,start,end):
         shot=next((shot for shot in self.sequence_shots if shot.id==ident),None)
-        if shot is None:return
+        if shot is None or self.owner.linked_group(shot.render_group):return
         total=shot.media_duration_frames or (int(shot.trim_start or 0)+round(shot.duration*24))
         start=max(0,min(int(start),total-1));end=max(start+1,min(int(end),total))
         if start==int(shot.trim_start or 0) and end-start==round(shot.duration*24):return
@@ -548,7 +550,9 @@ class ShotSequencePanel(QWidget):
     def split_shot(self,ident,frame):
         index=next((i for i,shot in enumerate(self.sequence_shots) if shot.id==ident),-1)
         if index<0:return
-        shot=self.sequence_shots[index];count=round(shot.duration*24);frame=int(frame)
+        shot=self.sequence_shots[index]
+        if self.owner.linked_group(shot.render_group):return
+        count=round(shot.duration*24);frame=int(frame)
         if not 0<frame<count:return
         self.pause_for_edit()
         right=copy.deepcopy(shot);right.id=str(uuid4())

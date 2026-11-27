@@ -42,6 +42,7 @@ class ExtensionBrackets(QWidget):
         self.delete_button.setToolTip('Delete this entire timeline group')
         self.delete_button.clicked.connect(lambda: self.owner.timeline_groups.delete(self.hover_group))
         self.delete_button.hide()
+        self.link_buttons = {}
         self.hover_group = None
         self.setToolTip('Each bracket is one render block. Select a segment to edit that group using the timeline settings below. Joins blend without adding time.')
 
@@ -57,6 +58,32 @@ class ExtensionBrackets(QWidget):
                 gap=self.owner.extension_chrome()[row]
                 result.append([segment.render_group,rect.left()+gap,rect.right()])
         return result
+
+    def position_links(self, spans):
+        visible = set()
+        for group, left, right in spans:
+            link = self.owner.linked_group(group)
+            if not link or right < 0 or left >= self.width():
+                continue
+            visible.add(group)
+            button = self.link_buttons.get(group)
+            if button is None:
+                button = QToolButton(self)
+                button.setText('↗')
+                button.setAccessibleName('Open linked source project')
+                button.setToolTip('Open linked source project')
+                button.clicked.connect(lambda checked=False, key=group: self.open_source(key))
+                self.link_buttons[group] = button
+            end = min(right, self.width())
+            button.setGeometry(max(0, left, end-55), 0, 20, 20)
+            button.show()
+        for group in self.link_buttons.keys() - visible:
+            self.link_buttons.pop(group).deleteLater()
+
+    def open_source(self, group):
+        link = self.owner.linked_group(group)
+        if link:
+            self.owner.open_library_project(project_id=link['id'], reveal=True)
 
     def group_blend_counts(self, groups):
         counts = {group: [None, None] for group in groups}
@@ -101,7 +128,7 @@ class ExtensionBrackets(QWidget):
                 self.hover_group = group
                 self.delete_button.setGeometry(max(0, min(right, self.width())-33), 0, 20, 20)
                 self.delete_button.setVisible(right-left >= 55)
-                resize = right - event.position().x() < 10 and not self.owner.ai_busy
+                resize = right - event.position().x() < 10 and not self.owner.ai_busy and not self.owner.linked_group(group)
                 self.setCursor(Qt.CursorShape.SizeHorCursor if resize else Qt.CursorShape.ArrowCursor)
                 incoming, outgoing = self.group_blend_counts(groups)[group]
                 details = [f'Group {groups.index(group)+1} · {self.owner.render_group_duration(group):g} s']
@@ -123,7 +150,7 @@ class ExtensionBrackets(QWidget):
                 if left<=event.position().x()<=right:
                     row=next(i for i,s in enumerate(self.owner.segments) if s.render_group==group)
                     self.owner.timeline.setCurrentRow(row)
-                    if right - event.position().x() < 10 and not self.owner.ai_busy:
+                    if right - event.position().x() < 10 and not self.owner.ai_busy and not self.owner.linked_group(group):
                         self.group_resize = (event.globalPosition().x(), self.owner.render_group_duration(group),
                                              max(.1, self.owner.pixels_per_second))
                         self.grabMouse()
@@ -146,10 +173,13 @@ class ExtensionBrackets(QWidget):
         selected=self.owner.current_segment()
         groups = list(self.owner.render_groups())
         counts = self.group_blend_counts(groups)
-        for group,left,right in self.spans():
+        spans = self.spans()
+        self.position_links(spans)
+        for group,left,right in spans:
             if right<0 or left>self.width():continue
             active=selected and selected.render_group==group
-            color=QColor('#9bdacb' if active else '#638f9e')
+            linked = self.owner.linked_group(group)
+            color = QColor('#969696' if linked else '#9bdacb' if active else '#638f9e')
             painter.setPen(QPen(color,2 if active else 1))
             left+=3;right-=3
             painter.drawLine(left,25,left,9);painter.drawLine(left,9,right,9);painter.drawLine(right,9,right,25)
@@ -158,8 +188,10 @@ class ExtensionBrackets(QWidget):
             length=self.owner.render_group_duration(group)
             group_label = f'Group {groups.index(group)+1}'
             link = self.owner.render_group_options.get(str(group), {}).get('projectLink', {})
-            title = f'{group_label} · {length:g} s' + (' · Linked' if link else '')
+            title = f'{group_label} · {length:g} s' + (' · Linked (read-only)' if link else '')
             visible_left=max(0,left);visible_right=min(self.width(),right)
+            if linked:
+                visible_right = max(visible_left, visible_right-55)
             available = max(0, visible_right-visible_left-12)
             metrics = painter.fontMetrics()
             label = title if metrics.horizontalAdvance(title) <= available else group_label

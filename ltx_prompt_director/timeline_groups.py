@@ -77,11 +77,35 @@ class TimelineGroups(QObject):
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
+        from .live_project import LiveProjects
+        from .ui import project_library_path
+        self.live = LiveProjects(owner, project_library_path())
+        self.live_versions = {}
+        self.projections = {}
         self.busy = set()
         self.seen = {}
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_links)
         self.timer.start(1000)
+
+    def protect_segments(self):
+        """Keep bulk edits and history restores from changing source-owned rows."""
+        o = self.owner
+        if o.workspace_engine == 'shot_sequence':
+            return
+        for key, options in o.render_group_options.items():
+            link = options.get('projectLink')
+            if not link:
+                continue
+            group = int(key)
+            rows = [s for s in o.segments if s.render_group == group]
+            cache_key = link['instance']
+            if cache_key not in self.projections:
+                self.projections[cache_key] = copy.deepcopy(rows)
+            elif rows != self.projections[cache_key]:
+                start = next((i for i,s in enumerate(o.segments) if s.render_group == group), len(o.segments))
+                o.segments = [s for s in o.segments if s.render_group != group]
+                o.segments[start:start] = copy.deepcopy(self.projections[cache_key])
 
     def extract(self, group):
         from .ui import project_library_path, _write_library_archive
@@ -168,7 +192,7 @@ class TimelineGroups(QObject):
 
     def refresh_links(self):
         o = self.owner
-        if o._loading or o.workspace_engine == 'shot_sequence':
+        if o._loading:
             return
         for key, opts in list(o.render_group_options.items()):
             if opts.get('projectLink'):
@@ -195,18 +219,26 @@ class TimelineGroups(QObject):
             if group is None or replacing:
                 self.error('Source project is unavailable.')
             return
-        if not replacing and group is not None and (self.seen.get(token) == stamp or
-                                  state is None and link.get('savedStamp') == list(stamp[:2])):
+        unchanged = (not replacing and group is not None and
+                     (self.seen.get(token) == stamp or state is None and link.get('savedStamp') == list(stamp[:2])))
+        peers = any(path != self.live.path for path in self.live.root.iterdir())
+        previous = self.live_versions.get(token)
+        if unchanged and not peers and previous is None:
             return
         self.busy.add(token)
         directory = o.project_media_directory()
         def read():
+            remote = self.live.fetch(link['id'], previous) if peers else {}
+            if remote:
+                return remote.get('version'), self.live.unpack(remote['payload']) if 'payload' in remote else None
+            if unchanged and previous is None:
+                return None, None
             if state is not None:
                 payload = payload_from_state(state)
-                return payload, copy.deepcopy(state['segments']), payload['conditioningAudio']['clips']
+                return None, (payload, copy.deepcopy(state['segments']), payload['conditioningAudio']['clips'])
             payload = read_project(source_path, directory)
             cache = uuid4().hex
-            return payload, project_segments(payload, cache), project_audio_clips(payload.get('conditioningAudio',{}), cache)
+            return None, (payload, project_segments(payload, cache), project_audio_clips(payload.get('conditioningAudio',{}), cache))
         def failed(message):
             self.busy.discard(token)
             if group is None or replacing:
@@ -216,13 +248,16 @@ class TimelineGroups(QObject):
                 o.statusBar().showMessage(str(message), 6000)
         def ready(result):
             self.busy.discard(token)
-            if host != (o.current_project_id, o._open_serial) or o.workspace_engine == 'shot_sequence':
+            if host != (o.current_project_id, o._open_serial):
                 return
             if replacing and (not original or original != tuple(s.id for s in o.render_groups().get(group, ()))):
                 return
             if group is not None and not replacing and o.render_group_options.get(str(group), {}).get('projectLink') != link:
                 return
-            payload, segments, audio = result
+            version, content = result
+            if content is None:
+                return
+            payload, segments, audio = content
             ancestors = {link['id']}
             for opts in payload.get('renderGroupOptions', {}).values():
                 nested = opts.get('projectLink')
@@ -234,10 +269,11 @@ class TimelineGroups(QObject):
             if not segments and (group is None or replacing):
                 failed('The selected project has no timeline clips.')
                 return
-            updated = dict(link, savedStamp=list(stamp[:2]) if state is None else None)
+            updated = dict(link, savedStamp=list(stamp[:2]) if state is None and not version else None)
             self.install(updated, group, payload, segments, audio, ancestors)
             self.seen[token] = stamp
-        o.start_disk_job(read, (), ready, failed, allow_close_on_error=True)
+            self.live_versions[token] = version
+        o.start_disk_job(read, (), ready, failed, allow_close_on_error=True, activity=False)
 
     def install(self, link, group, payload, segments, audio, ancestors):
         o = self.owner
@@ -258,8 +294,17 @@ class TimelineGroups(QObject):
             segment.id = mapped(segment.id)
             segment.render_group = group
             segment.source_project_id = link['id']
-        o.segments = [s for s in o.segments if s.render_group != group]
-        o.segments[row:row] = segments
+        sequence = o.workspace_engine == 'shot_sequence'
+        if sequence:
+            rows = o.grouped_sequence.data.get('authoring', [])
+            first = next((i for i,r in enumerate(rows) if r.get('render_group', 0) == group), len(rows))
+            rows = [r for r in rows if r.get('render_group', 0) != group]
+            rows[first:first] = [dict(s.to_dict(), archiveOriginal=getattr(s, '_archive_source', None)) for s in segments]
+            o.grouped_sequence.data['authoring'] = rows
+        else:
+            o.segments = [s for s in o.segments if s.render_group != group]
+            o.segments[row:row] = segments
+        self.projections[link['instance']] = copy.deepcopy(segments)
         old_ids = set(options.get('projectLink', {}).get('audioIds', ()))
         tracks = [c for c in o.audio_panel.records() if c['id'] not in old_ids]
         added = [dict(c, id=mapped(c['id']), start_frame=start+c['start_frame']) for c in audio]
@@ -268,7 +313,7 @@ class TimelineGroups(QObject):
         for name in list(o.prompt_template_states):
             if name.endswith(f':{group}'):
                 del o.prompt_template_states[name]
-        context = o.capture_render_group()
+        context = copy.deepcopy(options.get('context')) or o.capture_render_group()
         for field in CONTEXT:
             if field in payload and field not in ('workspaceDefinition','projectType'):
                 context[field] = copy.deepcopy(payload[field])
@@ -286,7 +331,17 @@ class TimelineGroups(QObject):
         if not clip and len(source_options) == 1:
             source_group = next(iter(source_options.values()))
             options['clip'] = copy.deepcopy(source_group.get('clip') or {})
-        if group == o._active_render_group:
+        if sequence:
+            shot = next((s for s in o.segments if s.render_group == group), None)
+            if shot:
+                clip = options['clip']
+                shot.duration = length
+                shot.media_path = clip.get('path', '')
+                shot.preview_path = clip.get('preview_path', '')
+                shot.kind = 'video' if shot.media_path else 'text'
+                shot.media_duration_frames = clip.get('media_duration_frames') or round(length*24)
+                shot.shot_trimmed = True
+        elif group == o._active_render_group:
             o.apply_render_group(context)
         selection = next((i for i,s in enumerate(o.segments) if selected and s.id == selected.id),row) if existing else row
         o.refresh_timeline(selection)

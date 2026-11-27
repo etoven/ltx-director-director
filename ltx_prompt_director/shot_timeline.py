@@ -378,6 +378,8 @@ class TimelineCanvas(QWidget):
                 if not rect.intersects(QRectF(event.rect())):continue
                 status_color=QColor(clip.get('status_color',''))
                 color=status_color.darker(160) if status_color.isValid() else QColor('#29645f' if audio else '#36587b')
+                if clip.get('linked'):
+                    color = QColor('#565656')
                 p.setBrush(color);p.setPen(QPen(QColor('#68b9ee' if t.replace_target==index else '#efbc65' if selected else '#62778b'),2 if selected or t.replace_target==index else 1))
                 if status_color.isValid() and not selected and t.replace_target!=index:p.setPen(QPen(status_color.lighter(145),1.4))
                 p.drawRoundedRect(rect,4,4)
@@ -424,6 +426,8 @@ class TimelineCanvas(QWidget):
                     p.fillRect(fade,QColor(234,185,101,40));p.setPen(QPen(QColor('#e7b46c'),1))
                     p.drawLine(fade.bottomLeft(),fade.topRight())
                 p.restore()
+                if clip.get('linked'):
+                    p.fillRect(rect, QColor(105, 105, 105, 100))
                 # Video and audio edges edit one linked source interval.
                 grip=min(6,max(2,rect.width()/4))
                 for edge in (rect.left(),rect.right()-grip):

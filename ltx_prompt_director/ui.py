@@ -7006,7 +7006,7 @@ class MainWindow(QMainWindow):
         group = self._active_render_group
         options = self.render_group_options.get(str(group), {})
         has_attachment = self.workspace_engine.startswith('minimax') and bool((options.get('clip') or {}).get('path'))
-        panel.clear_video.setVisible(has_attachment)
+        panel.clear_video.setVisible(has_attachment and not options.get('projectLink'))
         if has_attachment:
             number = next((index for index, key in enumerate(self.render_groups(), 1) if key == group), group + 1)
             panel.clear_video.setToolTip(
@@ -7055,6 +7055,8 @@ class MainWindow(QMainWindow):
         project_id=target[1]
         if not project_id:
             self.statusBar().showMessage('Save the project before attaching video.',8000);return
+        if self.current_project_id == project_id and self.linked_group(group):
+            return
         manual=expected_revision is None
         options=self.render_group_options.setdefault(str(group),{})
         if manual:
@@ -7070,6 +7072,8 @@ class MainWindow(QMainWindow):
             state=self.project_sessions.get(project_id,{}).get('state',{})
             mapping=self.render_group_options if active else state.get('renderGroupOptions',{})
             latest=mapping.get(str(group))
+            if latest and latest.get('projectLink'):
+                return
             metadata_path=project_library_path()/f'{project_id}.meta.json'
             try:metadata=json.loads(metadata_path.read_text(encoding='utf-8'))
             except (OSError,ValueError):metadata={}
@@ -8419,6 +8423,8 @@ class MainWindow(QMainWindow):
             return
         if hasattr(self, "prompt_surface"):
             self.prompt_surface.schedule_sync()
+        if hasattr(self, "timeline_groups"):
+            self.timeline_groups.protect_segments()
         if hasattr(self, "project_history"):
             self.project_history.changed()
         self._edit_serial += 1
@@ -8711,6 +8717,28 @@ class MainWindow(QMainWindow):
         if paths:
             self.add_media_paths(paths)
 
+    def linked_group(self, group=None):
+        key = self._active_render_group if group is None else group
+        return self.render_group_options.get(str(key), {}).get('projectLink')
+
+    def lock_linked_editors(self):
+        if not getattr(self, "minimax_panel", None) or not hasattr(self, "prompt_surface"):
+            return
+        locked = bool(self.linked_group())
+        controls = (self.minimax_panel, self.minimax_panel.reference_dock.widget(),
+                    *(dock.widget() for dock in self.prompt_surface.docks.values()),
+                    self.requested_length, self.speaker_language, self.speaker_accent,
+                    self.output_width, self.output_height, self.sfx, self.spoken_dialog, self.reduce_music, self.hdr)
+        for control in controls:
+            if locked:
+                if control.property('beforeLinkDisabled') is None:
+                    control.setProperty('beforeLinkDisabled', control.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled))
+                control.setDisabled(True)
+            elif control.property('beforeLinkDisabled') is not None:
+                control.setDisabled(control.property('beforeLinkDisabled'))
+                control.setProperty('beforeLinkDisabled', None)
+        self.duration_spin.setEnabled(bool(self.current_segment()) and not locked)
+
     def render_group_definition(self,group):
         context=self.render_group_options.get(str(group),{}).get('context',{})
         return context.get('workspaceDefinition') or self.workspace_definitions.get(context.get('projectType'),self.workspace_definition)
@@ -8731,6 +8759,7 @@ class MainWindow(QMainWindow):
         from .extension_timeline import BlendControl
         for group in list(self.render_groups())[1:]:
             box=BlendControl(self,group);box.setParent(self.timeline.viewport())
+            box.setDisabled(bool(self.linked_group(group)))
             self._extension_boxes[group]=box
         self.timeline.doItemsLayout();self.position_extension_boxes()
 
@@ -8789,6 +8818,8 @@ class MainWindow(QMainWindow):
         return float(requested or authored or load_profile(self.settings)['video_duration'])
 
     def render_group_settings_changed(self,*_):
+        if self.linked_group():
+            return
         if self._loading or not (self.workspace_engine.startswith('minimax') or self.video_extensions):
             return
         group = self._active_render_group
@@ -8837,7 +8868,7 @@ class MainWindow(QMainWindow):
             output=dict(width=self.output_width.value(),height=self.output_height.value()))
 
     def store_render_group(self):
-        if self.workspace_engine=='shot_sequence':return
+        if self.workspace_engine=='shot_sequence' or self.linked_group():return
         context=self.capture_render_group()
         options=self.render_group_options.setdefault(str(self._active_render_group),{})
         options.update(context=context,requestedLength=self.requested_length.value())
@@ -9043,6 +9074,8 @@ class MainWindow(QMainWindow):
             self.grouped_sequence.warning()
 
     def add_text_segment(self) -> None:
+        if self.linked_group():
+            return
         if self.prompt_only_workspace or not self.timeline_count_allowed(len(self.segments) + 1):
             return
         number = sum(segment.kind == "text" for segment in self.segments) + 1
@@ -9079,6 +9112,8 @@ class MainWindow(QMainWindow):
         group_rows = [i for i,s in enumerate(self.segments) if s.render_group==target_group]
         target = (group_rows[-1]+1 if group_rows else len(self.segments)) if insert_index is None else max(0,min(insert_index,len(self.segments)))
         if insert_index is not None and target<len(self.segments):target_group=self.segments[target].render_group
+        if self.linked_group(target_group):
+            return
         before_id = self.segments[target].id if target < len(self.segments) else None
         workspace = (self.workspace_revision, self.current_project_id)
         self.statusBar().showMessage(f"Preparing {len(paths)} media file(s) in background…")
@@ -9143,6 +9178,8 @@ class MainWindow(QMainWindow):
             self.shot_sequence_panel.refresh()
             self.update_summary()
             return
+        if hasattr(self, 'timeline_groups'):
+            self.timeline_groups.protect_segments()
         for group,items in self.render_groups().items():
             options = self.render_group_options.get(str(group), {})
             if options.get('importedAuthoring') or (options.get('attachedVideoOnly') and len(items)==1 and items[0].kind=='video'):
@@ -9197,6 +9234,14 @@ class MainWindow(QMainWindow):
                 card.set_timeline_edges(index == 0, index == len(self.segments) - 1)
                 card.resize_handle.setEnabled(self.timeline_boundary_available(index))
                 self.timeline.setItemWidget(item, card)
+                if self.linked_group(segment.render_group):
+                    from PySide6.QtWidgets import QGraphicsColorizeEffect
+                    tint = QGraphicsColorizeEffect(card)
+                    tint.setColor(QColor('#808080'))
+                    card.setGraphicsEffect(tint)
+                    card.setToolTip('Linked group · edit in the source project')
+                    card.setEnabled(False)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsDragEnabled)
 
             self._loading = False
             if self.segments:
@@ -9213,6 +9258,7 @@ class MainWindow(QMainWindow):
                 lambda media: {key: source_dimensions(segment) for key, segment in media.items()},
                 (missing_media_sizes,), self.refresh_segment_resolution_badges, lambda _message: None)
         self.refresh_extension_boxes()
+        self.lock_linked_editors()
 
     def update_timeline_layout(self) -> None:
         """Resize existing cards in place without rebuilding media-backed widgets."""
@@ -9316,6 +9362,7 @@ class MainWindow(QMainWindow):
         self._loading = False
         self.update_counts()
         self.highlight_selected_prompt_timecode()
+        self.lock_linked_editors()
 
     def reload_clicked_segment(self, item: QListWidgetItem) -> None:
         """Refresh the selected segment while keeping the chosen prompt scope."""
@@ -9349,6 +9396,8 @@ class MainWindow(QMainWindow):
         self.duration_spin.blockSignals(False)
 
     def save_prompt(self) -> None:
+        if self.linked_group():
+            return
         if self._loading or self.prompt_only_workspace:
             return
         if self.prompt_scope.currentData() == "global" and not hasattr(self, "prompt_surface"):
@@ -9386,6 +9435,8 @@ class MainWindow(QMainWindow):
             self.update_timeline_layout()
 
     def set_role(self, role: str) -> None:
+        if self.linked_group():
+            return
         segment = self.current_segment()
         if not segment or segment.kind == "text":
             return
@@ -9407,6 +9458,8 @@ class MainWindow(QMainWindow):
     def change_duration(self, segment_id: str, value: float) -> None:
         self.autofit_tail_extension = 0
         segment = next(item for item in self.segments if item.id == segment_id)
+        if self.linked_group(segment.render_group):
+            return
         value = min(max(MIN_DURATION, round(value, 2)), self.available_segment_duration(segment))
         self.preserve_timeline_scale_for_growth(sum(item.duration for item in self.segments) - segment.duration + value)
         length_changed = value != segment.duration
@@ -9466,7 +9519,8 @@ class MainWindow(QMainWindow):
         self.update_conditioning_guide()
 
     def timeline_boundary_available(self, row: int) -> bool:
-        return (not self.ai_busy and not getattr(self, "timeline_review_pending", set())
+        return (0 <= row < len(self.segments) and not self.linked_group(self.segments[row].render_group)
+                and not self.ai_busy and not getattr(self, "timeline_review_pending", set())
                 and (row>=len(self.segments)-1 or self.segments[row].render_group==self.segments[row+1].render_group)
                 and all(item.artwork_status != "generating" for item in self.segments[row:row + 2]))
 
@@ -9576,6 +9630,11 @@ class MainWindow(QMainWindow):
         self.timeline.setCurrentItem(item)
         segment = self.current_segment()
         menu = QMenu(self)
+        if segment and self.linked_group(segment.render_group):
+            link = self.linked_group(segment.render_group)
+            menu.addAction("Open linked source project", lambda: self.open_library_project(project_id=link["id"], reveal=True))
+            menu.exec(self.timeline.viewport().mapToGlobal(point))
+            return
         if segment:
             rect = self.timeline.visualItemRect(item)
             offset = segment.duration * (point.x() - rect.left()) / max(1, rect.width())
@@ -9800,6 +9859,8 @@ class MainWindow(QMainWindow):
         self.replace_timeline_media([path], self.timeline.currentRow(), convert_text=True)
 
     def convert_selected_segment_to_text(self) -> None:
+        if self.linked_group():
+            return
         segment = self.current_segment()
         if (self.ai_busy or not segment or segment.kind not in {"image", "video"}
                 or segment.artwork_status == "generating"
@@ -9832,6 +9893,8 @@ class MainWindow(QMainWindow):
                             lambda message: self.export_failed(target, message), serialized=True)
 
     def replace_selected(self) -> None:
+        if self.linked_group():
+            return
         segment = self.current_segment()
         if not segment:
             return
@@ -9843,6 +9906,8 @@ class MainWindow(QMainWindow):
         self.replace_timeline_media([path], self.timeline.currentRow())
 
     def delete_selected(self) -> None:
+        if self.linked_group():
+            return
         if self.prompt_only_workspace:
             return
         row = self.timeline.currentRow()
@@ -9853,7 +9918,7 @@ class MainWindow(QMainWindow):
 
     def delete_by_id(self, segment_id: str) -> None:
         row = next((index for index, segment in enumerate(self.segments) if segment.id == segment_id), -1)
-        if row >= 0:
+        if row >= 0 and not self.linked_group(self.segments[row].render_group):
             self.segments.pop(row)
             self.mark_dirty()
             self.refresh_timeline(max(0, row - 1))
@@ -10052,6 +10117,8 @@ class MainWindow(QMainWindow):
         self.effects_dock.raise_()
 
     def apply_quick_fix(self, preset: dict, editor: str) -> None:
+        if self.linked_group():
+            return
         previous = getattr(self, '_effect_ai_choice', None)
         self._effect_ai_choice = preset.get('refinement_model')
         try:
@@ -10518,6 +10585,8 @@ class MainWindow(QMainWindow):
             self.magic_failed(error)
 
     def refine_selected_timing(self) -> None:
+        if self.linked_group():
+            return
         if self.prompt_only_workspace:
             return
         segment = self.current_segment()
@@ -10601,6 +10670,8 @@ class MainWindow(QMainWindow):
             f"Timing adjusted to {target:.2f}s. Review or revert the timing changes; all prompt text preserved.", 10000)
 
     def refine_selected_prompt(self) -> None:
+        if self.linked_group():
+            return
         if self.ai_busy:
             return
         self.finish_prompt_reviews()
@@ -10717,6 +10788,8 @@ class MainWindow(QMainWindow):
         # Segment-only actions remain isolated; Global runs the cascade in magic_finished().
 
     def magic_build(self) -> None:
+        if self.linked_group():
+            return
         if self.prompt_only_workspace:
             self.refine_minimax_prompt()
             return
@@ -11739,6 +11812,8 @@ class MainWindow(QMainWindow):
             self.prompt_surface.refresh_actions()
 
     def generate_upper_prompt(self) -> None:
+        if self.linked_group():
+            return
         """Global runs Magic Build for all segments; Segment targets one tile."""
         if self.ai_busy or self.prompt_only_workspace or not self.segments:
             return
@@ -11748,6 +11823,8 @@ class MainWindow(QMainWindow):
             self.generate_selected_segment()
 
     def refine_upper_prompt(self) -> None:
+        if self.linked_group():
+            return
         """Global refines all segments; Segment refines only itself."""
         if self.ai_busy or self.prompt_only_workspace:
             return
@@ -11757,6 +11834,8 @@ class MainWindow(QMainWindow):
             self.refine_selected_prompt()
 
     def generate_selected_segment(self) -> None:
+        if self.linked_group():
+            return
         if self.ai_busy:
             return
         self.finish_prompt_reviews()
@@ -11820,10 +11899,14 @@ class MainWindow(QMainWindow):
         )
 
     def generate_combined_prompt(self) -> None:
+        if self.linked_group():
+            return
         if not self.ai_busy and self.unified_workspace and not self.prompt_only_workspace:
             self._generate_minimax_prompt(self.minimax_prompt_mode)
 
     def refine_combined_prompt(self) -> None:
+        if self.linked_group():
+            return
         if not self.ai_busy and self.unified_workspace:
             self.refine_minimax_prompt()
 
@@ -12039,6 +12122,8 @@ class MainWindow(QMainWindow):
                             lambda message: self.export_failed(target, message), serialized=True)
 
     def set_minimax_reference_image(self, slot: int, value: dict | None) -> None:
+        if self.linked_group():
+            return
         if self._loading:
             return
         refs = reference_slots(self.minimax_reference_images)
@@ -12078,6 +12163,8 @@ class MainWindow(QMainWindow):
     def replace_timeline_media(self, paths: list[str], index: int, *, convert_text=False) -> None:
         paths = [path for path in paths if Path(path).is_file()]
         if not paths or not 0 <= index < len(self.segments):
+            return
+        if self.linked_group(self.segments[index].render_group):
             return
         target_id = self.segments[index].id
         workspace = (self.workspace_revision, self.current_project_id)

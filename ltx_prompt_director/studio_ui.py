@@ -208,6 +208,8 @@ class DialoguePanel(QFrame):
     def edit(self, ident, subtitle=False):
         owner=self.owner;segment=next((s for s in owner.segments if s.id==ident),None)
         if not segment or owner.ai_busy:return
+        if self.owner.linked_group(segment.render_group):
+            return
         dialog=QDialog(self);dialog.setWindowTitle('Edit subtitle cue' if subtitle else 'Edit dialogue cue');dialog.resize(560,230)
         form=QFormLayout(dialog);text=QPlainTextEdit(segment.subtitle if subtitle else dialogue(segment.prompt));form.addRow('Text',text)
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);form.addRow(buttons)
