@@ -1,5 +1,7 @@
 """Library project actions on authored timeline groups."""
 import copy
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -33,6 +35,47 @@ def group_audio(records, start, end):
             clips.append(dict(clip, start_frame=left-start, trim_start=clip.get('trim_start', 0)+left-offset,
                               duration_frames=right-left))
     return clips
+
+
+def write_group_project(meta, payload, segments, edge_paths, clip, linked_archive):
+    """Resolve the cover on the save worker before the first library refresh."""
+    from .media import data_url
+    from .ui import _write_library_archive
+
+    visual = [segment for segment in segments if segment.kind != 'text']
+    candidates = [('custom', path) for path in edge_paths]
+    for index, segment in reversed(list(enumerate(visual))):
+        candidates.append((f'segment:{index}', segment.preview_path))
+        if segment.kind == 'image':
+            candidates.append(('custom', segment.media_path))
+    candidates.append(('custom', clip.get('preview_path')))
+    for source, path in candidates:
+        if path:
+            try:
+                meta['thumbnailData'] = data_url(path, max_edge=360, quality=84)
+                meta['thumbnailSource'] = source
+                break
+            except (OSError, ValueError):
+                continue
+
+    if not meta.get('thumbnailData') and clip.get('path'):
+        from .group_prompt_context import _image
+        end = (clip.get('trim_start') or 0) / 24 + max(0, meta['duration'] - 1 / 24)
+        try:
+            cover, _ = _image(dict(kind='video', path=clip['path'], time=end, origin='group end'))
+            meta.update(thumbnailSource='custom', thumbnailData=cover)
+        except (OSError, ValueError, RuntimeError, IndexError):
+            pass
+    if not meta.get('thumbnailData') and linked_archive:
+        try:
+            source_meta = json.loads(Path(linked_archive).with_suffix('.meta.json').read_text(encoding='utf-8'))
+            if source_meta.get('thumbnailData'):
+                meta.update(thumbnailSource='custom', thumbnailData=source_meta['thumbnailData'])
+        except (OSError, ValueError):
+            pass
+    payload['library'] = meta.copy()
+    path = Path(meta['projectPath'])
+    return _write_library_archive(str(path), payload, segments, path.with_suffix('.meta.json'), meta)
 
 
 class ProjectPicker(QDialog):
@@ -108,12 +151,12 @@ class TimelineGroups(QObject):
                 o.segments[start:start] = copy.deepcopy(self.projections[cache_key])
 
     def extract(self, group):
-        from .ui import project_library_path, _write_library_archive
+        from .ui import project_library_path
         o = self.owner
         payload = o.project_payload(include_media=False)
         segments = copy.deepcopy(o.render_groups()[group])
         opts = copy.deepcopy(o.render_group_options.get(str(group), {}))
-        opts.pop('projectLink', None)
+        link = opts.pop('projectLink', {})
         start, end = group_window(o, group)
         for segment in segments:
             segment.render_group = 0
@@ -134,16 +177,18 @@ class TimelineGroups(QObject):
         ordinal = list(o.render_groups()).index(group)+1
         name = f'{o.current_project_name} · Group {ordinal}'
         meta = dict(id=ident, name=name, collection=o.current_collection or '', projectType=payload['projectType'],
+                    savedAt=datetime.now(timezone.utc).isoformat(),
                     projectPath=str(root / f'{ident}.LTXD'), segmentCount=len(segments), duration=(end-start)/24)
         clip = opts.get('clip') or (cached or {}).get('result', {})
         if clip.get('path'):
             meta['previewVideoPath'] = clip['path']
-        payload['library'] = meta.copy()
+        block = o._video_block_frames.get(o.video_preview_key(), {}).get(str(group), {})
+        edges = (clip.get('last_frame'), block.get('last_frame'), (cached or {}).get('result', {}).get('last_frame'))
         def ready(_paths):
-            o.refresh_project_library(ident)
+            o.refresh_project_library(ident, reveal=True)
             o.open_library_project(project_id=ident, reveal=True)
-        o.start_disk_job(_write_library_archive, (meta['projectPath'], payload, segments,
-                         root / f'{ident}.meta.json', meta), ready, self.error, serialized=True)
+        o.start_disk_job(write_group_project, (meta, payload, segments, edges, clip, link.get('path')),
+                         ready, self.error, serialized=True)
 
     def delete(self, group):
         o = self.owner
