@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 from PySide6.QtCore import QObject,QTimer,Signal,Slot
@@ -32,8 +33,27 @@ def video_spec(request,segments,references,*,continuation=None,previous_job='',w
                 continuation=continuation,previous_job=previous_job,workspace_type=workspace_type,attachment_revision=attachment_revision,outgoing=copy.deepcopy(outgoing))
 
 
+def dismissed_jobs(path, new_ids=()):
+    """Remember deliberate removals even when another instance writes an older snapshot."""
+    ledger = Path(path).with_suffix('.dismissed.sqlite3')
+    if not new_ids and not ledger.exists():
+        return set()
+    database = sqlite3.connect(ledger)
+    try:
+        with database:
+            database.execute('CREATE TABLE IF NOT EXISTS dismissed (id TEXT PRIMARY KEY)')
+            database.executemany('INSERT OR IGNORE INTO dismissed VALUES (?)', ((ident,) for ident in new_ids))
+            return {row[0] for row in database.execute('SELECT id FROM dismissed')}
+    finally:
+        database.close()
+
+
 def write_snapshot(path,value):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    if 'jobs' in value:
+        removed = dismissed_jobs(path, value.get('dismissed', ()))
+        value = dict(value, jobs=[row for row in value['jobs'] if row.get('id') not in removed])
+        value.pop('dismissed', None)
     handle,temporary=tempfile.mkstemp(prefix='.render-queue-',dir=path.parent)
     try:
         with os.fdopen(handle,'w',encoding='utf-8') as stream:
@@ -82,7 +102,7 @@ class QueueStore(QObject):
             rows.append(row)
         panel=self.owner.render_queue_panel;selected=panel.selected_job()
         rows.extend(copy.deepcopy(self.unrestored_rows))
-        return dict(version=1,paused=self.queue.paused,jobs=rows,removedStates=dict(self.queue._removed_states),
+        return dict(version=1,paused=self.queue.paused,jobs=rows,dismissed=sorted(self.queue.dismissed_ids),removedStates=dict(self.queue._removed_states),
             removedOutputs=dict(self.queue._removed_outputs),collapsedGroups=list(panel.collapsed_groups),
             selected=selected.id if selected else '',scroll=panel.list.verticalScrollBar().value())
 

@@ -49,7 +49,7 @@ class ProjectPicker(QDialog):
         for record in sorted(records, key=lambda r: (r.get('collection', ''), r['name'].casefold())):
             collection = record.get('collection') or 'Project library'
             item = QListWidgetItem(f"{record['name']}\n{collection}", self.projects)
-            item.setData(Qt.ItemDataRole.UserRole, record)
+            item.setData(Qt.ItemDataRole.UserRole, record['id'])
             item.setToolTip(record['projectPath'])
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         accept = buttons.button(QDialogButtonBox.StandardButton.Ok)
@@ -161,7 +161,8 @@ class TimelineGroups(QObject):
         records = [r for r in o.library_records() if r['id'] != o.current_project_id]
         picker = ProjectPicker(o, records, group is not None)
         if picker.exec() and picker.projects.currentItem():
-            record = picker.projects.currentItem().data(Qt.ItemDataRole.UserRole)
+            ident = picker.projects.currentItem().data(Qt.ItemDataRole.UserRole)
+            record = next(r for r in records if r['id'] == ident)
             self.read_link(dict(id=record['id'], path=record['projectPath'], instance=uuid4().hex), group,
                            replacing=group is not None)
 

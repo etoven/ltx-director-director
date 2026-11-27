@@ -50,13 +50,16 @@ def save_receipt(request_id,value):
 def load_queue_with_receipts(path):
     path=Path(path)
     value=json.loads(path.read_text(encoding='utf-8')) if path.is_file() else dict(version=1,jobs=[],paused=True)
-    by_id={row['id']:row for row in value.get('jobs',[])}
+    from .queue_persistence import dismissed_jobs
+    removed = dismissed_jobs(path) | set(value.get('removedStates', {}))
+    value['jobs'] = [row for row in value.get('jobs', []) if row.get('id') not in removed]
+    by_id={row['id']:row for row in value['jobs']}
     receipts={}
     for source in receipt_directory().glob('*.json'):
         try:receipt=json.loads(source.read_text(encoding='utf-8'))
         except (OSError,ValueError):continue
         record=receipt.get('record')
-        if not isinstance(record,dict) or not record.get('id'):continue
+        if not isinstance(record,dict) or not record.get('id') or record['id'] in removed:continue
         # Queue recovery is independent of the project library. A missing
         # archive/metadata file must not hide an accepted remote render.
         if receipt.get('status') in {'failed','cancelled'}:

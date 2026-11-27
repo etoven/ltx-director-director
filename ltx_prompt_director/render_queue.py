@@ -76,6 +76,7 @@ class RenderQueue(QObject):
         self.prepare_video = None
         self.stage_video = None
         self.paused=False;self.closing=False
+        self.dismissed_ids = set()
         self._removed_states = {}
         self._removed_outputs = {}
         self._remove_when_finished = set()
@@ -306,6 +307,7 @@ class RenderQueue(QObject):
         self.changed.emit()
 
     def _remove_entries(self, ids):
+        self.dismissed_ids.update(ids)
         for job in self.jobs:
             if job.id in ids:
                 self._removed_states[job.id] = job.state
@@ -328,6 +330,7 @@ class RenderQueue(QObject):
             if dependents <= ids:
                 break
             ids.update(dependents)
+        self.dismissed_ids.update(ids)
         self._remove_when_finished.update(ids)
         for job in tuple(self.jobs):
             if job.id in ids:
