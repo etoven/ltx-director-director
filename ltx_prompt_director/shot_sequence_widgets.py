@@ -646,6 +646,35 @@ class ShotSequencePanel(QWidget):
         project = str(self.owner.current_project_id or '')
         spans = {str(shot.render_group): (clip['start'], clip['end'])
                  for shot, clip in zip(self.sequence_shots, self.shots.clips)}
+        groups = self.owner.render_groups()
+        if self.owner.workspace_engine == 'shot_sequence':
+            groups = {}
+            for record in self.owner.grouped_sequence.data.get('authoring', []):
+                segment = Segment.from_dict(record)
+                if record.get('archiveOriginal'):
+                    segment._archive_source = tuple(record['archiveOriginal'])
+                groups.setdefault(segment.render_group, []).append(segment)
+        for group, segments in groups.items():
+            span = spans.get(str(group))
+            duration = sum(s.duration for s in segments)
+            if not span or not duration:
+                continue
+            start, end = span
+            cursor = start
+            for segment in segments:
+                following = cursor + (end - start) * segment.duration / duration
+                if segment.kind == 'image':
+                    archive = getattr(segment, '_archive_source', None)
+                    paths = [p for p in (segment.media_path, segment.preview_path) if p and Path(p).is_file()]
+                    if archive or paths:
+                        anchor = following if segment.role == 'end' else cursor
+                        event = dict(media='anchor', path=(segment.id, segment.media_path, segment.preview_path, archive),
+                                     segment=copy.copy(segment))
+                        candidates.append((abs(position-anchor), event, 0))
+                cursor = following
+        if candidates:
+            _, event, index = min(reversed(candidates), key=lambda value: value[0])
+            return event, index
         for job in self.owner.render_queue.jobs:
             event = job.preview_event or {}
             group = str(job.render_group)
@@ -661,22 +690,6 @@ class ShotSequencePanel(QWidget):
                     continue
                 index = nearest_latent_index(count, local_time * int(event.get('fps') or 24))
             candidates.append((max(start - position, position - end, 0), event, index))
-        if not candidates:
-            for group, segments in self.owner.render_groups().items():
-                if str(group) not in spans:
-                    continue
-                start, end = spans[str(group)]
-                duration = sum(segment.duration for segment in segments)
-                if not duration:
-                    continue
-                cursor = start
-                for segment in segments:
-                    next_position = cursor + (end - start) * segment.duration / duration
-                    if segment.kind == 'image' and segment.preview_path:
-                        anchor = next_position if segment.role == 'end' else cursor
-                        candidates.append((abs(position - anchor),
-                                           {'media': 'image', 'path': segment.preview_path}, 0))
-                    cursor = next_position
         if not candidates:
             return None
         _, event, index = min(reversed(candidates), key=lambda value: value[0])
@@ -711,7 +724,7 @@ class ShotSequencePanel(QWidget):
 
         position = self._pending_position / 1000
         now = time.monotonic()
-        if now >= self._latent_lookup_at:
+        if not self._desired_playing or now >= self._latent_lookup_at:
             self._latent_lookup_at = now + .12
             sample = self.nearest_pending_latent(position)
             if sample:
@@ -725,6 +738,8 @@ class ShotSequencePanel(QWidget):
                     revision = self._revision
                     def ready(image):
                         self._latent_loading = False
+                        if revision == self._revision and self._latent_target != key:
+                            QTimer.singleShot(0, self.update_pending_preview)
                         if self._latent_request == key and (self._latent_target != key or image.isNull()):
                             self._latent_request = None
                         if revision == self._revision and self._latent_target == key and not image.isNull():

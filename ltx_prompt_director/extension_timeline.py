@@ -1,7 +1,7 @@
 """Timeline brackets for independently rendered video blocks."""
 from PySide6.QtCore import Qt, QRectF, QSize
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QWidget, QComboBox, QSizePolicy, QStylePainter, QStyleOptionComboBox, QStyle
+from PySide6.QtWidgets import QWidget, QComboBox, QSizePolicy, QStylePainter, QStyleOptionComboBox, QStyle, QMenu, QToolButton
 
 from .blend_conditioning import available_join_reference_counts
 from .blend_timing import DEFAULT_SECONDS
@@ -36,6 +36,13 @@ class ExtensionBrackets(QWidget):
         self.setFixedHeight(42)
         self.setMouseTracking(True)
         self.group_resize = None
+        self.delete_button = QToolButton(self)
+        self.delete_button.setText('×')
+        self.delete_button.setAccessibleName('Delete timeline group')
+        self.delete_button.setToolTip('Delete this entire timeline group')
+        self.delete_button.clicked.connect(lambda: self.owner.timeline_groups.delete(self.hover_group))
+        self.delete_button.hide()
+        self.hover_group = None
         self.setToolTip('Each bracket is one render block. Select a segment to edit that group using the timeline settings below. Joins blend without adding time.')
 
     def spans(self):
@@ -61,6 +68,26 @@ class ExtensionBrackets(QWidget):
                 counts[following][0] = incoming
         return counts
 
+    def contextMenuEvent(self, event):
+        group = next((key for key, left, right in self.spans() if left <= event.pos().x() <= right), None)
+        if group is None:
+            return
+        actions = self.owner.timeline_groups
+        menu = QMenu(self)
+        menu.addAction('Make group its own project', lambda: actions.extract(group))
+        link = self.owner.render_group_options.get(str(group), {}).get('projectLink')
+        if link:
+            menu.addAction('Open linked source project', lambda: self.owner.open_library_project(project_id=link['id'], reveal=True))
+        menu.addAction('Replace with linked project…', lambda: actions.choose_link(group))
+        menu.addAction('Add linked project group…', lambda: actions.choose_link())
+        menu.addSeparator()
+        menu.addAction('Delete entire group', lambda: actions.delete(group))
+        menu.exec(event.globalPos())
+
+    def leaveEvent(self, event):
+        self.delete_button.hide()
+        super().leaveEvent(event)
+
     def mouseMoveEvent(self, event):
         if self.group_resize is not None:
             origin, duration, scale = self.group_resize
@@ -71,6 +98,9 @@ class ExtensionBrackets(QWidget):
         groups = list(self.owner.render_groups())
         for group, left, right in self.spans():
             if left <= event.position().x() <= right:
+                self.hover_group = group
+                self.delete_button.setGeometry(max(0, min(right, self.width())-33), 0, 20, 20)
+                self.delete_button.setVisible(right-left >= 55)
                 resize = right - event.position().x() < 10 and not self.owner.ai_busy
                 self.setCursor(Qt.CursorShape.SizeHorCursor if resize else Qt.CursorShape.ArrowCursor)
                 incoming, outgoing = self.group_blend_counts(groups)[group]
@@ -82,6 +112,7 @@ class ExtensionBrackets(QWidget):
                 self.setToolTip('Drag to resize the group' if resize else ' · '.join(details))
                 break
         else:
+            self.delete_button.hide()
             self.unsetCursor()
             self.setToolTip('Select a render group')
         super().mouseMoveEvent(event)
@@ -126,7 +157,8 @@ class ExtensionBrackets(QWidget):
                 painter.drawLine(right-3,13,right-3,22)
             length=self.owner.render_group_duration(group)
             group_label = f'Group {groups.index(group)+1}'
-            title = f'{group_label} · {length:g} s'
+            link = self.owner.render_group_options.get(str(group), {}).get('projectLink', {})
+            title = f'{group_label} · {length:g} s' + (' · Linked' if link else '')
             visible_left=max(0,left);visible_right=min(self.width(),right)
             available = max(0, visible_right-visible_left-12)
             metrics = painter.fontMetrics()

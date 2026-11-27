@@ -4192,6 +4192,8 @@ class MainWindow(QMainWindow):
         self.tabifiedDockWidgetActivated.connect(lambda *_: self.queue_project_panel_width_restore())
         from .project_history import ProjectHistory
         self.project_history = ProjectHistory(self)
+        from .timeline_groups import TimelineGroups
+        self.timeline_groups = TimelineGroups(self)
         QTimer.singleShot(0, self.restore_startup_workspace)
         self.update_window_title()
         # In particular on Wayland, restoring maximized geometry before moving
@@ -7071,6 +7073,7 @@ class MainWindow(QMainWindow):
             metadata_path=project_library_path()/f'{project_id}.meta.json'
             try:metadata=json.loads(metadata_path.read_text(encoding='utf-8'))
             except (OSError,ValueError):metadata={}
+            if latest is None and (active or state):return
             persisted=metadata.get('groupAttachments',{}).get(str(group),{})
             revision=latest.get('attachmentRevision',0) if latest is not None else persisted.get('revision',0)
             if revision!=expected_revision:return
@@ -7894,6 +7897,11 @@ class MainWindow(QMainWindow):
     def queue_project_snapshot(self,meta,payload,workspace,*,done=None,quiet=False):
         root=project_library_path()
         payload=copy.deepcopy(payload);meta=copy.deepcopy(meta)
+        groups = {str(s.render_group) for s in workspace.get('segments', [])}
+        if 'groupAttachments' in meta:
+            meta['groupAttachments'] = {key: entry for key, entry in meta['groupAttachments'].items()
+                                        if key in groups and not payload.get('renderGroupOptions', {}).get(key, {}).get('projectLink')}
+        meta['videoRenderCache'] = copy.deepcopy(payload.get('videoRenderCache', {}))
         payload['library']=copy.deepcopy(meta)
         project_id = str(meta["id"])
         save_id = uuid4().hex
@@ -9029,7 +9037,7 @@ class MainWindow(QMainWindow):
         self.add_extension_tile.setVisible(enabled)
         self.insert_blend_video_tile.setVisible(enabled)
         self.timeline_context_tile.setVisible(self.workspace_engine=='minimax_references')
-        self.extension_brackets.setVisible(bool(self.video_extensions))
+        self.extension_brackets.setVisible(bool(self.segments) and not self.prompt_only_workspace and self.workspace_engine != 'shot_sequence')
         self.extension_brackets.update();self.position_extension_boxes()
         if hasattr(self, 'grouped_sequence'):
             self.grouped_sequence.warning()

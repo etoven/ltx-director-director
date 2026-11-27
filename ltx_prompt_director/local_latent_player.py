@@ -18,6 +18,9 @@ def read_latent_preview_image(event, index=0):
     """Read one sampling image without activating or seeking the live player."""
     from PySide6.QtGui import QImageReader
 
+    if event.get('media') == 'anchor':
+        from .timeline_preview import resolve_preview
+        return resolve_preview([event['segment']], 0)['image']
     if event.get('media') == 'image':
         return QImageReader(event['path']).read()
     width, height = int(event['width']), int(event['height'])

@@ -723,6 +723,8 @@ class StudioController(QObject):
                     label = 'Add image…'
                 menu.addAction(label, o.add_media)
             menu.addAction('Add text segment', o.add_text_segment)
+            if not o.prompt_only_workspace:
+                menu.addAction('Add linked project group…', lambda: o.timeline_groups.choose_link())
             if not o.add_extension_tile.isHidden():
                 menu.addAction('Add video extension', o.add_video_extension)
             menu.addAction('Add dialogue cue…', lambda: self.dialogue.add_cue())
