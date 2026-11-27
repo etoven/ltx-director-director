@@ -1864,7 +1864,7 @@ class ProjectPreviewPanel(QWidget):
         if self.latent_player.active or status != self.player.mediaStatus():return
         if status in {QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia}:
             self.empty.hide()
-            self.video.show()
+            self.video.setVisible(not self._static_latent_active or self._awaiting_render_frame)
             if getattr(self, '_awaiting_render_frame', False):
                 self.latent_image.show()
                 self.latent_image.raise_()

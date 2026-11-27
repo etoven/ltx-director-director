@@ -106,6 +106,7 @@ class ShotSequencePanel(QWidget):
         self._focused_frames = None
         self._pending_overlay = None
         self._latent_lookup_at = 0
+        self._latent_sample = None
         self._latent_request = None
         self._latent_target = None
         self._latent_ready = None
@@ -285,6 +286,8 @@ class ShotSequencePanel(QWidget):
         self._priority = None
         self._focused_frames = None
         self._pending_overlay = None
+        self._latent_lookup_at = 0
+        self._latent_sample = None
         self._latent_request = self._latent_target = self._latent_ready = None
         self._audio_scrub.cancel()
         self._revision+=1
@@ -605,6 +608,7 @@ class ShotSequencePanel(QWidget):
             milliseconds = min(milliseconds, round((duration-1)/24*1000))
         self._pending_position = max(0, milliseconds)
         self._seek_target = self._pending_position
+        self._latent_lookup_at = 0
         self._waiting_position = self._pending_position >= self._available_frames / 24 * 1000
         self.shots.set_playhead(self._pending_position)
         self.owner.audio_panel.transport.seek(self._pending_position, audible=audible)
@@ -628,7 +632,7 @@ class ShotSequencePanel(QWidget):
             self.preview.player.pause()
             self._installing = self.preview._initial_media_pending
             return
-        if not self.preview.empty.isHidden():
+        if self._pending_overlay is None and not self.preview.empty.isHidden():
             if self.preview.current_frame is not None:
                 self.preview.hold_render_frame()
                 self.preview.empty.hide()
@@ -650,32 +654,38 @@ class ShotSequencePanel(QWidget):
         project = str(self.owner.current_project_id or '')
         spans = {str(shot.render_group): (clip['start'], clip['end'])
                  for shot, clip in zip(self.sequence_shots, self.shots.clips)}
-        groups = self.owner.render_groups()
+        grouped = self.owner.grouped_sequence
         if self.owner.workspace_engine == 'shot_sequence':
-            groups = {}
-            for record in self.owner.grouped_sequence.data.get('authoring', []):
-                segment = Segment.from_dict(record)
+            rows = [Segment.from_dict(record) for record in grouped.data.get('authoring', [])]
+            lengths = {}
+            for segment, record in zip(rows, grouped.data.get('authoring', [])):
                 if record.get('archiveOriginal'):
                     segment._archive_source = tuple(record['archiveOriginal'])
-                groups.setdefault(segment.render_group, []).append(segment)
-        for group, segments in groups.items():
-            span = spans.get(str(group))
-            duration = sum(s.duration for s in segments)
-            if not span or not duration:
-                continue
-            start, end = span
-            cursor = start
-            for segment in segments:
-                following = cursor + (end - start) * segment.duration / duration
-                if segment.kind == 'image':
-                    archive = getattr(segment, '_archive_source', None)
-                    paths = [p for p in (segment.media_path, segment.preview_path) if p and Path(p).is_file()]
-                    if archive or paths:
-                        anchor = following if segment.role == 'end' else cursor
-                        event = dict(media='anchor', path=(segment.id, segment.media_path, segment.preview_path, archive),
-                                     segment=copy.copy(segment))
-                        candidates.append((abs(position-anchor), event, 0))
-                cursor = following
+                lengths[segment.render_group] = lengths.get(segment.render_group, 0) + segment.duration
+            cursors = {group: span[0] for group, span in spans.items()}
+        else:
+            rows = self.owner.segments
+            durations = grouped.display_durations()
+        cursor = 0.
+        for row, segment in enumerate(rows):
+            if self.owner.workspace_engine == 'shot_sequence':
+                group = str(segment.render_group)
+                if group not in spans:
+                    continue
+                cursor = cursors[group]
+                start, end = spans[group]
+                following = cursor + (end - start) * segment.duration / lengths[segment.render_group]
+                cursors[group] = following
+            else:
+                following = cursor + durations[row]
+            if segment.kind == 'image':
+                archive = getattr(segment, '_archive_source', None)
+                if archive or any(p and Path(p).is_file() for p in (segment.media_path, segment.preview_path)):
+                    anchor = following if segment.role == 'end' else cursor
+                    key = (segment.id, segment.media_path, segment.preview_path, archive)
+                    event = dict(media='anchor', path=key, segment=copy.copy(segment), row=row)
+                    candidates.append(((not cursor <= position < following, abs(position-anchor)), event, 0))
+            cursor = following
         if candidates:
             _, event, index = min(reversed(candidates), key=lambda value: value[0])
             return event, index
@@ -729,43 +739,47 @@ class ShotSequencePanel(QWidget):
         position = self._pending_position / 1000
         now = time.monotonic()
         if not self._desired_playing or now >= self._latent_lookup_at:
+            self._latent_sample = self.nearest_pending_latent(position)
             self._latent_lookup_at = now + .12
-            sample = self.nearest_pending_latent(position)
-            if sample:
-                event, index = sample
-                key = self._latent_target = (event['path'], index)
-                if self._latent_ready and self._latent_ready[0][0] != key[0]:
-                    self._latent_ready = None
-                if key != self._latent_request and not self._latent_loading:
-                    self._latent_request = key
-                    self._latent_loading = True
-                    revision = self._revision
-                    def ready(image):
-                        self._latent_loading = False
-                        if revision == self._revision and self._latent_target != key:
-                            QTimer.singleShot(0, self.update_pending_preview)
-                        if self._latent_request == key and (self._latent_target != key or image.isNull()):
-                            self._latent_request = None
-                        if revision == self._revision and self._latent_target == key and not image.isNull():
-                            self._latent_ready = key, image
-                            self.update_pending_preview()
-                    def failed(_message):
-                        self._latent_loading = False
-                    self.owner.start_disk_job(read_latent_preview_image, (event, index), ready, failed)
-            else:
+        sample = self._latent_sample
+        if sample:
+            event, index = sample
+            request_key = self._latent_target = (event['path'], index)
+            if self._latent_ready and self._latent_ready[0] != request_key:
                 self._latent_ready = None
-                self._latent_request = self._latent_target = None
+            if request_key != self._latent_request and not self._latent_loading:
+                self._latent_request = request_key
+                self._latent_loading = True
+                revision = self._revision
+                def ready(image):
+                    self._latent_loading = False
+                    if revision == self._revision and self._latent_target == request_key:
+                        if not image.isNull():
+                            self._latent_ready = request_key, image
+                            self.update_pending_preview()
+                    elif self.owns_preview:
+                        QTimer.singleShot(0, self.update_pending_preview)
+                self.owner.start_disk_job(read_latent_preview_image, (event, index), ready,
+                                          lambda _message: ready(QImage()), activity=False)
+        else:
+            self._latent_ready = None
+            self._latent_request = self._latent_target = None
         if self._latent_ready:
             key, image = self._latent_ready
+        elif sample and event['media'] == 'anchor' and self.owner.workspace_engine != 'shot_sequence':
+            card = self.owner.timeline.itemWidget(self.owner.timeline.item(event['row']))
+            pixmap = getattr(card, 'source_pixmap', None)
+            key = ('timeline', event['path'])
+            image = pixmap.toImage() if pixmap and not pixmap.isNull() else None
         else:
             previews = [(max(clip['start'] - position, position - clip['end'], 0), index, clip['preview'])
                         for index, clip in enumerate(self.shots.clips) if not clip['preview'].isNull()]
             closest = min(previews, default=None)
             key, image = (('thumbnail', closest[1]), closest[2].toImage()) if closest else (
-                'empty', self.preview.current_frame if self.preview._memory_preview else None)
+                'empty', None)
         token = ('pending', key)
         if self._pending_overlay != token:
-            self.draw_pending_preview(image, token)
+            self.draw_pending_preview(image, token, pending=not (sample and event['media'] == 'anchor'))
 
     def draw_pending_preview(self, image, token, pending=True):
         self._pending_overlay = token
