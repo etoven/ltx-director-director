@@ -4,9 +4,10 @@ from collections import deque
 from dataclasses import dataclass
 from itertools import count
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QPoint, QRectF, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QHeaderView, QLabel, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout
+from PySide6.QtWidgets import (QFrame, QHeaderView, QHBoxLayout, QLabel, QPushButton, QToolButton,
+                               QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from .render_queue import ACTIVE_STATES
 
@@ -68,6 +69,8 @@ class TaskActivity(QToolButton):
         self.ids = count(1)
         self.tasks = {}
         self.recent = deque(maxlen=12)
+        self.settings = QSettings()
+        self.swept_render_ids = set(self.settings.value("background_tasks/swept_render_ids", [], type=list))
         self.phase = 0
         self.animation = QTimer(self, interval=55)
         self.animation.timeout.connect(self.advance_icon)
@@ -77,7 +80,14 @@ class TaskActivity(QToolButton):
         self.popup.setObjectName("backgroundTasksPopup")
         self.popup.setAccessibleName("Background tasks")
         layout = QVBoxLayout(self.popup)
-        layout.addWidget(QLabel("Background tasks"))
+        header = QHBoxLayout()
+        header.addWidget(QLabel("Background tasks"))
+        header.addStretch()
+        self.sweep_button = QPushButton("Sweep")
+        self.sweep_button.setToolTip("Clear completed, failed and cancelled tasks from this window")
+        self.sweep_button.clicked.connect(self.sweep)
+        header.addWidget(self.sweep_button)
+        layout.addLayout(header)
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Task", "Progress", "Stage"])
         self.tree.setRootIsDecorated(False)
@@ -118,6 +128,12 @@ class TaskActivity(QToolButton):
             self.recent.appendleft(task)
             self.schedule_refresh()
 
+    def sweep(self):
+        self.recent.clear()
+        self.swept_render_ids = {job.id for job in self.queue.jobs if job.state not in ACTIVE_STATES}
+        self.settings.setValue("background_tasks/swept_render_ids", sorted(self.swept_render_ids))
+        self.refresh()
+
     def schedule_refresh(self):
         if not self.refresh_timer.isActive():
             self.refresh_timer.start()
@@ -129,8 +145,9 @@ class TaskActivity(QToolButton):
             task = Task("Render", job.title, job.state, job.percent, job.message if job.state in ACTIVE_STATES else "")
             if job.state in ACTIVE_STATES:
                 active.append(task)
-            elif len(recent) < 12:
+            elif len(recent) < 12 and job.id not in self.swept_render_ids:
                 recent.append(task)
+        self.sweep_button.setEnabled(bool(recent))
         if active:
             current = next((task for task in active if task.domain in {"Export", "Backup"} and task.state == "Running"),
                            next((task for task in active if task.state in {"Running", "Rendering"}), active[0]))
