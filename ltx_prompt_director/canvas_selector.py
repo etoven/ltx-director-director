@@ -74,6 +74,7 @@ class CanvasSelector(QWidget):
         self.current_size = width, height
         mp = width * height / 1_000_000
         self.label.setText(f'{mp:.2f} MP')
+        self.label.setToolTip(f'{width} × {height} = {mp:.6f} MP')
         if self.applying:
             return
         # Recognize existing 32-pixel-aligned variants of a standard canvas.
@@ -108,9 +109,9 @@ class CanvasSelector(QWidget):
     def set_gpu(self, gib, name):
         self.vram = float(gib or 0)
         if self.vram > 0:
-            # User calibration: about half a megapixel at 12 GiB. Interpolate
+            # User calibration: 0.579824 megapixels at 12 GiB. Interpolate
             # across the visible range even when a threshold is off the scale.
-            budget = .5 * self.vram / 12
+            budget = .579824 * self.vram / 12
             colors = ((.70, (57, 174, 109)), (1., (237, 192, 67)), (1.25, (220, 80, 75)))
             def color(mp):
                 load = mp / budget
@@ -122,7 +123,7 @@ class CanvasSelector(QWidget):
             stops = sorted({.30, 1., *(budget * v for v, _ in colors if .30 < budget * v < 1.)})
             gradient = ', '.join(f'stop:{(mp-.30)/.70:.5f} {color(mp)}' for mp in stops)
             track = f'qlineargradient(x1:0, y1:0, x2:1, y2:0, {gradient})'
-            tip = f'{name} · {self.vram:g} GiB VRAM\nEstimated pressure rises from green to yellow near {budget:.2f} MP, then red. Duration and conditioning also affect memory use.'
+            tip = f'{name} · {self.vram:g} GiB VRAM\nEstimated pressure rises from green to yellow near {budget:.6f} MP, then red. Duration and conditioning also affect memory use.'
         else:
             track = '#777d86'
             tip = f'{name} · GPU memory unavailable'
