@@ -127,14 +127,12 @@ class ShotSequencePanel(QWidget):
         self.side.setToolTip('Source: fade source tail toward destination head. Destination: reverse overlap weighting. For cut, trim the selected side.')
         self.overlap=QDoubleSpinBox();self.overlap.setRange(0,60);self.overlap.setDecimals(4);self.overlap.setSuffix(' s');self.overlap.setValue(22/24)
         self.crf=QSpinBox();self.crf.setRange(0,63);self.crf.setValue(15);self.crf.setToolTip('WebM CRF: lower values retain more detail.')
-        self.width=QSpinBox();self.height=QSpinBox()
-        for field,value in [(self.width,1280),(self.height,704)]:field.setRange(32,8192);field.setSingleStep(2);field.setValue(value)
         row2=ControlRow()
         self.export_settings = QWidget(self)
         self.export_settings.setLayout(row2)
         self.export_settings.hide()
-        for text,widget in [('Blend',self.blend),('Overlap',self.overlap),('Side',self.side),('Width',self.width),('Height',self.height),('CRF',self.crf)]:
-            target=row2 if text in {"Width","Height","CRF"} else row
+        for text,widget in [('Blend',self.blend),('Overlap',self.overlap),('Side',self.side),('CRF',self.crf)]:
+            target=row2 if text == "CRF" else row
             target.addWidget(QLabel(text));target.addWidget(widget)
         row2.addStretch()
         left=QWidget();column=QVBoxLayout(left)
@@ -227,8 +225,7 @@ class ShotSequencePanel(QWidget):
         inspector_layout.addWidget(self.summary)
         self.bake_progress=QProgressBar()
         self.bake_progress.setRange(0,100);self.bake_progress.setValue(0);self.bake_progress.hide();layout.addWidget(self.bake_progress)
-        for control,signal in [(self.crf,self.crf.valueChanged),
-                               (self.width,self.width.valueChanged),(self.height,self.height.valueChanged)]:signal.connect(self.options_changed)
+        self.crf.valueChanged.connect(self.options_changed)
         # Player surfaces and transport buttons share timeline stepping. Editing
         # fields keep their own arrow-key behavior.
         for widget in [self.preview.video, self.preview.fullscreen_window.video, *self.timeline_buttons]:
@@ -280,7 +277,7 @@ class ShotSequencePanel(QWidget):
 
     def options(self):
         return settings({**getattr(self.owner,'shot_sequence_settings',{}),
-                         'crf':self.crf.value(),'width':self.width.value(),'height':self.height.value()})
+                         'crf':self.crf.value(), **self.owner.project_output()})
 
     def invalidate(self):
         self._priority = None
@@ -319,6 +316,7 @@ class ShotSequencePanel(QWidget):
 
     def refresh(self):
         opts=independent_transitions([shot.id for shot in self.sequence_shots],getattr(self.owner,'shot_sequence_settings',None))
+        opts.update(self.owner.project_output())
         self.owner.shot_sequence_settings=opts
         tags=self.owner.project_status_tags()
         signature=(self.owner.workspace_revision,tuple((s.id,s.media_path,s.duration,s.name,s.preview_path,source_identity(s)) for s in self.sequence_shots),tuple(opts.items()),tuple((t["name"],t["color"]) for t in tags))
@@ -330,7 +328,7 @@ class ShotSequencePanel(QWidget):
         current=self.shots.item(current_row)
         current_id=current.data(Qt.ItemDataRole.UserRole) if current else None
         self.blend.setCurrentText(opts['blend']);self.side.setCurrentIndex(self.side.findData(opts['side']))
-        self.overlap.setValue(opts['overlap']);self.crf.setValue(opts['crf']);self.width.setValue(opts['width']);self.height.setValue(opts['height'])
+        self.overlap.setValue(opts['overlap']);self.crf.setValue(opts['crf'])
         self.shots.clear()
         for index,shot in enumerate(self.sequence_shots):
             item=QListWidgetItem(f'{index+1:02d} · {shot.name}\n{shot.duration:.2f}s')
@@ -682,8 +680,10 @@ class ShotSequencePanel(QWidget):
                 archive = getattr(segment, '_archive_source', None)
                 if archive or any(p and Path(p).is_file() for p in (segment.media_path, segment.preview_path)):
                     anchor = following if segment.role == 'end' else cursor
-                    key = (segment.id, segment.media_path, segment.preview_path, archive)
-                    event = dict(media='anchor', path=key, segment=copy.copy(segment), row=row)
+                    canvas = self.owner.conditioning_encoder_size()
+                    crop = self.owner.render_group_definition(segment.render_group).get('engine') != 'minimax_references'
+                    key = (segment.id, segment.media_path, segment.preview_path, archive, canvas, crop)
+                    event = dict(media='anchor', path=key, segment=copy.copy(segment), row=row, canvas=canvas, crop=crop)
                     candidates.append(((not cursor <= position < following, abs(position-anchor)), event, 0))
             cursor = following
         if candidates:
@@ -768,7 +768,7 @@ class ShotSequencePanel(QWidget):
             key, image = self._latent_ready
         elif sample and event['media'] == 'anchor' and self.owner.workspace_engine != 'shot_sequence':
             card = self.owner.timeline.itemWidget(self.owner.timeline.item(event['row']))
-            pixmap = getattr(card, 'source_pixmap', None)
+            pixmap = getattr(card, 'canvas_pixmap', None)
             key = ('timeline', event['path'])
             image = pixmap.toImage() if pixmap and not pixmap.isNull() else None
         else:
@@ -1053,25 +1053,19 @@ class ShotSequencePanel(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle('Bake WebM')
         form = QFormLayout(dialog)
-        fields = []
-        for label, original in (('Width', self.width), ('Height', self.height), ('CRF', self.crf)):
-            field = QSpinBox(dialog)
-            field.setRange(original.minimum(), original.maximum())
-            field.setSingleStep(original.singleStep())
-            field.setValue(original.value())
-            form.addRow(label, field)
-            fields.append((field, original))
+        width, height = self.owner.conditioning_encoder_size()
+        form.addRow('Project resolution', QLabel(f'{width} × {height}'))
+        quality = QSpinBox(dialog)
+        quality.setRange(self.crf.minimum(), self.crf.maximum())
+        quality.setValue(self.crf.value())
+        form.addRow('CRF', quality)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText('Bake WebM')
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            for field, original in fields:
-                original.blockSignals(True)
-                original.setValue(field.value())
-                original.blockSignals(False)
-            self.options_changed()
+            self.crf.setValue(quality.value())
             self.bake()
 
     def bake(self):

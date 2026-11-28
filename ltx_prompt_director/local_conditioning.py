@@ -100,7 +100,7 @@ def video_references(segments, references, duration):
         if segment.kind in ('image','video'):
             checkpoint=end if segment.kind=='image' and segment.role=='end' else cursor
             if checkpoint>duration+1/24 or segment.kind=='video' and end>duration+1/24:
-                raise ValueError(f'Timeline conditioning "{segment.name}" extends beyond the {duration:g}s local video. Adjust its timing or the video duration in Settings.')
+                raise ValueError(f'Timeline conditioning "{segment.name}" extends beyond the {duration:g}s local video. Adjust its timing or the group duration on the timeline.')
             result.append(dict(kind=segment.kind,name=segment.name,path=segment.media_path,role=segment.role,
                 timeline_index=index,timeline_time=checkpoint,timeline_start=cursor,timeline_end=end,
                 start=max(0,segment.trim_start or 0)/24,duration=segment.duration))

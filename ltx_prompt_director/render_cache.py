@@ -38,7 +38,11 @@ def file_identity(path):
 
 def block_signature(request,segments,previous_token='',*,media_root=None):
     profile=request.get('profile',{})
-    selected={key:value for key,value in profile.items() if key.startswith('video_') and not key.startswith('video_preview') and key!='video_duration'}
+    selected={key:value for key,value in profile.items() if key.startswith('video_') and not key.startswith('video_preview') and key not in {'video_duration','video_width','video_height'}}
+    # Older signatures included these two profile fields as the actual render size.
+    for axis in ('width', 'height'):
+        if axis in request and 'video_' + axis in profile:
+            selected['video_' + axis] = request[axis]
     references=copy.deepcopy(request.get('references',[]))
     conditioning = copy.deepcopy(request.get('conditioning', []))
     media=[]

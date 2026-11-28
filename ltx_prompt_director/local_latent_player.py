@@ -3,7 +3,7 @@ import bisect
 import mmap
 import time
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPainter, QPixmap
 
 
@@ -14,13 +14,31 @@ def nearest_latent_index(count, frame):
     return low if abs(times[low] - frame) <= abs(times[high] - frame) else high
 
 
+def fit_project_frame(image, canvas, crop, *, thumbnail=False):
+    """Match the conditioning geometry while keeping timeline thumbnails small."""
+    from .local_conditioning import center_crop_box
+
+    if image.isNull():
+        return image
+    size = QSize(*canvas)
+    if thumbnail:
+        size = size.scaled(image.size(), Qt.AspectRatioMode.KeepAspectRatio)
+    if crop:
+        left, top, right, bottom = center_crop_box((image.width(), image.height()), canvas)
+        image = image.copy(left, top, right - left, bottom - top)
+    return image.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
+
 def read_latent_preview_image(event, index=0):
     """Read one sampling image without activating or seeking the live player."""
     from PySide6.QtGui import QImageReader
 
     if event.get('media') == 'anchor':
         from .timeline_preview import resolve_preview
-        return resolve_preview([event['segment']], 0)['image']
+        image = resolve_preview([event['segment']], 0)['image']
+        if event.get('canvas'):
+            return fit_project_frame(image, event['canvas'], event['crop'])
+        return image
     if event.get('media') == 'image':
         return QImageReader(event['path']).read()
     width, height = int(event['width']), int(event['height'])

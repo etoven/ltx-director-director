@@ -93,7 +93,7 @@ def receive_file(connection,header,root,cancel=None,*,artifacts=False):
 def public_profile(profile):
     # Advertise only the model fields needed by the destination selector.
     fields={'video_model','video_encoder','video_vae','audio_vae','video_assets','video_variant',
-            'image_model','image_encoder','image_vae','image_assets','image_variant'}
+            'image_model','image_encoder','image_vae','image_assets','image_variant','video_width','video_height','video_duration'}
     return {key:value for key,value in profile.items() if key in fields}
 
 
@@ -114,7 +114,7 @@ def _run_legacy_request(request,target,on_event,cancel,timeout):
     files={};payload=map_files({key:value for key,value in request.items() if key!='profile'},files,root)
     profile=request.get('profile',{})
     # Never send local model paths, adapters, credentials or arbitrary execution config.
-    controls={key:value for key,value in profile.items() if key in {'video_width','video_height','video_duration','video_steps','video_seed','video_sampler','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every'}}
+    controls={key:value for key,value in profile.items() if key in {'video_steps','video_seed','video_sampler','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every'}}
     payload['controls']=controls;payload['mode']=profile.get('video_variant','')
     start=time.monotonic()
     with connect(target['url'],open_timeout=8,close_timeout=2,max_size=CHUNK*2,proxy=None) as connection:
@@ -201,7 +201,7 @@ def run_remote_request(request,target,on_event,cancel,timeout):
     root=data_root()/'remote'/request_id;root.mkdir(parents=True,exist_ok=True,mode=0o700)
     files={};payload={} if resume_only else map_files({key:value for key,value in request.items() if key!='profile'},files,root)
     profile=request.get('profile',{})
-    payload['controls']={key:value for key,value in profile.items() if key in {'video_width','video_height','video_duration','video_steps','video_seed','video_sampler','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every'}}
+    payload['controls']={key:value for key,value in profile.items() if key in {'video_steps','video_seed','video_sampler','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every'}}
     payload['mode']=profile.get('video_variant','')
     action='resume';started=time.monotonic();announced=False
     try:
@@ -303,7 +303,7 @@ class NetworkRenderController(QObject):
         if not self.target:return value
         server=self.target.get('profile',{})
         # Keep authored rendering controls while identifying the host's models.
-        for key in ('video_model','video_encoder','video_vae','audio_vae','video_assets','image_model','image_encoder','image_vae','image_assets','image_variant','video_variant'):
+        for key in ('video_model','video_encoder','video_vae','audio_vae','video_assets','image_model','image_encoder','image_vae','image_assets','image_variant','video_variant','video_width','video_height','video_duration'):
             if key in server:value[key]=server[key]
         return value
 
@@ -466,9 +466,12 @@ class NetworkRenderController(QObject):
             validate_media(request)
             controls=request.pop('controls',{});mode=request.pop('mode','')
             config=remote_profile(config,request['kind'],mode)
-            allowed={'video_width','video_height','video_duration','video_steps','video_seed','video_sampler','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every'}
+            allowed={'video_steps','video_seed','video_sampler','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every'}
             config.update({key:value for key,value in controls.items() if key in allowed})
             validate_profile(config,request['kind'])
+            if request['kind'] == 'video':
+                from .local_generation import validate_video_limits
+                validate_video_limits(config, request['width'], request['height'], request['duration'])
             # Build a strict request, excluding caller-controlled runtime/execution paths.
             allowed_request={'kind','prompt','source','references','width','height','duration','steps','seed','segments','conditioning','reference_images','referenceImages','fps','audio','transition','continuation'}
             transport_artifacts = request['kind'] == 'video' and request.get('transport_video_artifacts') is True

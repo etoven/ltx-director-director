@@ -21,7 +21,10 @@ def context_from_payload(payload):
     return normalize_context({key:copy.deepcopy(payload[key]) for key in CONTEXT_KEYS if key in payload})
 
 def group_context(payload,group):
-    return normalize_context(payload.get('renderGroupOptions',{}).get(str(group),{}).get('context') or context_from_payload(payload))
+    context = normalize_context(payload.get('renderGroupOptions',{}).get(str(group),{}).get('context') or context_from_payload(payload))
+    if 'output' in payload:
+        context['output'] = copy.deepcopy(payload['output'])
+    return context
 
 def input_stamp(segments,context):
     """Lightweight authored-input provenance; excludes selection and UI state."""

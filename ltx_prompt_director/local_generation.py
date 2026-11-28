@@ -140,9 +140,28 @@ def validate_profile(profile, kind):
         for key, fallback in (('video_width', 960), ('video_height', 544)):
             value = int(profile.get(key, fallback))
             if not 256 <= value <= 2048 or value % 32:
-                raise ValueError('Set the video canvas to multiples of 32 between 256 and 2048 in Local models.')
+                raise ValueError('Set the maximum video resolution to multiples of 32 between 256 and 2048 in Local models.')
         align_h3_frames(profile.get('video_duration', 15))
 
+
+
+VIDEO_LIMIT_FIELDS = {'video_width', 'video_height', 'video_duration'}
+
+
+def queued_video_profile(current, saved):
+    """Replay authored sampling settings within the current host's model limits."""
+    return {**current, **{key: value for key, value in saved.items() if key not in VIDEO_LIMIT_FIELDS}}
+
+
+def validate_video_limits(profile, width, height, duration):
+    max_width = int(profile.get('video_width', 960))
+    max_height = int(profile.get('video_height', 544))
+    max_seconds = float(profile.get('video_duration', 15))
+    if not (0 < width <= max_width and 0 < height <= max_height):
+        raise ValueError(f'The project is {width} × {height}. The MiniMax model limit is {max_width} × {max_height}.')
+    if not 0 < duration <= max_seconds + 1e-6:
+        raise ValueError(f'The group is {duration:g} seconds. The MiniMax model limit is {max_seconds:g} seconds per group.')
+    align_h3_frames(duration)
 
 
 def align_h3_frames(duration, fps=24):

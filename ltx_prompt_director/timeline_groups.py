@@ -13,7 +13,7 @@ from .models import Segment
 from .project_saves import payload_from_state
 
 CONTEXT = ('projectType', 'workspaceDefinition', 'directionOptions', 'minimaxH3',
-           'globalPrompt', 'directorIntent', 'magicBuild', 'output')
+           'globalPrompt', 'directorIntent', 'magicBuild')
 
 
 def group_window(owner, group):
@@ -160,7 +160,7 @@ class TimelineGroups(QObject):
         start, end = group_window(o, group)
         for segment in segments:
             segment.render_group = 0
-        payload.update(opts.get('context', {}))
+        payload.update({key: value for key, value in opts.get('context', {}).items() if key != 'output'})
         opts.pop('sequenceId', None)
         for field in ('blend', 'blendLength', 'blendSide'):
             opts.pop(field, None)

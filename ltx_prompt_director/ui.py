@@ -1598,6 +1598,29 @@ class ProjectPreviewPanel(QWidget):
         QMessageBox.information(self, "Video Frame", "No video frame is available yet.")
         return False
 
+    def project_frame(self):
+        """Size a copied or exported frame to the project's presentation canvas."""
+        from PySide6.QtGui import QImage
+
+        frame = self.current_frame
+        owner = self.parentWidget()
+        while owner is not None and not hasattr(owner, 'conditioning_encoder_size'):
+            owner = owner.parentWidget()
+        if owner is None:
+            return frame
+        size = QSize(*owner.conditioning_encoder_size())
+        if frame.size() == size:
+            return frame
+        fitted = frame.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        if fitted.size() == size:
+            return fitted
+        canvas = QImage(size, QImage.Format.Format_RGB32)
+        canvas.fill(Qt.GlobalColor.black)
+        painter = QPainter(canvas)
+        painter.drawImage((size.width() - fitted.width()) // 2, (size.height() - fitted.height()) // 2, fitted)
+        painter.end()
+        return canvas
+
     def export_current_frame(self) -> None:
         if not self.frame_available():
             return
@@ -1610,7 +1633,7 @@ class ProjectPreviewPanel(QWidget):
         if owner is None:
             return
         path = owner.next_export_path(suggested)
-        if not self.current_frame.save(str(path)):
+        if not self.project_frame().save(str(path)):
             owner._reserved_exports.discard(str(path))
             QMessageBox.warning(self, "Export Current Frame", "The current frame could not be saved.")
             return
@@ -1620,7 +1643,7 @@ class ProjectPreviewPanel(QWidget):
     def copy_current_frame(self) -> None:
         if not self.frame_available():
             return
-        QApplication.clipboard().setImage(self.current_frame)
+        QApplication.clipboard().setImage(self.project_frame())
         self.show_player_message("Copied current frame to the clipboard")
 
     def show_player_message(self, message: str) -> None:
@@ -2828,8 +2851,8 @@ class SegmentCard(QFrame):
         if studio:
             self.preview.setMaximumHeight(60 if self.segment.kind == 'text' else height)
         self.preview.setMinimumHeight(height)
-        if not self.source_pixmap.isNull():
-            scaled = self.source_pixmap.scaled(
+        if not self.canvas_pixmap.isNull():
+            scaled = self.canvas_pixmap.scaled(
                 width, height, Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
@@ -2842,6 +2865,11 @@ class SegmentCard(QFrame):
     def update_resolution_badge(self, encoder_size) -> None:
         from .local_conditioning import center_crop_box
 
+        self.canvas_pixmap = self.source_pixmap
+        if encoder_size and not self.source_pixmap.isNull():
+            from .local_latent_player import fit_project_frame
+            self.canvas_pixmap = fit_project_frame(self.source_pixmap, encoder_size,
+                self.resolution_engine == "minimax_frames" or self.segment.kind == "video", thumbnail=True)
         if not self.source_resolution or not all(self.source_resolution):
             self.resolution_badge.hide()
             return
@@ -4424,7 +4452,8 @@ class MainWindow(QMainWindow):
         self.output_width.setSingleStep(32)
         self.output_width.setValue(1280)
         self.output_width.setToolTip("Output width in pixels")
-        self.output_width.valueChanged.connect(self.mark_dirty)
+        self.output_width.setKeyboardTracking(False)
+        self.output_width.valueChanged.connect(self.project_canvas_changed)
         self.output_width.editingFinished.connect(self.normalize_output_dimensions)
         self.output_height = QSpinBox()
         self.output_height.setObjectName("timelineSpin")
@@ -4432,7 +4461,8 @@ class MainWindow(QMainWindow):
         self.output_height.setSingleStep(32)
         self.output_height.setValue(704)
         self.output_height.setToolTip("Output height in pixels")
-        self.output_height.valueChanged.connect(self.mark_dirty)
+        self.output_height.setKeyboardTracking(False)
+        self.output_height.valueChanged.connect(self.project_canvas_changed)
         self.output_height.editingFinished.connect(self.normalize_output_dimensions)
         resolution_separator = QLabel("×")
         resolution_separator.setObjectName("resolutionSeparator")
@@ -5123,7 +5153,8 @@ class MainWindow(QMainWindow):
         log = self.local_video_log
         log.toggle.setText("Verbose")
         log.toggle.setToolTip("Show verbose render output")
-        log.toggle.setChecked(False)
+        log.toggle.setChecked(self.settings.value("window/videoPreviewVerbose", False, type=bool))
+        log.toggle.toggled.connect(lambda enabled: self.settings.setValue("window/videoPreviewVerbose", enabled))
         log.output.setMaximumHeight(16777215)
         log.output.setMinimumHeight(48)
         log.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -5145,7 +5176,7 @@ class MainWindow(QMainWindow):
         preview_layout.insertWidget(video_index, self.preview_log_split, 1)
         log.toggle.toggled.connect(self.update_preview_log_split)
         self.preview_log_split.splitterMoved.connect(self.save_preview_log_split)
-        self.update_preview_log_split(False)
+        self.update_preview_log_split(log.toggle.isChecked())
         from .network_render import NetworkRenderController
         self.network_render=NetworkRenderController(self)
         from .cast_preview import CastPreviewController
@@ -5293,6 +5324,8 @@ class MainWindow(QMainWindow):
         extra_references = copy.deepcopy([r for r in self.active_reference_images() if r])
         from .render_groups import input_stamp,production_prompt
         contexts=[copy.deepcopy(self.render_group_options.get(str(group),{}).get('context') or self.capture_render_group()) for group,items in grouped_segments]
+        for context in contexts:
+            context['output'] = self.project_output()
         prompts=[prompt_content(production_prompt(context),preserve_spacing=True) for context in contexts]
         if any(not value.strip() for value in prompts):
             self.statusBar().showMessage('Write or generate the Unified Prompt for each group before rendering.',10000);return
@@ -5303,10 +5336,12 @@ class MainWindow(QMainWindow):
             enabled=definition.get('engine') in {'minimax_references','generic'} and refs.get('enabled') and refs.get('untimed_slots',0)>0
             group_references.append([value for index,value in enumerate(context.get('minimaxH3',{}).get('referenceImages',[]))
                 if enabled and value and index<refs.get('untimed_slots',0) and value.get('role','identity') in refs.get('kinds',[])])
-        from .local_generation import workspace_video_profile
+        from .local_generation import validate_video_limits
         try:
             group_profiles=[self.network_render.group_profile(profile,self.render_group_definition(group)) for group,_ in grouped_segments]
-            for item in group_profiles:
+            width, height = self.conditioning_encoder_size()
+            for (group, _), item in zip(grouped_segments, group_profiles):
+                validate_video_limits(item, width, height, self.render_group_duration(group))
                 if self.network_render.target:self.network_render.validate(item,'video')
                 else:validate_profile(item,'video')
         except ValueError as error:
@@ -5319,11 +5354,8 @@ class MainWindow(QMainWindow):
         conditioning_segments = copy.deepcopy(grouped_segments[0][1])
         cache=self.video_render_cache
         request = dict(kind="video", profile=profile, prompt=prompt,
-            duration=profile["video_duration"], width=profile["video_width"], height=profile["video_height"], steps=profile["video_steps"],
-            seed=profile["video_seed"])
-        if selected_group is not None:request['duration']=self.render_group_duration(selected_group)
-        elif not extensions and self.workspace_engine.startswith('minimax') and self.requested_length.value()>0:
-            request['duration']=self.requested_length.value()
+            duration=self.render_group_duration(grouped_segments[0][0]), width=width, height=height,
+            steps=profile["video_steps"], seed=profile["video_seed"])
         from .blend_conditioning import accepts_incoming_tail, append_incoming, append_outgoing, outgoing_spec, stored_group_clip
         outgoing_specs = {group: outgoing_spec(self, group, items, profile['video_variant'])
                           for (group, items), profile in zip(grouped_segments, group_profiles)}
@@ -5736,7 +5768,8 @@ class MainWindow(QMainWindow):
             return self.prepare_bundled_video(job)
         spec = copy.deepcopy(job.portable)
         request = spec['request']
-        request['profile'] = {**load_profile(self.settings), **request.get('profile', {})}
+        from .local_generation import queued_video_profile
+        request['profile'] = queued_video_profile(load_profile(self.settings), request.get('profile', {}))
         group = int(job.render_group or 0)
         project = project_library_path() / f'{job.project_id}.LTXD'
         if job.project_id == self.current_project_id:
@@ -8728,7 +8761,7 @@ class MainWindow(QMainWindow):
         controls = (self.minimax_panel, self.minimax_panel.reference_dock.widget(),
                     *(dock.widget() for dock in self.prompt_surface.docks.values()),
                     self.requested_length, self.speaker_language, self.speaker_accent,
-                    self.output_width, self.output_height, self.sfx, self.spoken_dialog, self.reduce_music, self.hdr)
+                    self.sfx, self.spoken_dialog, self.reduce_music, self.hdr)
         for control in controls:
             if locked:
                 if control.property('beforeLinkDisabled') is None:
@@ -8815,7 +8848,7 @@ class MainWindow(QMainWindow):
         if authored and options.get('timelineLengthEdited'):
             return authored
         requested = self.requested_length.value() if group==self._active_render_group else options.get('requestedLength',0)
-        return float(requested or authored or load_profile(self.settings)['video_duration'])
+        return float(requested or authored or 0)
 
     def render_group_settings_changed(self,*_):
         if self.linked_group():
@@ -8864,8 +8897,7 @@ class MainWindow(QMainWindow):
             directionOptions=dict(requestedLength=self.requested_length.value(),speakerLanguage=self.speaker_language.currentText(),speakerAccent=self.speaker_accent.currentText()),
             magicBuild=dict(sfx=self.sfx.isChecked(),spokenDialog=self.spoken_dialog.isChecked(),hdr=self.hdr.isChecked(),reduceMusic=self.reduce_music.isChecked()),
             minimaxH3=dict(prompt=self.minimax_prompt_text,refinementInstructions=self.minimax_refinement_instructions,sourceHash=self.minimax_prompt_cache_key,
-                updatedAt=self.minimax_prompt_updated_at,mode=self.minimax_prompt_mode,referenceImages=reference_slots(self.minimax_reference_images),drafts=copy.deepcopy(self.minimax_drafts)),
-            output=dict(width=self.output_width.value(),height=self.output_height.value()))
+                updatedAt=self.minimax_prompt_updated_at,mode=self.minimax_prompt_mode,referenceImages=reference_slots(self.minimax_reference_images),drafts=copy.deepcopy(self.minimax_drafts)))
 
     def store_render_group(self):
         if self.workspace_engine=='shot_sequence' or self.linked_group():return
@@ -8910,8 +8942,6 @@ class MainWindow(QMainWindow):
             self.speaker_language.setCurrentText(str(direction.get('speakerLanguage','(Image/context provided)')))
             self.speaker_accent.setCurrentText(str(direction.get('speakerAccent','(Image/context provided)')))
             for key,widget in [('sfx',self.sfx),('spokenDialog',self.spoken_dialog),('hdr',self.hdr),('reduceMusic',self.reduce_music)]:widget.setChecked(bool(context.get('magicBuild',{}).get(key)))
-            output=context.get('output',{})
-            self.output_width.setValue(int(output.get('width',1280)));self.output_height.setValue(int(output.get('height',704)))
             self.workspace_revision+=1
             if previous_type!=self.project_type:self.apply_project_type_ui()
             self.audio_panel.setVisible(audio_visible and self.workspace_engine!='minimax_frames')
@@ -8926,7 +8956,9 @@ class MainWindow(QMainWindow):
         from .render_groups import normalize_context
         self.render_group_options = copy.deepcopy(record.get('renderGroupOptions',{}))
         for options in self.render_group_options.values():
-            if options.get('context'):options['context']=normalize_context(options['context'])
+            if options.get('context'):
+                options['context'] = normalize_context(options['context'])
+                options['context'].pop('output', None)
         self._active_render_group = max(0,int(record.get("activeRenderGroup",0)))
         if hasattr(self,'grouped_sequence'):self.grouped_sequence.load(record.get('groupedSequence'))
         self._group_video_revision=self.workspace_revision
@@ -9139,9 +9171,20 @@ class MainWindow(QMainWindow):
         self.start_disk_job(_prepare_media_batch, (paths, self.project_media_directory()), ready,
                             lambda message: QMessageBox.warning(self, "Media error", message))
 
+    def project_output(self):
+        return dict(width=self.output_width.value(), height=self.output_height.value())
+
+    def project_canvas_changed(self):
+        self.mark_dirty()
+        if self._loading:
+            return
+        self.refresh_segment_resolution_badges()
+        self.update_timeline_layout()
+        if self.workspace_engine == 'shot_sequence':
+            self.shot_sequence_panel.refresh()
+
     def conditioning_encoder_size(self):
-        profile = load_profile(self.settings)
-        return tuple((int(profile[f"video_{axis}"]) + 31) // 32 * 32 for axis in ("width", "height"))
+        return self.output_width.value(), self.output_height.value()
 
     def refresh_segment_resolution_badges(self, dimensions=None):
         dimensions = dimensions or {}
@@ -13506,7 +13549,7 @@ class MainWindow(QMainWindow):
                 "referenceImages": reference_slots(self.minimax_reference_images),
                 "drafts": {key: dict(value) for key, value in self.minimax_drafts.items()},
             },
-            "output": {"width": self.output_width.value(), "height": self.output_height.value()},
+            "output": self.project_output(),
             "timelineView": {"scale": self.pixels_per_second, "autoFit": self.timeline_fit_mode, "height": self.timeline_height},
             "frames": frames,
         }

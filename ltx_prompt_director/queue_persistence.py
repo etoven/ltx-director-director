@@ -322,7 +322,9 @@ class QueueStore(QObject):
                     if row.get('_archive_source'):segment._archive_source=tuple(row['_archive_source'])
                     if segment.kind in {'image','video'}:materialize_source(segment)
                     segments.append(segment)
-                request=copy.deepcopy(spec['request']);request['profile']={**profile,**request.get('profile',{})}
+                from .local_generation import queued_video_profile
+                request = copy.deepcopy(spec['request'])
+                request['profile'] = queued_video_profile(profile, request.get('profile', {}))
                 conditioning=video_references(segments,[],request['duration'])
                 continuation=spec.get('continuation')
                 if continuation and (not segments or accepts_incoming_tail(segments)):

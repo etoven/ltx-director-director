@@ -50,7 +50,7 @@ def snapshot(owner,target_groups=None,target_segment_ids=None):
                     revision=owner.render_group_options.get(str(source_group),{}).get('attachmentRevision',0),boundary_position=spans[source_group][1]+.5)
                 if previous==position-1 and current_start is not None and transition.get('blend')!='cut':
                     candidate.update(destination=current_start,blend=transition['blend'],side=transition.get('side','source'),
-                        alpha=1/(round(min(duration,overlap)*24)+1),canvas=copy.deepcopy(getattr(owner,'shot_sequence_settings',{})))
+                        alpha=1/(round(min(duration,overlap)*24)+1),canvas=owner.project_output())
                 candidates.append(candidate)
             if previous==position-1:
                 if initial is not None:candidates.append(initial)
@@ -87,7 +87,7 @@ def snapshot(owner,target_groups=None,target_segment_ids=None):
                     amount=max(1,round(min(length,overlap)*24))
                     source.update(destination=candidate,blend=join['blend'],side=join.get('side','source'),
                                   alpha=amount/(amount+1),composition_origin='composited blend end',
-                                  canvas=copy.deepcopy(getattr(owner,'shot_sequence_settings',{})))
+                                  canvas=owner.project_output())
                     candidate=source
                 outgoing.append(candidate)
             for source in source_segments:

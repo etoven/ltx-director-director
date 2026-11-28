@@ -336,7 +336,8 @@ def render_inputs(directory, profile, predecessor, cancel):
             if label in keyframes:
                 row[field] = keyframes[label]
         request = spec['request']
-        request['profile'] = {**profile, **request.get('profile', {})}
+        from .local_generation import queued_video_profile
+        request['profile'] = queued_video_profile(profile, request.get('profile', {}))
         records = [Segment.from_dict(row) for row in spec['segments']]
         duration = request['duration']
         variant = request['profile']['video_variant']

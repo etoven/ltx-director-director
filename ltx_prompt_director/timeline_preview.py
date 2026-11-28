@@ -248,7 +248,7 @@ class TimelinePreviewController(QObject):
         meta=self.owner.current_library_metadata() or {}
         final=value.get('path','') if value.get('kind')=='final' else meta.get('previewVideoPath','')
         self.owner.store_render_group()
-        provenance=dict(contexts={key:copy.deepcopy(options.get('context',{})) for key,options in self.owner.render_group_options.items()},
+        provenance=dict(contexts={key:{**copy.deepcopy(options.get('context',{})), 'output':self.owner.project_output()} for key,options in self.owner.render_group_options.items()},
             finalStamps=value.get('groupStamps',meta.get('previewGroupStamps')),
             finalBlends=value.get('blendSettings',meta.get('previewBlendSettings')),
             blends=[self.owner.extension_transition(group) for group in list(self.owner.render_groups())[1:]])

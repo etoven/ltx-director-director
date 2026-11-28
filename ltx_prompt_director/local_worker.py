@@ -386,12 +386,13 @@ def video_generation(request):
     import copy
     import torch
     from diffsynth.utils.data.audio_video import write_video_audio
-    from .local_generation import validate_profile,align_h3_frames,resolve_video_seed
+    from .local_generation import validate_profile,validate_video_limits,align_h3_frames,resolve_video_seed
     from .local_lora import generation_prompt
     from .local_model_cache import model,job_scope
     profile=request['profile'];validate_profile(profile,'video');dtype=torch.bfloat16
+    width, height = int(request['width']), int(request['height'])
+    validate_video_limits(profile, width, height, request['duration'])
     with job_scope(model(request,lambda:_load_video_pipeline(request)),request) as pipe:
-        width, height = int(request['width']), int(request['height'])
         if variant == 'fl2va':
             height, width = pipe.check_resize_height_width(height, width)
         render_size = (width, height)
