@@ -86,8 +86,6 @@ def _save_keyframes(root):
             path.parent.mkdir(exist_ok=True)
             size = (request['width'], request['height'])
             fl2va = request['profile']['video_variant'] == 'fl2va'
-            if fl2va:
-                size = tuple((value + 31) // 32 * 32 for value in size)
             with archive.open(row[field]) as source, Image.open(source) as image:
                 frame = _fit_timeline_image(image.convert('RGB'), size, size if fl2va else None)
                 frame.resize(size, Image.Resampling.LANCZOS).save(path, compress_level=1)

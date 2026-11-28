@@ -4467,6 +4467,10 @@ class MainWindow(QMainWindow):
         resolution_separator = QLabel("×")
         resolution_separator.setObjectName("resolutionSeparator")
         resolution_separator.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        from .canvas_selector import CanvasSelector
+        self.canvas_selector = CanvasSelector()
+        self.canvas_selector.size_requested.connect(self.set_project_canvas)
+        output_size_layout.addWidget(self.canvas_selector)
         output_size_layout.addWidget(self.output_width)
         output_size_layout.addWidget(resolution_separator)
         output_size_layout.addWidget(self.output_height)
@@ -8729,7 +8733,7 @@ class MainWindow(QMainWindow):
 
     def normalize_output_dimensions(self) -> None:
         for field in (self.output_width, self.output_height):
-            normalized = max(256, min(4096, round(field.value() / 32) * 32))
+            normalized = max(256, min(4096, round(field.value() / 2) * 2))
             if field.value() != normalized:
                 field.setValue(normalized)
 
@@ -9174,7 +9178,15 @@ class MainWindow(QMainWindow):
     def project_output(self):
         return dict(width=self.output_width.value(), height=self.output_height.value())
 
+    def set_project_canvas(self, width, height):
+        from PySide6.QtCore import QSignalBlocker
+        with QSignalBlocker(self.output_width), QSignalBlocker(self.output_height):
+            self.output_width.setValue(width)
+            self.output_height.setValue(height)
+        self.project_canvas_changed()
+
     def project_canvas_changed(self):
+        self.canvas_selector.sync_size(self.output_width.value(), self.output_height.value())
         self.mark_dirty()
         if self._loading:
             return

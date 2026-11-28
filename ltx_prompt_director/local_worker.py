@@ -393,10 +393,10 @@ def video_generation(request):
     width, height = int(request['width']), int(request['height'])
     validate_video_limits(profile, width, height, request['duration'])
     with job_scope(model(request,lambda:_load_video_pipeline(request)),request) as pipe:
-        if variant == 'fl2va':
-            height, width = pipe.check_resize_height_width(height, width)
+        project_size = (width, height)
+        height, width = pipe.check_resize_height_width(height, width)
         render_size = (width, height)
-        crop_aspect = render_size if variant == 'fl2va' else None
+        crop_aspect = project_size if variant == 'fl2va' else None
         pipe.scheduler=copy.deepcopy(pipe.scheduler)
         pipe.scheduler_audio=copy.deepcopy(pipe.scheduler_audio)
         if profile.get('video_sampler', 'res_multistep') == 'res_multistep':
@@ -574,6 +574,10 @@ def video_generation(request):
         path = root / 'video.mp4'
         if variant == 'fl2va' and len(video) != count:
             raise ValueError(f'MiniMax decoded {len(video)} frames for a {count}-frame Keyframes render.')
+        if video[0].size != project_size:
+            from PIL import Image
+            for index, frame in enumerate(video):
+                video[index] = frame.resize(project_size, Image.Resampling.LANCZOS)
         write_video_audio(video=video, audio=audio, output_path=str(path), fps=24, audio_sample_rate=32000)
         files = {}
         if request.get('transport_video_artifacts'):

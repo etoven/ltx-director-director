@@ -93,7 +93,7 @@ def receive_file(connection,header,root,cancel=None,*,artifacts=False):
 def public_profile(profile):
     # Advertise only the model fields needed by the destination selector.
     fields={'video_model','video_encoder','video_vae','audio_vae','video_assets','video_variant',
-            'image_model','image_encoder','image_vae','image_assets','image_variant','video_width','video_height','video_duration'}
+            'image_model','image_encoder','image_vae','image_assets','image_variant','video_width','video_height','video_duration','gpu_vram_gib'}
     return {key:value for key,value in profile.items() if key in fields}
 
 
@@ -273,6 +273,7 @@ from PySide6.QtWidgets import QComboBox,QHBoxLayout,QWidget
 
 
 class NetworkRenderController(QObject):
+    gpu_detected=Signal(float)
     submit_requested=Signal(object)
     cancel_requested=Signal(str)
     peer_found=Signal(object)
@@ -290,12 +291,28 @@ class NetworkRenderController(QObject):
         self.submit_requested.connect(self._submit);self.cancel_requested.connect(owner.render_queue.cancel_job)
         self.peer_found.connect(self._peer);self.peer_removed.connect(self._remove)
         self.status.connect(lambda message:owner.statusBar().showMessage(message,8000))
+        self.local_vram = 0.
+        self.gpu_detected.connect(self.set_local_gpu)
+        self.combo.currentIndexChanged.connect(self.update_gpu_indicator)
         self.combo.currentIndexChanged.connect(lambda _:owner.update_render_controls())
         owner.render_queue.changed.connect(self._queue_changed)
         self.start()
 
     @property
     def target(self):return self.combo.currentData() or None
+
+    def set_local_gpu(self, gib):
+        self.local_vram = gib
+        self.update_gpu_indicator()
+
+    def update_gpu_indicator(self):
+        selector = getattr(self.owner, 'canvas_selector', None)
+        if selector:
+            target = self.target
+            if target:
+                selector.set_gpu(target.get('profile', {}).get('gpu_vram_gib'), target['name'])
+            else:
+                selector.set_gpu(self.local_vram, 'Local GPU')
 
     def client_profile(self,kind):
         from .local_generation import load_profile
@@ -326,6 +343,8 @@ class NetworkRenderController(QObject):
 
     def _serve(self):
         try:
+            from .local_generation import gpu_memory
+            self.gpu_detected.emit(gpu_memory()['total_gb'])
             from websockets.sync.server import serve
             from zeroconf import Zeroconf,ServiceInfo,ServiceBrowser
             import psutil
@@ -375,7 +394,10 @@ class NetworkRenderController(QObject):
         if self.closed.is_set():return
         self.peers[target['id']]=target
         for i in range(1,self.combo.count()):
-            if self.combo.itemData(i)['id']==target['id']:self.combo.setItemData(i,target);return
+            if self.combo.itemData(i)['id']==target['id']:
+                self.combo.setItemData(i,target)
+                if self.combo.currentIndex()==i:self.update_gpu_indicator()
+                return
         self.combo.addItem('Generate on '+target['name'],target)
 
     def _remove(self,key):
@@ -499,7 +521,9 @@ class NetworkRenderController(QObject):
 
     def _submit(self,message):
         from .local_generation import load_profile,run_request
-        if message['type']!='render':message['response'].put(load_profile(self.owner.settings));return
+        if message['type']!='render':
+            message['response'].put({**load_profile(self.owner.settings), 'gpu_vram_gib': self.local_vram})
+            return
         request=message['request'];events=message['events']
         def progress(event):events.put(('event',event))
 

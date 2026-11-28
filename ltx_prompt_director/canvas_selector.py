@@ -1,0 +1,133 @@
+"""Project aspect and pixel-count controls for the resolution toolbar."""
+from math import ceil, floor, sqrt
+
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QSlider, QWidget
+
+
+# Common delivery sizes. Portrait presets use the transposed landscape sizes.
+PRESETS = {
+    (16, 9): [(768, 432), (854, 480), (960, 540), (1024, 576), (1280, 720)],
+    (4, 3): [(640, 480), (800, 600), (960, 720), (1024, 768), (1152, 864)],
+    (1, 1): [(640, 640), (720, 720), (768, 768), (896, 896), (960, 960)],
+    (3, 2): [(720, 480), (960, 640), (1152, 768)],
+    (16, 10): [(800, 500), (1024, 640), (1152, 720)],
+    (21, 9): [(840, 360), (1120, 480)],
+}
+RATIOS = ((16, 9), (9, 16), (1, 1), (4, 3), (3, 4), (3, 2), (2, 3), (16, 10), (21, 9))
+
+
+def canvas_for_mp(ratio, hundredths):
+    pixels = max(30, min(100, hundredths)) * 10_000
+    a, b = ratio
+    presets = PRESETS.get(tuple(ratio), ())
+    if a < b:
+        presets = [(h, w) for w, h in PRESETS.get((b, a), ())]
+    if presets:
+        snap = min(presets, key=lambda size: abs(size[0] * size[1] - pixels))
+        if abs(snap[0] * snap[1] - pixels) <= 20_000:
+            return snap
+    # Both video axes must be even. Respect the numeric editor's size range
+    # for unusually wide or tall custom canvases as well.
+    height = max(256, 256 * b/a, min(4096, 4096 * b/a, sqrt(pixels * b/a)))
+    width = round(height * a/b / 2) * 2
+    height = round(height / 2) * 2
+    # Keep even-pixel rounding at the two endpoints inside the slider range.
+    width = max(2 * ceil(300_000 / height / 2), min(width, 2 * floor(1_000_000 / height / 2)))
+    return width, height
+
+
+class CanvasSelector(QWidget):
+    size_requested = Signal(int, int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.current_size = (1280, 704)
+        self.custom_ratio = self.current_size
+        self.applying = False
+        self.vram = 0.
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 4, 0)
+        layout.setSpacing(4)
+        self.aspect = QComboBox()
+        self.aspect.setAccessibleName('Project aspect ratio')
+        self.aspect.setToolTip('Project aspect ratio')
+        for ratio in RATIOS:
+            self.aspect.addItem(f'{ratio[0]}:{ratio[1]}', ratio)
+        self.aspect.addItem('Custom', None)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(30, 100)
+        self.slider.setPageStep(5)
+        self.slider.setFixedWidth(104)
+        self.slider.setAccessibleName('Project megapixels')
+        self.label = QLabel()
+        self.label.setMinimumWidth(self.label.fontMetrics().horizontalAdvance('0.00 MP'))
+        for widget in (self.aspect, self.slider, self.label):
+            layout.addWidget(widget)
+        self.aspect.activated.connect(self.choose_ratio)
+        self.slider.valueChanged.connect(self.choose_size)
+        self.slider.sliderReleased.connect(self.snap_handle)
+        self.sync_size(*self.current_size)
+        self.set_gpu(0, 'Local GPU')
+
+    def sync_size(self, width, height):
+        self.current_size = width, height
+        mp = width * height / 1_000_000
+        self.label.setText(f'{mp:.2f} MP')
+        if self.applying:
+            return
+        # Recognize existing 32-pixel-aligned variants of a standard canvas.
+        self.custom_ratio = self.current_size
+        nearest = min(RATIOS, key=lambda r: abs(width / height / (r[0] / r[1]) - 1))
+        index = RATIOS.index(nearest) if abs(width / height / (nearest[0] / nearest[1]) - 1) < .025 else len(RATIOS)
+        with QSignalBlocker(self.slider), QSignalBlocker(self.aspect):
+            self.slider.setValue(round(mp * 100))
+            self.aspect.setCurrentIndex(index)
+
+    def choose_ratio(self):
+        if self.aspect.currentData():
+            self.choose_size(self.slider.value())
+            self.snap_handle()
+        else:
+            self.custom_ratio = self.current_size
+
+    def choose_size(self, value):
+        ratio = self.aspect.currentData() or self.custom_ratio
+        width, height = canvas_for_mp(ratio, value)
+        self.applying = True
+        try:
+            if (width, height) != self.current_size:
+                self.size_requested.emit(width, height)
+        finally:
+            self.applying = False
+
+    def snap_handle(self):
+        with QSignalBlocker(self.slider):
+            self.slider.setValue(round(self.current_size[0] * self.current_size[1] / 10_000))
+
+    def set_gpu(self, gib, name):
+        self.vram = float(gib or 0)
+        if self.vram > 0:
+            # User calibration: about half a megapixel at 12 GiB. Interpolate
+            # across the visible range even when a threshold is off the scale.
+            budget = .5 * self.vram / 12
+            colors = ((.70, (57, 174, 109)), (1., (237, 192, 67)), (1.25, (220, 80, 75)))
+            def color(mp):
+                load = mp / budget
+                for (lo, left), (hi, right) in zip(colors, colors[1:]):
+                    if load <= hi:
+                        f = max(0., (load-lo)/(hi-lo))
+                        return '#%02x%02x%02x' % tuple(round(x+(y-x)*f) for x,y in zip(left,right))
+                return '#dc504b'
+            stops = sorted({.30, 1., *(budget * v for v, _ in colors if .30 < budget * v < 1.)})
+            gradient = ', '.join(f'stop:{(mp-.30)/.70:.5f} {color(mp)}' for mp in stops)
+            track = f'qlineargradient(x1:0, y1:0, x2:1, y2:0, {gradient})'
+            tip = f'{name} · {self.vram:g} GiB VRAM\nEstimated pressure rises from green to yellow near {budget:.2f} MP, then red. Duration and conditioning also affect memory use.'
+        else:
+            track = '#777d86'
+            tip = f'{name} · GPU memory unavailable'
+        self.slider.setStyleSheet(
+            f'QSlider::groove:horizontal {{height:6px; border-radius:3px; background:{track};}}'
+            'QSlider::sub-page:horizontal, QSlider::add-page:horizontal {background:transparent;}'
+            'QSlider::handle:horizontal {width:10px; margin:-4px 0; border:1px solid #20242a; border-radius:5px; background:#f4f6fa;}')
+        self.slider.setToolTip(f'0.30–1.00 MP · snaps near standard resolutions\n{tip}')
