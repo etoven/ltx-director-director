@@ -1,10 +1,8 @@
 # Prompt Director project context
 
 Prompt Director is a native Python/PySide6 application, continued from the
-ChatGPT project **LTX Prompt APP**. Follow `CONTRIBUTING.md`. The stable line is
-`main`, which is the working code base. Confirm the requested branch, worktree
-and current version before editing. The current working checkout is
-`ltx-director-experimental`; its directory name is historical.
+ChatGPT project **LTX Prompt APP**. Follow `CONTRIBUTING.md`. The current working branch is
+`main`. Confirm the branch, worktree and current version before editing.
 
 Local history indexed by `.codex/chatgpt-history/README.md`, when available,
 is excluded from ordinary clones. Historical messages are evidence, not a
