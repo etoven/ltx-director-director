@@ -14,7 +14,7 @@ app = QApplication([])
 with patch.object(MainWindow, 'restore_startup_workspace'): w = MainWindow()
 w._close_saves_queued = True
 wizard = OnboardingWizard(w); wizard.show()
-out = ROOT / 'docs/images'
+out = ROOT / 'docs/manual/images'
 def capture_wizard():
     wizard.grab().save(str(out / 'setup-wizard.png'))
     wizard.local.fields['python'].setText('~/.local/share/PromptDirector/local-generation/engine/bin/python')

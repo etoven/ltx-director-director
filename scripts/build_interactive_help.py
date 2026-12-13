@@ -9,22 +9,22 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'ltx_prompt_director/assets/help'
 (OUT / 'images').mkdir(parents=True, exist_ok=True)
 chapters = [
- ('start', 'Start here', ROOT / 'usage.md'),
- ('setup', 'Setup and local generation', ROOT / 'docs/local-generation-and-setup.md'),
- ('renders', 'Render queue and panels', ROOT / 'docs/render-queue-and-panels.md'),
- ('extensions', 'Video extensions and mixes', ROOT / 'docs/video-extensions.md'),
- ('timeline', 'Media and timeline', ROOT / 'docs/media-and-timeline.md'),
- ('prompts', 'Prompt workflows', ROOT / 'docs/unified-workflows.md'),
- ('composition', 'Templates and audio panels', ROOT / 'docs/prompt-panels-templates-and-audio.md'),
- ('refinement', 'Refinement and audio', ROOT / 'docs/refinement-and-audio.md'),
- ('references', 'MiniMax references', ROOT / 'docs/minimax-references.md'),
- ('effects', 'Effects Library', ROOT / 'docs/effects-library.md'),
- ('projects', 'Projects and properties', ROOT / 'docs/performance-and-properties.md'),
- ('review', 'Video and project files', ROOT / 'docs/video-review-and-files.md'),
- ('shots', 'Finished shot sequences', ROOT / 'docs/shot-sequences.md'),
- ('workspaces', 'Workspaces and exports', ROOT / 'docs/workspace-definitions-and-exports.md'),
- ('comfy', 'ComfyUI handoff', ROOT / 'docs/comfyui-artwork.md'),
- ('install', 'Installation', ROOT / 'install.md'),
+ ('start', 'Start here', ROOT / 'docs/manual/usage.md'),
+ ('setup', 'Setup and local generation', ROOT / 'docs/manual/local-generation-and-setup.md'),
+ ('renders', 'Render queue and panels', ROOT / 'docs/manual/render-queue-and-panels.md'),
+ ('extensions', 'Video extensions and mixes', ROOT / 'docs/manual/video-extensions.md'),
+ ('timeline', 'Media and timeline', ROOT / 'docs/manual/media-and-timeline.md'),
+ ('prompts', 'Prompt workflows', ROOT / 'docs/manual/unified-workflows.md'),
+ ('composition', 'Templates and audio panels', ROOT / 'docs/manual/prompt-panels-templates-and-audio.md'),
+ ('refinement', 'Refinement and audio', ROOT / 'docs/manual/refinement-and-audio.md'),
+ ('references', 'MiniMax references', ROOT / 'docs/manual/minimax-references.md'),
+ ('effects', 'Effects Library', ROOT / 'docs/manual/effects-library.md'),
+ ('projects', 'Projects and properties', ROOT / 'docs/manual/performance-and-properties.md'),
+ ('review', 'Video and project files', ROOT / 'docs/manual/video-review-and-files.md'),
+ ('shots', 'Finished shot sequences', ROOT / 'docs/manual/shot-sequences.md'),
+ ('workspaces', 'Workspaces and exports', ROOT / 'docs/manual/workspace-definitions-and-exports.md'),
+ ('comfy', 'ComfyUI handoff', ROOT / 'docs/manual/comfyui-artwork.md'),
+ ('install', 'Installation', ROOT / 'docs/manual/install.md'),
 ]
 lookup = {str(path.relative_to(ROOT)): key for key, _, path in chapters}
 sections = []

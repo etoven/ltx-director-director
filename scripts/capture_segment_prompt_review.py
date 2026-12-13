@@ -67,7 +67,7 @@ QTest.keyClicks(source, 'Follow the traveler toward the overlook. The camera tru
 for _ in range(8):
     app.processEvents()
 assert window.segment_prompt_review.active
-output = ROOT / 'docs/images/segment-prompt-live-review.png'
+output = ROOT / 'docs/manual/images/segment-prompt-live-review.png'
 assert window.grab().save(str(output))
 print(output)
 window.segment_prompt_review.reject()

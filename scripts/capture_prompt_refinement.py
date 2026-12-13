@@ -48,7 +48,7 @@ non_diegetic_music: N/A
     window.show()
     for _ in range(5):
         app.processEvents()
-    output = ROOT / 'docs/images/minimax-prompt-refinement.png'
+    output = ROOT / 'docs/manual/images/minimax-prompt-refinement.png'
     window.grab().save(str(output))
     window._close_saves_queued = True
     window.project_dirty = False

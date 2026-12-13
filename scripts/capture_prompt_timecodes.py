@@ -64,7 +64,7 @@ window.timeline.setCurrentRow(1)
 window.reload_clicked_segment(window.timeline.item(1))
 for _ in range(8):
     app.processEvents()
-output = ROOT / 'docs/images/unified-prompt-timecodes.png'
+output = ROOT / 'docs/manual/images/unified-prompt-timecodes.png'
 assert window.grab().save(str(output))
 print(output)
 window.project_dirty = False

@@ -16,7 +16,7 @@ from ltx_prompt_director.models import Segment
 from ltx_prompt_director.media import thumbnail_for_image
 
 app=QApplication.instance() or QApplication([]);app.setStyle('Fusion');app.setFont(QFont('DejaVu Sans',10))
-output=ROOT/'docs/images';output.mkdir(parents=True,exist_ok=True)
+output=ROOT/'docs/manual/images';output.mkdir(parents=True,exist_ok=True)
 backdrop=ROOT/'ltx_prompt_director/assets/splash-aurora-background.png'
 with tempfile.TemporaryDirectory() as folder:
     settings=QSettings(str(Path(folder)/'settings.ini'),QSettings.Format.IniFormat)

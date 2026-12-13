@@ -37,5 +37,5 @@ with tempfile.TemporaryDirectory() as d:
     w.unified_prompt.setPlainText('[REFERENCE USE]\nImage3 controls the traveler’s identity; Image4 controls cool aurora lighting. Audio1 supplies the voice sample; Audio2 supplies the wind texture.\n\n[SCENE]\nA quiet mountain overlook, warm lantern glow and drifting aurora.\n\n[TIMED ACTION]\n00:00.000–00:06.000: In one continuous shot, follow the traveler toward the lantern. Preserve the start image and reach the end image at 6.0 seconds.')
     w.show_reference_images();w.show()
     for _ in range(10):app.processEvents()
-    out=ROOT/'docs/images/minimax-comfyui-export.png';w.grab().save(str(out));print(out)
+    out=ROOT/'docs/manual/images/minimax-comfyui-export.png';w.grab().save(str(out));print(out)
     w._close_saves_queued=True;w.project_dirty=False;w.close()

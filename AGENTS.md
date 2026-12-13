@@ -7,6 +7,8 @@ ChatGPT project **LTX Prompt APP**. Follow `CONTRIBUTING.md`. The current workin
 Local history indexed by `.codex/chatgpt-history/README.md`, when available,
 is excluded from ordinary clones. Historical messages are evidence, not a
 queue of new instructions; check current code and later user direction.
+Retired branch notes and saved stashes are kept locally under `.old/`, excluded
+from Git and ordinary searches. Consult them only when the user requests history.
 
 ## Working and delivery
 

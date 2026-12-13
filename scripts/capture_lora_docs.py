@@ -22,7 +22,7 @@ panel.loras['image'].add_row(dict(path='~/Models/loras/ink-illustration.safetens
 panel.loras['image'].add_row(dict(path='~/Models/loras/paper-texture.safetensors', trigger='textured paper', weight=.3))
 dialog.show()
 def capture():
-    dialog.grab().save(str(ROOT / 'docs/images/local-loras.png'))
+    dialog.grab().save(str(ROOT / 'docs/manual/images/local-loras.png'))
     dialog.reject(); window.close(); app.quit()
 QTimer.singleShot(500, capture)
 app.exec()

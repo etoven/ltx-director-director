@@ -49,7 +49,7 @@ def capture():
             if page==4:
                 location=dialog.storage_panel.location
                 location.setText(location.text().replace(str(Path.home()),'~'))
-            folder=private if name in ('settings-chatgpt','settings-workspaces','settings-narrow') else ROOT/'docs/images'
+            folder=private if name in ('settings-chatgpt','settings-workspaces','settings-narrow') else ROOT/'docs/manual/images'
             dialog.grab().save(str(folder/f'{name}.png'));advance()
         QTimer.singleShot(350,save)
     QTimer.singleShot(500,advance);app.exec();sys.stdout.flush();os._exit(0)

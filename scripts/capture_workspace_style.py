@@ -25,8 +25,8 @@ def capture():
  w.resizeDocks([w.effects_dock,w.minimax_panel.reference_dock],[380,380],Qt.Orientation.Horizontal)
  QTimer.singleShot(500,save)
 def save():
- w.grab().save(str(ROOT/'docs/images/aurora-workspace.png'))
- w.effects_dock.grab().save(str(ROOT/'docs/images/effects-library.png'))
+ w.grab().save(str(ROOT/'docs/manual/images/aurora-workspace.png'))
+ w.effects_dock.grab().save(str(ROOT/'docs/manual/images/effects-library.png'))
  w.close();app.quit()
 QTimer.singleShot(1000,capture)
 app.exec()

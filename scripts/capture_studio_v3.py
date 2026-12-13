@@ -47,9 +47,9 @@ w.resize(1855,850);w.show();QTest.qWait(120)
 w.autofit_timeline();QTest.qWait(80)
 w.audio_panel.transport.seek(2500)
 app.processEvents()
-target=ROOT/'docs/images/studio-v3-experimental.png';target.parent.mkdir(exist_ok=True)
+target=ROOT/'docs/manual/images/studio-v3.png';target.parent.mkdir(exist_ok=True)
 assert w.grab().save(str(target))
-assert w.chrome.header.grab().save(str(ROOT/'docs/images/studio-header-padding.png'))
+assert w.chrome.header.grab().save(str(ROOT/'docs/manual/images/studio-header-padding.png'))
 print('Experimental proof:',target,'version',ui.__version__,flush=True)
 # Exercise the native group controllers and capture their bracket/blend UI.
 w.segments=[Segment(f'Prompt {index+1}','','','text','text',f'[Shot {index+1}] Preserve authored motion and camera direction.',5,render_group=index//3) for index in range(9)]
@@ -63,6 +63,6 @@ assert [segment.to_dict() for segment in w.segments]==original
 assert len(w.extension_brackets.spans())==3
 assert [w.render_group_duration(group) for group in range(3)]==[15,15,15]
 assert w.extension_transition(1)['overlap']==1
-w.timeline_shell.grab().save(str(ROOT/'docs/images/studio-v3-groups.png'))
+w.timeline_shell.grab().save(str(ROOT/'docs/manual/images/studio-v3-groups.png'))
 print('Three groups and one-second blends preserved through native project round-trip.',flush=True)
 w.project_dirty=False;w.close();os._exit(0)

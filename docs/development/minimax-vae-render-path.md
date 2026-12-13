@@ -1,13 +1,14 @@
-# Verified MiniMax H3 conditioning and decoding path
+# MiniMax H3 conditioning and decoding path
 
-Validated 2026-12-11 with the user observing the native Director window.
+The FL2VA still-image path was observed by the user on 2026-12-11. Ref2VA received the same pre-encode pixel resize in a362; its reported matrix-size error and the fix have not yet been confirmed by a completed render.
 
 1. Preserve original media and the project-aspect crop.
-2. For FL2VA image conditioning, resize the cropped RGB pixels once using
+2. For FL2VA and Ref2VA timeline still-image conditioning, resize the cropped RGB pixels once using
    Pillow Lanczos to the model-aligned render grid, before VAE encoding.
    Derive that grid from the target latent spatial dimensions × 16.
-3. Encode with the normal tiled video VAE in FP16. Do not resize encoded
-   conditioning latents. Keep temporal placement and blend frame counts intact.
+3. Encode still-image pixels with the video VAE in FP16. Keep the normal tiled
+   path for video conditioning and decoding. Do not resize encoded conditioning
+   latents; keep temporal placement and blend frame counts intact.
 4. Run the selected pruned INT8 ConvRot model through its compatible loader;
    keep the video VAE FP16 and audio VAE FP32 independently of DiT precision.
 5. Decode with the normal tiled video VAE in FP16 and audio VAE in FP32.
@@ -25,9 +26,8 @@ Full-size native conditioning had doubled text strokes and line shimmer.
 Resizing pixels before encoding produced visibly sharper text and stable lines;
 the user confirmed no visible flicker. The decoded clip contained all 22 frames,
 and the final two frame transitions showed no exceptional brightness jump.
-This establishes the preferred tested path; it does not prove every longer clip
-or model variant is free of temporal artifacts. No further GPU render was needed
-for release packaging.
+This observation is specific to FL2VA; it does not establish the behavior of
+longer clips or other model variants.
 
 The authoritative matching Comfy workflow uses the normal video FP16 VAE and
 normal audio FP32 VAE. Never infer a Turbo/NF4 loader from the runtime name;

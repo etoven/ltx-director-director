@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as temporary:
             still.setPixmap(QPixmap.fromImage(panel.preview.current_frame).scaled(panel.preview.video.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
             still.show()
             app.processEvents()
-        target=Path(__file__).resolve().parents[1]/'docs/images/shot-sequence.png'
+        target=Path(__file__).resolve().parents[1]/'docs/manual/images/shot-sequence.png'
         window.grab().save(str(target))
         print(target)
         panel.blend.setCurrentText('perceptual_crossfade')

@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="director-timeline-docs-") as folder:
     app.processEvents()
     top = window.timeline_shell.mapTo(window, QPoint(0, 0))
     bottom = window.conditioning_height_handle.mapTo(window, QPoint(window.conditioning_height_handle.width(), window.conditioning_height_handle.height()))
-    target = ROOT / "docs/images/timeline-navigation.png"
+    target = ROOT / "docs/manual/images/timeline-navigation.png"
     assert window.grab(QRect(top, bottom)).save(str(target))
     print(target, flush=True)
     window.prompt_scope.setCurrentIndex(window.prompt_scope.findData("segment"))
@@ -59,14 +59,14 @@ with tempfile.TemporaryDirectory(prefix="director-timeline-docs-") as folder:
     window.ai_request_activity = "Refining the selected segment…"
     window.set_ai_controls_enabled(False)
     app.processEvents()
-    assert window.director_panel.grab().save(str(ROOT / "docs/images/segment-working.png"))
+    assert window.director_panel.grab().save(str(ROOT / "docs/manual/images/segment-working.png"))
     window.set_ai_controls_enabled(True)
     before = window.intent_segment_prompt.toPlainText()
     after = "Follow the traveler at a slower, steadier pace toward the overlook."
     window.intent_segment_prompt.setPlainText(after)
     assert window.paragraph_review.begin(window.intent_segment_prompt, before, after)
     app.processEvents()
-    assert window.director_panel.grab().save(str(ROOT / "docs/images/segment-review.png"))
+    assert window.director_panel.grab().save(str(ROOT / "docs/manual/images/segment-review.png"))
     window.paragraph_review.finish()
     window.project_dirty = False
     window._close_saves_queued = True

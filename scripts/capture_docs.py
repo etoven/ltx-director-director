@@ -25,7 +25,7 @@ from ltx_prompt_director.prompt_tags import insert_note
 from ltx_prompt_director.quick_fixes import QuickFixEditor
 import imageio_ffmpeg
 
-OUTPUT = ROOT / 'docs/images'
+OUTPUT = ROOT / 'docs/manual/images'
 DEMO = Path('/tmp/ltx-docs-demo')
 DEMO.mkdir(parents=True, exist_ok=True)
 OUTPUT.mkdir(parents=True, exist_ok=True)

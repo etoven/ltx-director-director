@@ -19,13 +19,13 @@ w.effects_panel.category.setCurrentText('Body mechanics')
 w.effects_dock.show()
 def capture():
     w.effects_panel.stop_preview()
-    path = ROOT / 'docs/images/effects-library.png'
+    path = ROOT / 'docs/manual/images/effects-library.png'
     path.parent.mkdir(parents=True, exist_ok=True)
     w.effects_dock.grab().save(str(path))
     print(path, flush=True)
     w.effects_panel.category.setCurrentText('Source soundtracks')
     app.processEvents()
-    w.effects_dock.grab().save(str(ROOT/'docs/images/effects-sounds.png'))
+    w.effects_dock.grab().save(str(ROOT/'docs/manual/images/effects-sounds.png'))
     w.close(); app.quit()
 QTimer.singleShot(1000, capture)
 app.exec()

@@ -1,2 +1,11 @@
 # Local design references, style guide and private working material.
 .private/
+
+# Local archives, retired tests and generated build files.
+/.old/
+/tests/
+/docs/old-branches/
+/build/
+/*.egg-info/
+__pycache__/
+*.py[cod]

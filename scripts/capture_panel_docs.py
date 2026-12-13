@@ -47,7 +47,7 @@ w.resize(1500,1080);w.show();w.project_dock.show()
 w.resizeDocks([w.project_dock,w.minimax_panel.reference_dock],[330,330],Qt.Orientation.Horizontal)
 w.set_timeline_height(184);w.autofit_timeline();QTest.qWait(350)
 w.project_dock.raise_();QTest.qWait(100)
-out=ROOT/'docs/images';out.mkdir(exist_ok=True)
+out=ROOT/'docs/manual/images';out.mkdir(exist_ok=True)
 if '--dock-groups' in sys.argv:
     rails=w.panel_rails
     w.catalog_dock.show();w.tabifyDockWidget(w.project_dock,w.catalog_dock);w.project_dock.raise_()
