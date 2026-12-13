@@ -8,7 +8,7 @@ Build a visual plan for AI video, turn it into a detailed production prompt, and
 
 ![The Aurora workspace: a visual timeline, creative direction and one continuous MiniMax production brief](docs/images/studio-v3-experimental.png)
 
-*Current release: Aurora 1.13.0a158 on `experimental`. Screenshots show the native app with an authored demonstration project.*
+*Current working version: Aurora 1.13.0a362 on `main`. Screenshots show the native app with an authored demonstration project.*
 
 ## See the story before you generate
 
@@ -126,10 +126,10 @@ Customize the workspace itself in **Settings → Workspaces**: choose the editor
 
 ## Start directing
 
-Install the current experimental wheel:
+Install the current working version from `main`:
 
 ```bash
-python3 -m pip install --upgrade 'https://raw.githubusercontent.com/etoven/ltx-director-director/experimental/dist/ltx_prompt_director-1.13.0a158-py3-none-any.whl'
+python3 -m pip install --upgrade 'git+https://github.com/etoven/ltx-director-director.git@main'
 ltx-director-director
 ```
 

@@ -2,13 +2,13 @@
 
 Prompt Director is a native Python/PySide6 application, continued from the
 ChatGPT project **LTX Prompt APP**. Follow `CONTRIBUTING.md`. The stable line is
-`main`; Aurora development uses `experimental`. Confirm the requested branch,
-worktree and current version before editing. The two local checkouts are:
+`main`, which is the working code base. Confirm the requested branch, worktree
+and current version before editing. The two local checkouts are:
 
-- `ltx-director-experimental`: the experimental worktree. Its working tree may
-  contain substantial uncommitted or untracked work; preserve it.
+- `ltx-director-experimental`: the current working checkout, now on `main`. Its
+  directory name is historical; confirm its actual branch before editing.
 - `ltx-director-director`: a separate companion checkout, not a substitute for
-  the current experimental source or installed wheel.
+  the current working source or installed wheel.
 
 The migration baseline was `1.13.0a81`, not the current release. The companion
 checkout's `docs/codex-handoff.md` describes the migration, recovered
@@ -29,7 +29,7 @@ later user direction. Do not claim a complete transcript migration.
 - Keep controls compact and consistent with existing editor and toolbar
   conventions. User documentation should be illustrated and explain usage;
   put implementation rationale and validation in development notes or PRs.
-- For application changes, deploy the tested experimental wheel to **both**
+- For application changes, deploy the tested wheel to **both**
   configured machines by default, as the user requested. Reuse the same artifact,
   verify its checksum and installed files on each, and report what is actually
   installed. Publication to a public release or branch requires a request.
@@ -54,7 +54,7 @@ later user direction. Do not claim a complete transcript migration.
 - Use isolated XDG directories and bounded subprocesses for Qt checks. Retain
   real failures; if a check hangs, isolate the interaction instead of repeatedly
   running the whole suite or surveying unrelated logs. Pytest covers cases that
-  unittest discovery misses; see `.github/workflows/experimental-wheel.yml`.
+  unittest discovery misses; see `.github/workflows/main-wheel.yml`.
 - For subprocess work, verify the actual copied backend and imports, not only
   checkout imports. Check the clean-installed wheel when packaging changes or
   new modules are involved. Once focused checks pass, do not repeat or broaden
@@ -123,7 +123,7 @@ later user direction. Do not claim a complete transcript migration.
   resize/interpolate the encoded latent. Keep video/audio and reference-panel
   handling distinct unless the user explicitly requests changes. See
   `local_conditioning.py`, `local_worker.py` and
-  `docs/development/minimax-vae-render-path.md` in the experimental worktree.
+  `docs/development/minimax-vae-render-path.md` in the working checkout.
 - Current investigation snapshot (2026-12-13): `1.13.0a362` was installed on
   both machines with the Ref2VA timeline-image pixel resize, but the reported
   matrix-size error and the fix have not been confirmed by a completed render.

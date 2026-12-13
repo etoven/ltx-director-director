@@ -1,16 +1,16 @@
-name: Build and publish experimental wheel
+name: Build and publish main wheel
 
 on:
   push:
-    branches: [experimental]
+    branches: [main]
     paths:
       - "pyproject.toml"
       - "ltx_prompt_director/**"
       - "tests/**"
-      - ".github/workflows/experimental-wheel.yml"
+      - ".github/workflows/main-wheel.yml"
 
 concurrency:
-  group: experimental-wheel-${{ github.ref }}
+  group: main-wheel-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -20,10 +20,10 @@ jobs:
   wheel:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out experimental
+      - name: Check out main
         uses: actions/checkout@v4
         with:
-          ref: experimental
+          ref: main
           persist-credentials: true
 
       - name: Configure Python
@@ -85,7 +85,7 @@ jobs:
       - name: Build the wheel
         run: python -m build --wheel --outdir dist
 
-      - name: Publish wheel to experimental
+      - name: Publish wheel to main
         run: |
           set -e
           VERSION=$(python -c 'from ltx_prompt_director import __version__; print(__version__)')
@@ -96,17 +96,17 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f "$WHEEL"
           if ! git diff --cached --quiet; then
-            git commit -m "Publish experimental wheel ${VERSION}"
+            git commit -m "Publish main wheel ${VERSION}"
             # A documentation or source change may land while CI runs.
             # Keep the built wheel commit and safely rebase before pushing.
             for attempt in 1 2 3; do
-              git fetch origin experimental
-              git rebase origin/experimental
-              if git push origin HEAD:experimental; then
+              git fetch origin main
+              git rebase origin/main
+              if git push origin HEAD:main; then
                 exit 0
               fi
-              echo "Experimental moved again; retrying publish (${attempt}/3)"
+              echo "Main moved again; retrying publish (${attempt}/3)"
             done
-            echo "Wheel was built but could not be pushed to experimental" >&2
+            echo "Wheel was built but could not be pushed to main" >&2
             exit 1
           fi

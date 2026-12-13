@@ -4,7 +4,7 @@ Director brings visual planning, prompt writing and production handoff together.
 
 ## Choose the development line
 
-The repository has two active branches: **main** for the stable line and **experimental** for Aurora development. Start a feature branch from the line your change targets, using its current published build as the baseline.
+The working code base is **main**. Start any feature branch from the current `main` baseline.
 
 Use Python 3.10 or newer and a virtual environment. Install the project with `python -m pip install .`. For release packaging, install `build` and run `python -m build`.
 
