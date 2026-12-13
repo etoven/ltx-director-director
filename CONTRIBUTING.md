@@ -14,16 +14,10 @@ Preserve project media, prompt edits and timeline associations. Keep expensive m
 
 Describe changes in terms of the resulting user behavior. Keep the user documentation focused on capabilities and usage; place implementation rationale and validation in the pull request.
 
-## Verify the change
+## Verification
 
-Run the checks appropriate to the work:
-
-```bash
-python -m compileall -q ltx_prompt_director
-QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests
-```
-
-Use fresh XDG config, data and cache directories for isolated Linux UI tests. Qt multimedia may need normal local IPC to initialize. Review media imports, prompt editing, native projects and Director JSON handoff when your change affects those paths.
+For design work, use only minor, focused UI checks with isolated XDG directories.
+Verify the installed artifact when packaging changes.
 
 ## Keep the product guide current
 

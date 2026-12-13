@@ -43,25 +43,14 @@ later user direction. Do not claim a complete transcript migration.
 
 ## Focused verification
 
-- Do not run extended testing unless explicitly requested. Use the minimum
-  focused checks that can falsify the change, plus artifact integrity checks for
-  delivery. Avoid broad suites, GPU/model renders, soak tests, repeated workflows
-  and unrelated audits. Report broader CI separately as pending when applicable.
-- Treat observable behavior and the installed artifact as acceptance criteria.
-  For UI work, prefer a focused native scenario covering the requested controls,
-  media types, add/remove, save/reopen, stale results and preserved fields, as
-  relevant. A provider fixture proves application behavior, not model quality.
-- Use isolated XDG directories and bounded subprocesses for Qt checks. Retain
-  real failures; if a check hangs, isolate the interaction instead of repeatedly
-  running the whole suite or surveying unrelated logs. Pytest covers cases that
-  unittest discovery misses; see `.github/workflows/main-wheel.yml`.
+- For design work, use only minor, focused UI checks with isolated XDG
+  directories and bounded subprocesses. Do not run other automated tests.
 - For subprocess work, verify the actual copied backend and imports, not only
-  checkout imports. Check the clean-installed wheel when packaging changes or
-  new modules are involved. Once focused checks pass, do not repeat or broaden
-  them without a new change, failure or specific unresolved concern.
-- Keep progress reports concrete: what changed, what remains unverified, and
-  what is installed or published. Do not claim a successful render from a
-  started job, a fixture or artifact installation alone.
+  checkout imports. Check clean-installed artifacts when packaging changes or
+  new modules are involved. Report what was verified and what remains unverified.
+- Keep progress reports concrete: what changed, what is installed or published,
+  and what remains unverified. Do not claim a successful render from a started
+  job or artifact installation alone.
 
 ## Prompt surfaces and references
 
@@ -127,8 +116,7 @@ later user direction. Do not claim a complete transcript migration.
 - Current investigation snapshot (2026-12-13): `1.13.0a362` was installed on
   both machines with the Ref2VA timeline-image pixel resize, but the reported
   matrix-size error and the fix have not been confirmed by a completed render.
-  The user will test and provide verbose output; do not run a CPU fixture or
-  model render for that investigation unless asked. Use the new `Ref2VA
+  The user will test and provide verbose output for that investigation. Use the new `Ref2VA
   timeline image` log line to inspect cropped and pre-VAE pixel dimensions.
   Treat version, installed state and that pending status as a dated snapshot and
   verify them before relying on them in a later session.
