@@ -1,4 +1,6 @@
 import sys
+import argparse
+from pathlib import Path
 
 
 def migrate_settings() -> None:
@@ -6,7 +8,20 @@ def migrate_settings() -> None:
     migrate()
 
 
+def launch_arguments(argv):
+    parser=argparse.ArgumentParser(description='Prompt Director desktop editor')
+    parser.add_argument('--project',type=Path,metavar='PATH',help='Open this Director project on launch')
+    parser.add_argument('--render',action='store_true',help='Queue all project groups for rendering after loading --project')
+    args,qt_args=parser.parse_known_args(argv)
+    if args.render and args.project is None:parser.error('--render requires --project PATH')
+    if args.project is not None:
+        args.project=args.project.expanduser().resolve()
+        if not args.project.is_file():parser.error(f'Project does not exist: {args.project}')
+    return args,qt_args
+
+
 def main() -> int:
+    args,qt_args=launch_arguments(sys.argv[1:])
     from .video_runtime import configure_playback
     configure_playback()
     try:
@@ -29,7 +44,7 @@ def main() -> int:
             install_desktop_entry()
         except (OSError,ValueError) as error:
             print(f"Desktop entry installation skipped: {error}", file=sys.stderr)
-    app = QApplication(sys.argv)
+    app = QApplication([sys.argv[0],*qt_args])
     app.setApplicationName("Prompt Director")
     app.setApplicationDisplayName("Prompt Director")
     app.setDesktopFileName("ltx-director-director")
@@ -55,7 +70,7 @@ def main() -> int:
         return 2
     splash.set_status('Loading workspace and project tools…')
     app.processEvents()
-    window = MainWindow()
+    window = MainWindow(startup_project=args.project,startup_render=args.render)
     splash.set_status('Restoring editor layout…')
     window.show()
     return app.exec()

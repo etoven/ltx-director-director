@@ -7,16 +7,17 @@ from PySide6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QLineEdit,
 from .onboarding_design import StatusBadge
 from .workspace_style import load_workspace_font
 
-PAGES = ('Application', 'Local models', 'ChatGPT plan', 'Workspaces', 'Storage and backups', 'Audio models')
-SECTIONS = ('Engine', 'Video · H3', 'Images · Flux', 'Writing · local')
+PAGES = ('Application', 'Local models', 'ChatGPT plan', 'Models', 'Storage and backups', 'Audio models', 'Render hosts')
+SECTIONS = ('Engine', 'Video · H3', 'Images · Flux', 'Writing · local', 'Image upscaler', 'Speech · IndexTTS', 'Foley · Stable Audio', 'Music · MiniMax')
 DESCRIPTIONS = (
     'Choose your providers, artwork defaults, editor preferences and project labels.',
     "Choose your own files or download a matching set. Generation runs inside Director’s private "
     'Python worker. Model weights, configurations and the inference engine are separate setup steps.',
     'Connect your ChatGPT account and choose an available writing model.',
-    'Create, customize and exchange the workspaces used by your projects.',
+    'Create, customize and exchange model templates and AI instructions.',
     'Manage cached previews, back up your complete setup and restore saved configurations.',
     'Set up IndexTTS 2.5 dialogue, Stable Audio 3 Foley, and MiniMax Music 3 independently.',
+    'Save render hosts by IP address and friendly name when multicast discovery is unavailable.',
 )
 
 
@@ -103,7 +104,7 @@ class SettingsSurface(QWidget):
             if index == 3:
                 workspace_substeps = QWidget(); workspace_substeps.setObjectName('settingsSubsteps')
                 workspace_sub = QVBoxLayout(workspace_substeps); workspace_sub.setContentsMargins(round(34*scale), 0, 0, 0)
-                for section, name in enumerate(('Configuration', 'Workspace templates')):
+                for section, name in enumerate(('Configuration', 'Model templates')):
                     item = QPushButton('· ' + name); item.setObjectName('settingsNav'); item.setProperty('substep', True)
                     item.clicked.connect(lambda _, i=section: self.select_workspace_section(i)); workspace_sub.addWidget(item)
                 nav.addWidget(workspace_substeps)
@@ -147,10 +148,27 @@ class SettingsSurface(QWidget):
         for field in (panel.device,panel.variant,panel.video_variant,panel.video_sampler):field.currentIndexChanged.connect(self.schedule_readiness)
         for spin in (panel.video_width,panel.video_height,panel.video_duration):spin.valueChanged.connect(self.schedule_readiness)
         panel.stateChanged.connect(self.schedule_readiness)
+        panel.video_sage_attention.toggled.connect(self.schedule_readiness)
         tabs.currentChanged.connect(self.refresh_navigation); panel.tabs.currentChanged.connect(self.local_changed)
         self.search.textChanged.connect(self.filter_navigation); self.search.returnPressed.connect(self.jump_to_match)
         self.search_index=self.build_search_index()
         for form in tabs.findChildren(QFormLayout):form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.audio_panel=dialog.audio_models
+        self.buttons[5].hide()
+        self.audio_panel.tabs.tabBar().hide();self.audio_panel.note.hide()
+        self.audio_panel.layout().setSpacing(round(10*scale))
+        self.audio_panel.status.setStyleSheet(f'font-size:{round(14*scale)}px')
+        self.audio_title=QLabel();self.audio_title.setObjectName('settingsSectionTitle')
+        self.audio_panel.layout().insertWidget(0,self.audio_title)
+        self.audio_panel.layout().setContentsMargins(0,0,round(16*scale),0)
+        for index in range(self.audio_panel.tabs.count()):
+            form=self.audio_panel.tabs.widget(index).layout()
+            form.setContentsMargins(round(16*scale),0,0,0);form.setVerticalSpacing(round(8*scale))
+            for row in range(form.rowCount()):
+                item=form.itemAt(row,QFormLayout.ItemRole.LabelRole)
+                if item and item.widget():item.widget().setFixedWidth(round(210*scale))
+        self.audio_panel.tabs.currentChanged.connect(self.refresh_navigation)
+        self.search_index=self.build_search_index()
         self.select(0); self.schedule_readiness()
 
     def paintEvent(self,event):
@@ -164,7 +182,10 @@ class SettingsSurface(QWidget):
         self.body_layout.addWidget(buttons)
 
     def select(self,page,section=None):
-        if section is not None:self.panel.tabs.setCurrentIndex(section)
+        if section is not None:
+            if section>=5:
+                self.audio_panel.tabs.setCurrentIndex(section-5);page=5
+            else:self.panel.tabs.setCurrentIndex(section)
         self.tabs.setCurrentIndex(page); self.refresh_navigation()
 
     def select_workspace_section(self, section):
@@ -172,15 +193,17 @@ class SettingsSurface(QWidget):
         self.tabs.widget(3).widget().sections.setCurrentIndex(section)
 
     def local_changed(self,index):
-        if index:self.panel.task.setCurrentIndex(self.panel.task.findData(('','video','image','text')[index]))
+        if index:self.panel.task.setCurrentIndex(self.panel.task.findData(('','video','image','text','upscale')[index]))
         self.section_title.setText(SECTIONS[index]); self.refresh_navigation(); self.schedule_size()
 
     def refresh_navigation(self,*_):
-        page=self.tabs.currentIndex(); self.title.setText(PAGES[page]); self.description.setText(DESCRIPTIONS[page])
-        for index,button in enumerate(self.buttons):self.active(button,index==page)
-        for index,button in enumerate(self.subbuttons):self.active(button,page==1 and index==self.panel.tabs.currentIndex())
-        self.substeps.setVisible(page==1 or bool(self.search.text().strip()))
-        self.section_title.setText(SECTIONS[self.panel.tabs.currentIndex()]); self.schedule_size()
+        page=self.tabs.currentIndex(); self.title.setText(PAGES[1] if page==5 else PAGES[page]); self.description.setText(DESCRIPTIONS[page])
+        for index,button in enumerate(self.buttons):self.active(button,index==page or (index==1 and page==5))
+        for index,button in enumerate(self.subbuttons):self.active(button,(page==1 and index==self.panel.tabs.currentIndex()) or (page==5 and index==5+self.audio_panel.tabs.currentIndex()))
+        self.substeps.setVisible(page in (1,5) or bool(self.search.text().strip()))
+        self.section_title.setText(SECTIONS[self.panel.tabs.currentIndex()])
+        if hasattr(self,'audio_title'):self.audio_title.setText(SECTIONS[5+self.audio_panel.tabs.currentIndex()])
+        self.schedule_size()
 
     @staticmethod
     def active(button,state):
@@ -210,7 +233,7 @@ class SettingsSurface(QWidget):
 
     def build_search_index(self):
         def labels(widget):return ' '.join(label.text() for label in widget.findChildren(QLabel)).casefold()
-        self.local_search=[(name+' '+labels(self.panel.tabs.widget(i))+' '+('seed sampler resolution preview references lora trigger weight' if i==1 else 'lora trigger weight artwork' if i==2 else 'python device offload sampling' if i==0 else 'qwen llm instruction')).casefold() for i,name in enumerate(SECTIONS)]
+        self.local_search=[(name+' '+labels(self.panel.tabs.widget(i) if i<5 else self.dialog.audio_models.tabs.widget(i-5))+' '+('seed sampler resolution preview references lora trigger weight' if i==1 else 'lora trigger weight artwork' if i==2 else 'python device offload sampling' if i==0 else 'qwen llm instruction')).casefold() for i,name in enumerate(SECTIONS)]
         return [(title+' '+labels(self.tabs.widget(i)) + (' IndexTTS dialogue Foley Stable Audio MiniMax Music 3' if title == 'Audio models' else '')).casefold() for i,title in enumerate(PAGES)]
 
     def matches(self,text):
@@ -220,15 +243,15 @@ class SettingsSurface(QWidget):
         query=self.search.text().strip(); self.matches_list=[]
         local=[self.matches(text) for text in self.local_search]
         for index,button in enumerate(self.buttons):
-            found=any(local) if index==1 else self.matches(self.search_index[index])
-            if index==1 and self.matches('local models'):local=[True]*4; found=True
+            found=False if index==5 else any(local) if index==1 else self.matches(self.search_index[index])
+            if index==1 and self.matches('local models'):local=[True]*len(SECTIONS); found=True
             button.setVisible(found)
             if found and index!=1:self.matches_list.append((index,None))
             if index==1:
                 for section,(item,show) in enumerate(zip(self.subbuttons,local)):
                     item.setVisible(show)
                     if show:self.matches_list.append((1,section))
-        self.no_results.setVisible(not self.matches_list); self.substeps.setVisible(bool(query) or self.tabs.currentIndex()==1)
+        self.no_results.setVisible(not self.matches_list); self.substeps.setVisible(bool(query) or self.tabs.currentIndex() in (1,5))
         if query and self.matches_list:self.jump_to_match()
 
     def jump_to_match(self):
@@ -237,6 +260,7 @@ class SettingsSurface(QWidget):
     def schedule_readiness(self,*_):
         if self.disposed:return
         self.serial+=1
+        self.panel.verified_engine=self.panel.cached_verification()
         engine=('busy','Preparing the local runtime') if self.panel.busy else ('ready','Runtime checked successfully for this interpreter and device') if self.panel.verified_engine==self.panel.runtime_identity() else ('pending','Use Check engine to verify this interpreter and device')
         self.set_status(0,*engine); self.readiness_timer.start()
 
@@ -246,7 +270,7 @@ class SettingsSurface(QWidget):
             if self.disposed or serial!=self.serial:return
             for index,state in enumerate(states,1):self.set_status(index,*state)
         self.panel.owner.start_disk_job(model_file_states,(profile,),ready,
-            lambda message:ready([('pending','File check failed: '+str(message))]*3))
+            lambda message:ready([('pending','File check failed: '+str(message))]*4))
 
     def set_status(self,index,state,message):
         badge=self.badges[index]; badge.state=state; badge.update()
@@ -258,9 +282,11 @@ class SettingsSurface(QWidget):
 
 def model_file_states(profile):
     """Only filesystem preflight, in a background worker. Never imports ML or probes CUDA."""
-    from .local_generation import validate_profile
+    from .local_generation import validate_profile,data_root
     states=[]
     for kind in ('video','image','text'):
         try:validate_profile(profile,kind); states.append(('ready','Files configured; use Check engine to verify the runtime'))
         except (ValueError,OSError) as error:states.append(('pending',str(error)))
+    path=Path(profile.get('upscale_model') or data_root()/'models'/'upscale'/'realesr-general-x4v3.pth')
+    states.append(('ready','Checkpoint configured; use Check upscaler to verify the loader') if path.is_file() else ('pending','Download or choose a Real-ESRGAN checkpoint'))
     return states

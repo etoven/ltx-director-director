@@ -19,6 +19,19 @@ def dot_icon(color):
     return QIcon(pixmap)
 
 
+def add_status_menu(menu, title, definitions, current, apply):
+    submenu = menu.addMenu(title)
+    for tag in [{'name': '', 'color': None}, *definitions]:
+        name = tag['name']
+        action = submenu.addAction(name or 'No status')
+        if tag['color']:
+            action.setIcon(dot_icon(tag['color']))
+            action.setIconVisibleInMenu(True)
+        action.setCheckable(True)
+        action.setChecked(name.casefold() == current.casefold())
+        action.triggered.connect(lambda checked=False, name=name: apply(name))
+
+
 def status_preview_icon(colors):
     colors=[color or '#89949f' for color in colors]
     if len(colors)<=1:return dot_icon(colors[0] if colors else '#56616a')
@@ -199,17 +212,25 @@ class ProjectLibrarySurface:
         self.actions = QWidget(); actions = QHBoxLayout(self.actions)
         actions.setContentsMargins(0,0,0,0); actions.setSpacing(3)
         self.new = self.button('New', 'Create or open a project', None, actions, 'new')
-        menu = QMenu(self.new); menu.addAction('New project',owner.new_project); menu.addAction('Open project…',owner.open_project)
+        self.new.setToolTip(owner.new_project_action.toolTip() + ' · ' + owner.open_project_action.toolTip())
+        menu = QMenu(self.new)
+        menu.setToolTipsVisible(True)
+        menu.addAction(owner.new_project_action)
+        menu.addAction(owner.open_project_action)
         self.new.setMenu(menu); self.new.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.rename = self.button('Rename', 'Rename selected project or collection', self.rename_selected, actions, 'rename')
         self.rename_action=QAction('Rename',owner.project_list)
         self.rename_action.setShortcut(QKeySequence('F2'))
+        self.rename_action.setShortcutVisibleInContextMenu(True)
+        self.rename_action.setToolTip('Rename (' + self.rename_action.shortcut().toString() + ')')
+        self.rename.setToolTip(self.rename_action.toolTip())
         self.rename_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.rename_action.triggered.connect(self.rename_selected)
         owner.project_list.addAction(self.rename_action)
         self.shot_take_action = QAction('Combine as Shot Take', owner.project_list)
         self.shot_take_action.setShortcut(QKeySequence('Ctrl+G'))
         self.shot_take_action.setShortcutVisibleInContextMenu(True)
+        self.shot_take_action.setToolTip('Combine as Shot Take (' + self.shot_take_action.shortcut().toString() + ')')
         self.shot_take_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.shot_take_action.triggered.connect(lambda: owner.combine_as_shot_take())
         owner.project_list.addAction(self.shot_take_action)
@@ -220,6 +241,9 @@ class ProjectLibrarySurface:
         self.more = self.button('…', 'More project actions', None, actions)
         self.more.setObjectName('projectMore')
         more = QMenu(self.more)
+        more.setToolTipsVisible(True)
+        owner.add_project_save_actions(more)
+        more.addSeparator()
         self.duplicate_action=more.addAction('Duplicate project',owner.duplicate_library_project)
         self.details_action=more.addAction('Project details…',owner.edit_library_project)
         self.archive_action=more.addAction('Archive / restore selection',owner.toggle_archive_selected)

@@ -420,9 +420,20 @@ class StructuredPromptPanel(QWidget):
             if span['kind'] == 'literal':
                 parts.append(ParagraphChange(span['text'], span['text'], 'equal'))
             else:
-                parts.extend(paragraph_changes(before.get(span['key'], span['text']), span['text']))
+                changes=paragraph_changes(before.get(span['key'], span['text']), span['text'])
+                for part in changes:part.section_key=span['key']
+                parts.extend(changes)
         old = ''.join(p.old for p in parts)
         self.review.begin(self.editor, old, self.editor.toPlainText(), changes=parts)
+        self.update_section_controls()
+
+    def approve_section(self,key):
+        if self.review.editor is None:return
+        for part in self.review.parts:
+            if part.section_key==key and part.decision=='pending':part.decision='approved'
+        self.review._apply()
+        if self.review.pending_count:self.review._refresh()
+        else:self.review.finish(plain=True)
         self.update_section_controls()
 
     def finish_reviews(self):

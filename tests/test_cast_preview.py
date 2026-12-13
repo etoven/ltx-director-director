@@ -97,6 +97,19 @@ def test_cast_video_audio_ranges_live_video_flux_and_stop(tmp_path):
                 assert '37%' in header['caption'] and '2m 05s' in header['caption']
                 receiver.send(json.dumps(dict(presented=header['sequence'])))
             assert not panel.play.isHidden() and panel.seek.isHidden()
+            job.state='Complete'
+            next_job=RenderJob('Next group','other','local','MiniMax H3','Video',state='Rendering')
+            next_image=QImage(32,32,QImage.Format.Format_RGB888)
+            next_image.fill(QColor('#16b946'))
+            next_path=tmp_path/'next.png'
+            assert next_image.save(str(next_path))
+            next_job.preview_event=dict(media='image',path=str(next_path))
+            w.render_queue.jobs.append(next_job)
+            panel.set_rendering(False)
+            cast.update()
+            header,pixels=server.latest
+            assert header['status']['name']=='Next group' and pixels[:4]==bytes((22,185,70,255))
+            assert cast.signature==('live',) and cast.server is server and len(canvases)==1
             # Flux uses the same cast destination, including a live draft image.
             flux=QImage(128,96,QImage.Format.Format_RGB888);flux.fill(QColor('#c03060'))
             from PySide6.QtGui import QPixmap

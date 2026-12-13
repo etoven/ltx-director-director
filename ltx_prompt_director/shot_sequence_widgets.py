@@ -10,7 +10,7 @@ from pathlib import Path
 from importlib.resources import files
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSize, QEvent
+from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSize, QEvent, QProcess, QThreadPool
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,
@@ -19,8 +19,9 @@ from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButto
 from .models import Segment
 from .media import prepare_media, safe_media_filename, TIMELINE_VIDEO_SUFFIXES
 from .project_archive import materialize_source
-from .shot_sequence import MODES, settings, probe, render_sequence, shot_layout, independent_transitions, inherit_transitions
-from .shot_timeline import ShotTimeline
+from .bake_export import FORMATS, RATES, HARDWARE, ffmpeg_path
+from .shot_sequence import FPS, bake_frame_range, MODES, settings, probe, render_sequence, shot_layout, independent_transitions, inherit_transitions
+from .shot_timeline import ShotTimeline, bake_marker_menu
 from .shot_preview_cache import PreviewCache, PreviewPriority, make_plan, source_identity
 from .local_latent_player import nearest_latent_index, read_latent_preview_image
 from .audio_scrub import AudioScrubber
@@ -30,20 +31,24 @@ from .missing_media import segment_source
 from .task_progress import report_progress
 
 
-def render_shots(shots,options,output=None,preview=False,cancel=None,progress=None):
+def render_shots(shots,options,output=None,preview=False,cancel=None,progress=None,audio_strips=()):
     # Resolve portable originals off the GUI thread, including archived source movies.
     paths=[]
     for shot in shots:
         if cancel is not None and cancel.is_set():raise RuntimeError('Shot sequence operation cancelled.')
-        paths.append(str(segment_source(shot)))
-    options={**options,'_frame_limits':[max(1,round(s.duration*24)) for s in shots],
+        if not preview and shot.kind == 'text' and not shot.media_path:
+            paths.append(None)
+        else:
+            paths.append(str(segment_source(shot)))
+    options={**options,'_bake_groups':[str(s.render_group) for s in shots],
+             '_frame_limits':[max(1,round(s.duration*24)) for s in shots],
              '_trim_starts':[max(0,int(s.trim_start or 0)) for s in shots],
              '_shot_ids':[s.id for s in shots]}
     def update(percent, stage):
         report_progress(percent, stage)
         if progress:
             progress(percent, stage)
-    return render_sequence(paths,options,output,preview,cancel,update)
+    return render_sequence(paths,options,output,preview,cancel,update,audio_strips)
 
 
 def render_preview(shots,options,cancel,progress=None):
@@ -104,6 +109,11 @@ class ShotSequencePanel(QWidget):
         self._staged_preview = None
         self._priority = None
         self._focused_frames = None
+        self._drag_epoch=0;self._drag_pending=None;self._drag_cancel=None
+        self._drag_running=False;self._dragging=False;self._playhead_first=False
+        self._drag_pool=QThreadPool(self);self._drag_pool.setMaxThreadCount(1)
+        self._drag_timer=QTimer(self);self._drag_timer.setSingleShot(True)
+        self._drag_timer.setInterval(16);self._drag_timer.timeout.connect(self._start_drag_frame)
         self._pending_overlay = None
         self._latent_lookup_at = 0
         self._latent_sample = None
@@ -138,7 +148,9 @@ class ShotSequencePanel(QWidget):
         left=QWidget();column=QVBoxLayout(left)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(2)
-        self.shots=ShotTimeline()
+        self.shots=ShotTimeline();self.shots.source_owner=owner
+        self.shots.canvas.bake_drag.moved.connect(self.move_bake_marker)
+        self.shots.bake_marker_requested.connect(self.show_bake_marker_menu)
         self.shots.movies_dropped.connect(self.add_paths)
         self.shots.movies_replaced.connect(self.replace_paths)
         self.shots.status_requested.connect(self.set_shot_status)
@@ -147,6 +159,8 @@ class ShotSequencePanel(QWidget):
         self.shots.export_requested.connect(self.export_segment)
         self.shots.trim_started.connect(self.pause_for_edit)
         self.shots.trim_requested.connect(self.trim_shot)
+        self.shots.overlap_requested.connect(self.move_strip)
+        self.shots.overlap_preview_requested.connect(self.preview_strip_move)
         self.shots.split_requested.connect(self.split_shot)
         self.shots.remove_requested.connect(self.remove)
         self.shots.order_changed.connect(self.order_changed)
@@ -245,7 +259,7 @@ class ShotSequencePanel(QWidget):
     @property
     def owns_preview(self):
         grouped = getattr(self.owner, 'grouped_sequence', None)
-        return (not getattr(self.owner, '_queue_preview', False)
+        return (not getattr(self.owner, '_queue_preview', False) and not getattr(self.owner,'_clip_preview',False)
                 and not self.preview._rendering
                 and (self.owner.workspace_engine == 'shot_sequence'
                      or bool(grouped and grouped.timeline_active)))
@@ -276,10 +290,15 @@ class ShotSequencePanel(QWidget):
         return super().eventFilter(watched,event)
 
     def options(self):
+        from .source_audio import sequence_solo
         return settings({**getattr(self.owner,'shot_sequence_settings',{}),
-                         'crf':self.crf.value(), **self.owner.project_output()})
+                         'crf':self.crf.value(), **self.owner.project_output(),
+                         'source_audio_solo':sequence_solo(self.owner,self.sequence_shots)})
 
     def invalidate(self):
+        self._drag_epoch+=1;self._drag_pending=None;self._dragging=False;self._playhead_first=False
+        self._drag_timer.stop()
+        if self._drag_cancel:self._drag_cancel.set()
         self._priority = None
         self._focused_frames = None
         self._pending_overlay = None
@@ -315,12 +334,16 @@ class ShotSequencePanel(QWidget):
         self.invalidate();self._signature=None;self._plan=None;self.set_coverage([])
 
     def refresh(self):
+        from .source_audio import sequence_solo
         opts=independent_transitions([shot.id for shot in self.sequence_shots],getattr(self.owner,'shot_sequence_settings',None))
         opts.update(self.owner.project_output())
+        opts["source_audio_solo"]=sequence_solo(self.owner,self.sequence_shots)
         self.owner.shot_sequence_settings=opts
         tags=self.owner.project_status_tags()
         signature=(self.owner.workspace_revision,tuple((s.id,s.media_path,s.duration,s.name,s.preview_path,source_identity(s)) for s in self.sequence_shots),tuple(opts.items()),tuple((t["name"],t["color"]) for t in tags))
-        if signature==self._signature:return
+        if signature==self._signature:
+            self.shots.sync_source_audio()
+            return
         self._active=self.owner.workspace_engine=='shot_sequence' or bool(getattr(self.owner,'grouped_sequence',None) and self.owner.grouped_sequence.enabled)
         self._signature=signature;self._populating=True
         selected={item.data(Qt.ItemDataRole.UserRole) for item in self.shots.selectedItems()}
@@ -330,18 +353,23 @@ class ShotSequencePanel(QWidget):
         self.blend.setCurrentText(opts['blend']);self.side.setCurrentIndex(self.side.findData(opts['side']))
         self.overlap.setValue(opts['overlap']);self.crf.setValue(opts['crf'])
         self.shots.clear()
+        from .render_groups import REFERENCE_REVIEW_NOTE, reference_review_applies
         for index,shot in enumerate(self.sequence_shots):
             item=QListWidgetItem(f'{index+1:02d} · {shot.name}\n{shot.duration:.2f}s')
             item.setData(Qt.ItemDataRole.UserRole,shot.id)
             start=int(shot.trim_start or 0)/24
             item.setToolTip(f'{shot.media_path}\nSource in {start:.3f}s · out {start+shot.duration:.3f}s')
+            if reference_review_applies(self.owner, shot.render_group):
+                item.setText(item.text() + " · ⚑ Reference review")
+                item.setToolTip(item.toolTip() + "\n" + REFERENCE_REVIEW_NOTE)
             from PySide6.QtGui import QIcon
-            item.setIcon(QIcon(shot.preview_path))
+
             self.shots.addItem(item)
         self.shots.set_shots(self.sequence_shots,opts)
         for clip, shot in zip(self.shots.clips, self.sequence_shots):
+            clip['reference_review'] = reference_review_applies(self.owner, shot.render_group)
             clip['linked'] = bool(self.owner.linked_group(shot.render_group))
-        self.shots.set_statuses(opts.get('shot_statuses',{}),tags)
+        self.refresh_status_colors(tags)
         for index,shot in enumerate(self.sequence_shots):
             if shot.id==current_id:self.shots.setCurrentRow(index)
         for index,shot in enumerate(self.sequence_shots):self.shots.item(index).setSelected(shot.id in selected)
@@ -356,7 +384,19 @@ class ShotSequencePanel(QWidget):
         self._plan=plan
         # A split can leave the assembled frames identical while introducing a
         # new strip ID. Populate its thumbnails/waveform without rebuilding.
-        for key,(images,peaks) in self.cache.thumbnails(plan).items():self.install_thumbnails(plan,key,images,peaks)
+        def load_strips():
+            available = self.cache.thumbnails(plan)
+            for key in plan.sources.keys() - available.keys():
+                strip = self.cache.workfiles.read_strip(key)
+                if strip:
+                    available[key] = strip
+            return available
+        def install_strips(strips):
+            if self._plan is plan:
+                for key,(images,peaks) in strips.items():
+                    self.install_thumbnails(plan,key,images,peaks)
+        if plan.sources:
+            self.owner.start_disk_job(load_strips, (), install_strips, lambda _:None, activity=False)
         if changed:
             self._pending_position=min(self._pending_position,round(plan.count/24*1000))
             self.invalidate()
@@ -381,7 +421,8 @@ class ShotSequencePanel(QWidget):
             hint=f'{row+1:02d} · {shot.name}'+(f' → {self.sequence_shots[row+1].name}' if row<len(self.sequence_shots)-1 else ' · used when the next shot is added')
             join.update(opts.get('shot_transitions',{}).get(shot.id,{}))
         else:hint='Settings for the first shot' if not self.sequence_shots else 'Select a shot to edit its transition'
-        self.blend.setCurrentText(join['blend']);self.overlap.setValue(join['overlap'])
+        from .blend_timing import playback_overlap
+        self.blend.setCurrentText(join['blend']);self.overlap.setValue(playback_overlap(join))
         self.side.setCurrentIndex(self.side.findData(join['side']))
         for control in (self.blend,self.overlap,self.side):
             control.setEnabled(selected or not self.sequence_shots);control.setToolTip(hint)
@@ -447,6 +488,19 @@ class ShotSequencePanel(QWidget):
 
     def replace_paths(self,paths,target_id):
         if not paths:return
+        target = next((shot for shot in self.sequence_shots if shot.id == target_id), None)
+        if target is None or self.owner.linked_group(target.render_group):
+            return
+        grouped = getattr(self.owner, 'grouped_sequence', None)
+        if grouped and (grouped.data.get('authoring') or self.owner.workspace_engine.startswith('minimax')):
+            def attached():
+                location = next((i for i, shot in enumerate(self.sequence_shots) if shot.id == target_id), -1)
+                if location >= 0:
+                    self.shots.setCurrentRow(location)
+                    if len(paths) > 1:
+                        self.add_paths(paths[1:], location+1)
+            self.owner.attach_group_video(paths[0], target.render_group, after_attach=attached)
+            return
         project=(self.owner.current_project_id,self.owner.workspace_revision)
         def imported(shots):
             location=next((i for i,s in enumerate(self.sequence_shots) if s.id==target_id),-1)
@@ -456,12 +510,30 @@ class ShotSequencePanel(QWidget):
             if not shots:return
             # Keep the slot identity and sequence order, adopting the full length
             # of the replacement. Additional dropped movies follow this slot.
-            shots[0].id=target_id
+            previous = self.sequence_shots[location]
+            replacement = copy.copy(previous)
+            from .project_archive import clear_archived_source
+            clear_archived_source(replacement)
+            for field in ('media_path', 'preview_path', 'kind', 'duration', 'media_duration_frames', 'trim_start', 'shot_trimmed'):
+                setattr(replacement, field, getattr(shots[0], field))
+            replacement._media_digest = getattr(shots[0], '_media_digest', '')
+            replacement._edge_frames = getattr(shots[0], '_edge_frames', {})
+            shots[0] = replacement
             self.owner.shot_sequence_settings=inherit_transitions([shot.id for shot in shots[1:]],self.owner.shot_sequence_settings,target_id)
             self.sequence_shots[location:location+1]=shots
             self.owner.refresh_timeline();self.shots.setCurrentRow(location);self.owner.mark_dirty()
         self.owner.start_disk_job(import_shots,(list(paths),self.owner.project_media_directory()/'videos'),imported,
                                  lambda message:QMessageBox.warning(self,'Shot replacement failed',message))
+
+    def refresh_status_colors(self, tags):
+        statuses = dict(self.owner.shot_sequence_settings.get('shot_statuses', {}))
+        if hasattr(self.owner, 'timeline_group_status'):
+            for shot in self.sequence_shots:
+                if shot.id not in statuses:
+                    status = self.owner.timeline_group_status(self.owner.current_project_id, shot.render_group)
+                    if status:
+                        statuses[shot.id] = status
+        self.shots.set_statuses(statuses, tags)
 
     def set_shot_status(self,ids,status):
         available={tag['name'] for tag in self.owner.project_status_tags()}
@@ -548,6 +620,76 @@ class ShotSequencePanel(QWidget):
         shot.trim_start=start;shot.duration=(end-start)/24;shot.shot_trimmed=True
         self.owner.refresh_timeline();self.owner.mark_dirty()
 
+    def move_strip(self,ident,overlap):
+        self._dragging=False
+        shots=self.sequence_shots
+        index=next((i for i,shot in enumerate(shots) if shot.id==ident),0)
+        if not index:return
+        opts=self.options();previous=shots[index-1]
+        join=dict(opts.get('shot_transitions',{}).get(previous.id,{}))
+        join.pop('playback_frames',None)
+        join['overlap']=overlap
+        if join.get('blend',opts['blend'])=='cut' and overlap:join['blend']='perceptual_crossfade'
+        opts.setdefault('shot_transitions',{})[previous.id]=join
+        self.owner.shot_sequence_settings=settings(opts)
+        if self.owner.workspace_engine!='shot_sequence':
+            group=shots[index].render_group
+            options=self.owner.render_group_options.setdefault(str(group),{})
+            options.pop('playbackAlignment',None)
+            alignments=copy.deepcopy(self.owner.settings.value('playback_alignments',{}))
+            alignments.get(str(self.owner.current_project_id),{}).pop(str(group),None)
+            self.owner.settings.setValue('playback_alignments',alignments)
+            self.owner.set_extension_transition(group,overlap,join.get('blend',opts['blend']))
+            self.owner.grouped_sequence.refresh()
+        else:
+            self.owner.refresh_timeline();self.owner.mark_dirty()
+        self._queue_drag_frame(self.sequence_shots,self.options(),dragging=False)
+
+    def preview_strip_move(self,shots,options):
+        self._queue_drag_frame(shots,options,dragging=True)
+
+    def _queue_drag_frame(self,shots,options,*,dragging):
+        if not self._dragging:
+            self._revision+=1
+            self._focused_frames=None
+        self._dragging=dragging;self._playhead_first=True
+        self._build_timer.stop()
+        if self._cancel:self._cancel.set()
+        self.owner.activate_editing_preview()
+        if self.owner.workspace_engine!='shot_sequence':self.owner.grouped_sequence.timeline_active=True
+        self._desired_playing=False;self._waiting_position=True
+        frame=max(0,round(self.shots.playhead*24))
+        self._pending_position=round(frame/24*1000)
+        self._drag_epoch+=1
+        self._drag_pending=(self._drag_epoch,self._revision,frame,
+                            [copy.copy(shot) for shot in shots],copy.deepcopy(options))
+        if not self._drag_running and not self._drag_timer.isActive():self._drag_timer.start()
+
+    def _start_drag_frame(self):
+        if self._drag_running or self._drag_pending is None:return
+        epoch,revision,frame,shots,options=self._drag_pending;self._drag_pending=None
+        self._drag_running=True
+        cancel=self._drag_cancel=threading.Event()
+        def render():
+            plan=make_plan(shots,options)
+            return self.cache.preview_frame(plan,frame,cancel)
+        def finish(value=None):
+            self._drag_running=False;self._drag_cancel=None
+            if epoch==self._drag_epoch and revision==self._revision and not cancel.is_set() and value is not None and self.owns_preview:
+                width,height,pixels=value
+                image=QImage(pixels,width,height,width*3,QImage.Format.Format_RGB888).copy()
+                self.draw_pending_preview(image,('strip-move',epoch,frame),pending=False)
+            if self._drag_pending is not None:self._drag_timer.start(0)
+            elif not self._dragging:
+                self._playhead_first=False
+                if self._active and self._pending:self._build_timer.start(0)
+        def failed(message):
+            if epoch==self._drag_epoch and revision==self._revision and not cancel.is_set():
+                self.playback_panel.play.setToolTip('Playhead preview: '+str(message))
+            finish()
+        self.owner.start_disk_job(render,(),finish,failed,cancel=cancel,
+                                  pool=self._drag_pool,activity=False)
+
     def split_shot(self,ident,frame):
         index=next((i for i,shot in enumerate(self.sequence_shots) if shot.id==ident),-1)
         if index<0:return
@@ -568,6 +710,16 @@ class ShotSequencePanel(QWidget):
         self.sequence_shots.insert(index+1,right)
         self.owner.refresh_timeline();self.shots.setCurrentRow(index+1);self.owner.mark_dirty()
 
+    def leave_player(self):
+        # The project cache stays available while the player displays a queue tile.
+        self._desired_playing = False
+        self._decoder_seek_timer.stop()
+        self._audio_scrub.cancel()
+        self._installing = False
+        self._available_frames = 0
+        self._seek_target = None
+        self._pending_overlay = None
+
     def begin_sequence_scrub(self):
         if not self._desired_playing:
             self._audio_scrub.begin()
@@ -584,6 +736,10 @@ class ShotSequencePanel(QWidget):
         self.seek_sequence(milliseconds)
 
     def seek_sequence(self,milliseconds,audible=False):
+        self.owner.activate_editing_preview()
+        if self.owner.workspace_engine!='shot_sequence':
+            self.owner.grouped_sequence.activate_timeline(milliseconds/1000,self.owner.audio_panel.transport.playing)
+            return
         if self.owner.workspace_engine == 'shot_sequence':
             cast = getattr(self.owner, 'cast_preview', None)
             if self.owns_preview and cast and cast.command('seek', milliseconds / 1000):
@@ -676,7 +832,7 @@ class ShotSequencePanel(QWidget):
                 cursors[group] = following
             else:
                 following = cursor + durations[row]
-            if segment.kind == 'image':
+            if cursor <= position < following and segment.kind == 'image':
                 archive = getattr(segment, '_archive_source', None)
                 if archive or any(p and Path(p).is_file() for p in (segment.media_path, segment.preview_path)):
                     anchor = following if segment.role == 'end' else cursor
@@ -696,7 +852,9 @@ class ShotSequencePanel(QWidget):
                     or event.get('media') not in {'image', 'latent_frames'}):
                 continue
             start, end = spans[group]
-            local_time = max(0, min(position, end) - start)
+            if not start <= position < end:
+                continue
+            local_time = position - start
             index = 0
             if event['media'] == 'latent_frames':
                 count = int(event.get('latent_frames') or 0)
@@ -710,6 +868,7 @@ class ShotSequencePanel(QWidget):
         return event, index
 
     def update_pending_preview(self):
+        if self._playhead_first:return
         if not self.owns_preview or not self._plan or not self._plan.parts:
             return
         frame = min(self._plan.count - 1, max(0, round(self._pending_position * 24 / 1000)))
@@ -773,7 +932,7 @@ class ShotSequencePanel(QWidget):
             image = pixmap.toImage() if pixmap and not pixmap.isNull() else None
         else:
             previews = [(max(clip['start'] - position, position - clip['end'], 0), index, clip['preview'])
-                        for index, clip in enumerate(self.shots.clips) if not clip['preview'].isNull()]
+                        for index, clip in enumerate(self.shots.clips) if clip['start'] <= position < clip['end'] and not clip['preview'].isNull()]
             closest = min(previews, default=None)
             key, image = (('thumbnail', closest[1]), closest[2].toImage()) if closest else (
                 'empty', None)
@@ -857,7 +1016,7 @@ class ShotSequencePanel(QWidget):
         if self._audio_scrub.active:return
         if (self._installing or self._waiting_position) and state != QMediaPlayer.PlaybackState.PlayingState:
             return
-        if not self._installing and state!=QMediaPlayer.PlaybackState.StoppedState:
+        if not self._installing:
             self._desired_playing=state==QMediaPlayer.PlaybackState.PlayingState
         audio=self.owner.audio_panel.transport
         if state==QMediaPlayer.PlaybackState.PlayingState:
@@ -910,7 +1069,7 @@ class ShotSequencePanel(QWidget):
                 self.shots.set_thumbnails(shot.id,images[first:last])
                 first_peak=min(len(peaks),round(start/total*len(peaks)))
                 last_peak=max(first_peak+1,round(end/total*len(peaks)))
-                self.shots.set_waveform(shot.id,peaks[first_peak:last_peak])
+                self.shots.set_waveform(shot.id,peaks[first_peak:last_peak],peaks)
 
     def install_preview(self, data, frames, *, immediate=False):
         if not data or not self.owns_preview:
@@ -965,10 +1124,55 @@ class ShotSequencePanel(QWidget):
         channel.updated.connect(update,Qt.ConnectionType.QueuedConnection)
         return channel
 
+    def move_bake_marker(self, key, frame):
+        saved = self.owner.shot_sequence_settings
+        markers = {k: saved[k] for k in ('bake_start_frame', 'bake_end_frame') if k in saved}
+        self.apply_bake_markers({**markers, key: frame})
+
+    def apply_bake_markers(self, markers):
+        for options in (self.owner.shot_sequence_settings, getattr(self.shots, '_options', {})):
+            options.pop('bake_start_frame', None)
+            options.pop('bake_end_frame', None)
+            options.update(markers)
+        self.shots.canvas.update()
+        self.owner.ruler.update()
+        self.owner.mark_dirty()
+
+    def show_bake_marker_menu(self, position, seconds, total):
+        if total <= 0:
+            return
+        menu = bake_marker_menu(self, self.owner.shot_sequence_settings, round(seconds * 24), total, self.apply_bake_markers)
+        menu.exec(position)
+        menu.deleteLater()
+
     def snapshot(self):
-        if not self.sequence_shots:raise ValueError('Add at least one completed shot.')
-        if any(s.kind!='video' for s in self.sequence_shots):raise ValueError('Shot sequences accept completed movies only.')
-        return copy.deepcopy(self.sequence_shots),self.options()
+        shots = (self.owner.grouped_sequence.project_shots() if self.owner.workspace_engine.startswith('minimax')
+                 else self.sequence_shots)
+        if not shots:
+            fmt = FORMATS[self.owner.shot_sequence_settings.get('bake_format', 'webm')]
+            audio_end = self.owner.audio_panel.audio_extent
+            if fmt.video or not audio_end or not self.owner.audio_panel.enabled.isChecked():
+                raise ValueError('Add a timeline group, shot, or audio strip before exporting.')
+            shots = [Segment('Audio timeline', '', '', kind='text', duration=audio_end)]
+        if any(shot.kind != 'video' and not (shot.kind == 'text' and not shot.media_path) for shot in shots):
+            raise ValueError('The sequence contains an unsupported media type.')
+        opts = self.options()
+        if any(s.kind == 'text' and not s.media_path for s in shots):
+            if self.owner.workspace_engine == 'shot_sequence':
+                rows = []
+                for record in self.owner.grouped_sequence.data.get('authoring', []):
+                    segment = Segment.from_dict(record)
+                    if record.get('archiveOriginal'):
+                        segment._archive_source = tuple(record['archiveOriginal'])
+                    rows.append(segment)
+            else:
+                rows = copy.deepcopy(self.owner.segments)
+            opts['_bake_authoring'] = rows
+            opts['_bake_previews'] = {str(job.render_group): dict(job.preview_event)
+                                      for job in self.owner.render_queue.jobs
+                                      if job.kind == 'Video' and job.state == 'Rendering' and job.preview_event
+                                      and job.project_id == str(self.owner.current_project_id)}
+        return copy.deepcopy(shots), opts
 
     def build_preview(self):
         if not self._plan or not self._plan.parts:return
@@ -991,14 +1195,18 @@ class ShotSequencePanel(QWidget):
     def toggle_sequence_playback(self):
         self._audio_scrub.cancel()
         if self.preview._memory_preview and not self._waiting_position and not self._installing:
+            self._desired_playing=self.playback_panel.player.playbackState()!=QMediaPlayer.PlaybackState.PlayingState
             self.playback_panel.toggle_playback()
         elif self._desired_playing or self.owner.audio_panel.transport.playing:
             self._desired_playing=False
+            self.preview._initial_media_autoplay=False
+            self.preview.player.pause()
             self.owner.audio_panel.transport.pause()
         else:self.build_preview()
         self.playback_panel.set_playing_controls(self._desired_playing)
 
     def _start_cached_preview(self):
+        if self._playhead_first:return
         if not self._active or not self._pending or not self._plan or not self._plan.parts:return
         if self._worker_running:return # latest revision starts after the cancelled job returns
         plan=self._plan;revision=self._revision
@@ -1050,40 +1258,177 @@ class ShotSequencePanel(QWidget):
                                   cancel=cancel, activity=("Preview", "Build Shot Sequence preview"))
 
     def show_export_options(self):
+        if self._baking:
+            return
         dialog = QDialog(self)
-        dialog.setWindowTitle('Bake WebM')
+        dialog.setWindowTitle('Export combined video')
         form = QFormLayout(dialog)
+        saved = self.owner.shot_sequence_settings
         width, height = self.owner.conditioning_encoder_size()
-        form.addRow('Project resolution', QLabel(f'{width} × {height}'))
+        size = saved.get('bake_size', (width, height))
+
+        def choice(label, items, current):
+            combo = QComboBox(dialog)
+            combo.setAccessibleName(label)
+            for caption, value in items:
+                combo.addItem(caption, value)
+            combo.setCurrentIndex(max(0, combo.findData(current)))
+            form.addRow(label, combo)
+            return combo
+
+        format_box = choice('Format', [(value.label, key) for key, value in FORMATS.items()],
+                            saved.get('bake_format', 'webm'))
+        encoder = choice('Video encoder', [('Software', 'software')], 'software')
+        encoder.setToolTip('Hardware encoders listed by local FFmpeg require a compatible GPU and driver on this machine.')
+        sizes = [('Project canvas', (width, height)), ('HD · 1280 × 720', (1280, 720)),
+                 ('Full HD · 1920 × 1080', (1920, 1080)), ('UHD · 3840 × 2160', (3840, 2160)), ('Custom', ())]
+        resolution = choice('Resolution', [(name, i) for i, (name, _) in enumerate(sizes)],
+                            next((i for i, (_, dims) in enumerate(sizes) if dims == tuple(size)), len(sizes) - 1))
+        dimensions = []
+        for label, value in zip(('Width', 'Height'), size):
+            field = QSpinBox(dialog)
+            field.setRange(32, 8192)
+            field.setSingleStep(2)
+            field.setSuffix(' px')
+            field.setValue(value)
+            field.setAccessibleName('Bake ' + label.lower())
+            form.addRow(label, field)
+            dimensions.append(field)
+        def select_resolution(index):
+            for box, value in zip(dimensions, sizes[index][1]):
+                box.setValue(value)
+        def custom_dimensions():
+            current = tuple(box.value() for box in dimensions)
+            index = next((i for i, (_, dims) in enumerate(sizes) if dims == current), len(sizes) - 1)
+            resolution.setCurrentIndex(index)
+        resolution.activated.connect(select_resolution)
+        for box in dimensions:
+            box.editingFinished.connect(custom_dimensions)
+        rate = choice('Frame rate', [(k + ' fps', v) for k, v in RATES.items()], saved.get('bake_fps', '24'))
         quality = QSpinBox(dialog)
-        quality.setRange(self.crf.minimum(), self.crf.maximum())
+        quality.setAccessibleName('Constant quality')
+        quality.setRange(0, 63)
         quality.setValue(self.crf.value())
-        form.addRow('CRF', quality)
+        quality.setToolTip('Lower values give higher quality and larger files.')
+        form.addRow('Quality (lower is better)', quality)
+        profile = choice('ProRes profile', [('422 LT', 1), ('422', 2), ('422 HQ', 3)], saved.get('bake_prores_profile', 2))
+        bitrate = choice('Audio bitrate', [(f'{n} kb/s', n) for n in (96, 128, 192, 256, 320, 384, 512)],
+                         saved.get('bake_audio_kbps', 128))
+        layout = choice('Audio channels', [('Mono', 'mono'), ('Stereo', 'stereo'), ('5.1 surround', '5.1'),
+                                          ('7.1 surround', '7.1'), ('7.1.4 height · PCM', '7.1.4')], saved.get('bake_layout', 'stereo'))
+        sample_rate = choice('Sample rate', [('48 kHz', 48000), ('96 kHz', 96000)], saved.get('bake_sample_rate', 48000))
+        depth = choice('Bit depth', [('16-bit', 16), ('24-bit', 24)], saved.get('bake_depth', 24))
+        compression = choice('FLAC compression', [(str(i), i) for i in range(13)], saved.get('bake_flac_level', 5))
+        compression.setToolTip('Higher levels spend more time compressing the same lossless audio.')
+        codecs = set()
+        def update_encoders():
+            prefix = 'h264' if format_box.currentData() == 'mp4' else 'hevc'
+            previous = encoder.currentData()
+            encoder.clear()
+            encoder.addItem('Software', 'software')
+            for backend, name in HARDWARE.items():
+                if prefix + '_' + backend in codecs:
+                    encoder.addItem(name, backend)
+            index = encoder.findData(previous)
+            encoder.setCurrentIndex(max(0, index))
+        def show_format():
+            fmt = FORMATS[format_box.currentData()]
+            height_index=layout.findData('7.1.4')
+            layout.model().item(height_index).setEnabled(fmt.audio=='pcm_s24le')
+            if layout.currentData()=='7.1.4' and fmt.audio!='pcm_s24le':
+                layout.setCurrentIndex(layout.findData('7.1'))
+            prores = fmt.video == 'prores_ks'
+            lossy_audio = fmt.audio in ('aac', 'libopus', 'libmp3lame')
+            for control in (resolution, *dimensions, rate):
+                form.setRowVisible(control, bool(fmt.video))
+            form.setRowVisible(encoder, fmt.video in ('libx264', 'libx265'))
+            form.setRowVisible(profile, prores)
+            form.setRowVisible(quality, fmt.video in ('libvpx-vp9', 'libx264', 'libx265'))
+            quality.setMaximum(63 if fmt.video == 'libvpx-vp9' else 51)
+            form.setRowVisible(bitrate, lossy_audio)
+            form.setRowVisible(depth, not lossy_audio)
+            form.setRowVisible(compression, fmt.audio == 'flac')
+            for i in (2, 3):
+                layout.model().item(i).setEnabled(fmt.audio != 'libmp3lame')
+            if fmt.audio == 'libmp3lame' and layout.currentIndex() >= 2:
+                layout.setCurrentIndex(1)
+            sample_rate.model().item(1).setEnabled(not lossy_audio)
+            if lossy_audio:
+                sample_rate.setCurrentIndex(0)
+            max_bitrate = (320 if fmt.audio == 'libmp3lame' else
+                           256 if fmt.audio == 'libopus' and layout.currentData() == 'mono' else 512)
+            for i in range(bitrate.count()):
+                bitrate.model().item(i).setEnabled(bitrate.itemData(i) <= max_bitrate)
+            if bitrate.currentData() > max_bitrate:
+                bitrate.setCurrentIndex(bitrate.findData(max_bitrate))
+            update_encoders()
+        format_box.currentIndexChanged.connect(show_format)
+        layout.currentIndexChanged.connect(show_format)
+        show_format()
+        probe = QProcess(dialog)
+        def encoder_list_ready():
+            for line in bytes(probe.readAllStandardOutput()).decode(errors='replace').splitlines():
+                fields = line.split()
+                if len(fields) > 1 and fields[0].startswith('V'):
+                    codecs.add(fields[1])
+            update_encoders()
+            index = encoder.findData(saved.get('bake_encoder', 'software'))
+            if index >= 0:
+                encoder.setCurrentIndex(index)
+        probe.finished.connect(encoder_list_ready)
+        probe.start(ffmpeg_path(), ['-hide_banner', '-encoders'])
+        shots = (self.owner.grouped_sequence.project_shots() if self.owner.workspace_engine.startswith('minimax')
+                 else self.sequence_shots)
+        count = shot_layout(shots, self.options())[1]
+        if count:
+            first, last = bake_frame_range(saved, count)
+            form.addRow('Timeline frames', QLabel(f'{first + 1} – {last + 1}  ·  {(last-first+1)/FPS:.2f} s'))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText('Bake WebM')
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText('Export')
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if probe.state() != QProcess.ProcessState.NotRunning:
+            probe.kill()
+            probe.waitForFinished(1000)
+        if not accepted:
+            return
+        saved = self.owner.shot_sequence_settings
+        chosen = [field.value() // 2 * 2 for field in dimensions]
+        if chosen == [width, height]:
+            saved.pop('bake_size', None)
+        else:
+            saved['bake_size'] = chosen
+        saved.update(bake_format=format_box.currentData(), bake_fps=rate.currentData(),
+                     bake_audio_kbps=bitrate.currentData(), bake_prores_profile=profile.currentData(),
+                     bake_layout=layout.currentData(), bake_depth=depth.currentData(), bake_flac_level=compression.currentData(),
+                     bake_sample_rate=sample_rate.currentData(), bake_encoder=encoder.currentData())
+        if FORMATS[format_box.currentData()].video in ('libvpx-vp9', 'libx264', 'libx265'):
             self.crf.setValue(quality.value())
-            self.bake()
+        self.owner.mark_dirty()
+        self.bake()
 
     def bake(self):
         if self._baking:return
         try:paths,opts=self.snapshot()
         except ValueError as error:QMessageBox.information(self,'Shot Sequence',str(error));return
-        path=self.owner.next_export_path((self.owner.current_project_name or 'Shot Sequence')+'.webm')
-        self.owner.statusBar().showMessage('Baking shot sequence with source audio…')
-        self._baking=True;self.playback_panel.export.setEnabled(False)
+        if 'bake_size' in opts:
+            opts['width'], opts['height'] = opts['bake_size']
+        audio_panel = self.owner.audio_panel
+        audio_strips = copy.deepcopy(audio_panel.monitoring_clips()) if audio_panel.enabled.isChecked() else []
+        kind = opts.get('bake_format', 'webm')
+        path = self.owner.next_export_path(f"{self.owner.current_project_name or 'Shot Sequence'}.{FORMATS[kind].suffix}")
+        self.owner.statusBar().showMessage(f'Exporting {FORMATS[kind].suffix.upper()} with the timeline audio mix…')
+        self._baking=True;self.playback_panel.combined_export.setEnabled(False)
         progress=self.progress_channel(self.bake_progress,'Final bake',lambda:self._baking)
         def finish():
             self._baking=False;progress.deleteLater()
-            enabled=bool(self.sequence_shots)
-            self.playback_panel.export.setEnabled(enabled)
+            self.playback_panel.combined_export.setEnabled(True)
         def ready(_):
             self.bake_progress.setValue(100);self.bake_progress.setFormat('Final bake · saved · %p%')
             finish();self.bake_progress.hide();self.owner.record_export(path)
         def failed(message):
             self.bake_progress.setFormat('Final bake · failed · %p%')
             finish();self.bake_progress.hide();self.owner.export_failed(path,message)
-        self.owner.start_disk_job(render_shots,(paths,opts,str(path),False,None,progress.updated.emit),ready,failed,serialized=True)
+        self.owner.start_disk_job(render_shots,(paths,opts,str(path),False,None,progress.updated.emit,audio_strips),ready,failed,serialized=True)

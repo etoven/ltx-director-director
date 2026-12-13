@@ -29,6 +29,8 @@ class Segment:
     source_project_id: str = ""
     source_prompt_type: str = ""
     subtitle: str = ""
+    upscale_original_path: str = ""
+    upscale_factor: int = 0
 
     def __post_init__(self) -> None:
         self.id = self.id or str(uuid4())

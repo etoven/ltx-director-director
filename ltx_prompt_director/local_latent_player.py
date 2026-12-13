@@ -93,7 +93,7 @@ class LatentFramePlayer(QObject):
         self.times = [0]
         for index in range(count - 1):
             self.times.append(self.times[-1] + (1 if index % 5 == 0 else 4))
-        self.panel.duration_changed(self.duration)
+        if not getattr(self.panel,'_rendering',False):self.panel.duration_changed(self.duration)
         self.seek(position)
         self.set_playing(autoplay)
 
@@ -104,7 +104,7 @@ class LatentFramePlayer(QObject):
             self.timer.start()
         else:
             self.timer.stop()
-        self.panel.set_playing_controls(playing)
+        if not getattr(self.panel,'_rendering',False):self.panel.set_playing_controls(playing)
 
     def tick(self):
         self.position = int((time.monotonic() - self.origin) * 1000) % self.duration
@@ -141,5 +141,5 @@ class LatentFramePlayer(QObject):
         self.panel.fit_latent_image()
         if self.panel.fullscreen_window.isVisible():
             self.panel.fullscreen_window.show_still(image)
-        self.panel.position_changed(self.position)
+        if not getattr(self.panel,'_rendering',False):self.panel.position_changed(self.position)
         self.frame_presented.emit(image)

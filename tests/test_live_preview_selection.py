@@ -2,7 +2,7 @@ from pathlib import Path
 from unittest.mock import patch
 import av
 import numpy as np
-from PySide6.QtCore import QSettings, QPoint, Qt
+from PySide6.QtCore import QSettings
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from ltx_prompt_director.ui import MainWindow
@@ -12,7 +12,7 @@ from ltx_prompt_director.grouped_sequence import GroupedSequence
 APP=QApplication.instance() or QApplication([])
 
 
-def test_group_clicks_and_deselection_preserve_live_stream_and_terminal_restore(tmp_path):
+def test_passive_group_selection_preserves_live_stream_and_terminal_restore(tmp_path):
     settings=QSettings(str(tmp_path/'settings.ini'),QSettings.Format.IniFormat)
     with patch('ltx_prompt_director.ui.QSettings',return_value=settings),patch.object(MainWindow,'restore_startup_workspace'),patch.object(GroupedSequence,'changed'):
         w=MainWindow();w._close_saves_queued=True
@@ -39,7 +39,7 @@ def test_group_clicks_and_deselection_preserve_live_stream_and_terminal_restore(
             panel=w.project_preview_panel
             frames=[];panel.latent_player.frame_presented.connect(lambda image:frames.append(image.copy()))
             for outcome in ('Complete','Failed','Cancelled'):
-                w.render_queue.jobs.clear();w.render_queue.active=None
+                w.render_queue.jobs.clear()
                 w.minimax_prompt_text='Production prose.'
                 with patch('ltx_prompt_director.ui.load_profile',return_value=profile),patch('ltx_prompt_director.ui.validate_profile'):
                     w.generate_local_video()
@@ -55,10 +55,10 @@ def test_group_clicks_and_deselection_preserve_live_stream_and_terminal_restore(
                 mapping=panel.latent_player.data;generation=panel._source_generation
                 panel.latent_player.seek(100);before=len(frames);origin=panel.latent_player.origin
                 for row in (1,0,1):
-                    rect=w.timeline.visualItemRect(w.timeline.item(row))
-                    QTest.mouseClick(w.timeline.viewport(),Qt.MouseButton.LeftButton,pos=rect.center())
+                    # Passive selection and refreshes leave the sampler in the player.
+                    # An explicit timeline click now selects full-sequence playback.
+                    w.timeline.setCurrentRow(row)
                     w.timeline.clearSelection();w.timeline.setCurrentRow(-1)
-                    QTest.mouseClick(w.timeline.viewport(),Qt.MouseButton.LeftButton,pos=QPoint(w.timeline.viewport().width()-4,w.timeline.viewport().height()-4))
                     w.update_project_preview()
                     QTest.qWait(90)
                     assert panel.latent_player.data is mapping and not mapping.closed
@@ -67,7 +67,7 @@ def test_group_clicks_and_deselection_preserve_live_stream_and_terminal_restore(
                     assert panel.latent_player.playing and panel.latent_player.timer.isActive()
                     assert job is w.render_queue.active and not job.cancel.is_set()
                 assert len(frames)>before+2 and panel.latent_player.origin==origin
-                assert all(control.isHidden() for control in (panel.play,panel.seek,panel.fullscreen))
+                assert panel.seek.isHidden() and panel.fullscreen.isHidden()
                 assert [segment.prompt for segment in w.segments]==original
                 # Terminal callbacks must release the guard; passive group display works again.
                 w.render_queue.set_paused(True)

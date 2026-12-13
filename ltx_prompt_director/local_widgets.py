@@ -2,10 +2,11 @@
 from __future__ import annotations
 from .file_dialogs import choose_document_open, choose_directory
 import copy
+import json
 from pathlib import Path
 import sys
 import threading
-from PySide6.QtCore import Qt, Signal, QEvent
+from PySide6.QtCore import Qt, Signal, QEvent, QSignalBlocker
 from PySide6.QtGui import QPixmap, QValidator
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
     QLineEdit, QComboBox, QPushButton, QCheckBox, QSpinBox, QTabWidget,
@@ -53,10 +54,13 @@ def progress_text(event):
 
 
 class ProgressPill(QLabel):
-    def __init__(self, parent, bottom_margin=10, anchor=None):
+    def __init__(self, parent, bottom_margin=10, anchor=None, *, top_left=False):
         super().__init__(parent)
         self.bottom_margin = bottom_margin; self.anchor = anchor
+        self.top_left = top_left
         parent.installEventFilter(self)
+        if isinstance(anchor, QWidget):
+            anchor.installEventFilter(self)
         self.setStyleSheet('background:rgba(12,28,40,230);color:#d5f9f0;border:1px solid #497f8a;'
                            'border-radius:10px;padding:4px 9px;font-size:11px')
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -64,6 +68,10 @@ class ProgressPill(QLabel):
 
     def reposition(self):
         target = self.anchor() if callable(self.anchor) else self.anchor
+        if self.top_left:
+            corner = target.mapTo(self.parent(), target.rect().topLeft()) if target else self.parent().rect().topLeft()
+            self.move(corner.x() + 10, corner.y() + 10)
+            return
         corner = target.mapTo(self.parent(), target.rect().bottomRight()) if target else self.parent().rect().bottomRight()
         self.move(max(4, corner.x() - self.width() - 9),
                   max(4, corner.y() - self.height() - self.bottom_margin + 1))
@@ -73,7 +81,7 @@ class ProgressPill(QLabel):
         self.show(); self.raise_()
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.Resize: self.reposition()
+        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show): self.reposition()
         return super().eventFilter(watched, event)
 
 
@@ -194,6 +202,7 @@ class LocalModelsPanel(QWidget):
             ('Images · Flux', [('image_model', 'Flux Klein checkpoint'), ('image_encoder', 'Qwen text encoder'),
                 ('image_vae', 'Flux 2 VAE'), ('image_assets', 'Image configuration folder')]),
             ('Writing · local', [('llm_model', 'Complete instruction-model folder')]),
+            ('Image upscaler', [('upscale_model', 'Real-ESRGAN general-x4v3 checkpoint')]),
         ]
         for title, fields in sections:
             page = QWidget(); form = QFormLayout(page); self.tabs.addTab(page, title)
@@ -203,6 +212,19 @@ class LocalModelsPanel(QWidget):
                 browse = QPushButton('…'); browse.setFixedWidth(30)
                 browse.clicked.connect(lambda _, k=key: self.browse(k)); row.addWidget(browse)
                 form.addRow(label, row)
+        self.fields['upscale_model'].setPlaceholderText('Automatic: use/download the standard Real-ESRGAN model')
+        upscaler_form = self.tabs.widget(4).layout()
+        upscaler_note = QLabel('Real-ESRGAN general-x4v3 · SRVGG compact / 32 layers · FP32. Native 4×; 2× uses a high-quality reduction. Uses the Engine device and the render queue.')
+        upscaler_note.setWordWrap(True);upscaler_form.addRow(upscaler_note)
+        self.upscale_tile = QSpinBox();self.upscale_tile.setRange(64,512);self.upscale_tile.setSingleStep(64)
+        self.upscale_tile.setValue(int(self.profile.get('upscale_tile',256)))
+        upscaler_form.addRow('Tile size · input pixels',self.upscale_tile)
+        upscaler_buttons = QHBoxLayout()
+        upscale_download = QPushButton('Download model');upscale_check = QPushButton('Check upscaler')
+        upscale_download.clicked.connect(lambda:self.upscale_setup('download'))
+        upscale_check.clicked.connect(lambda:self.upscale_setup('upscale_probe'))
+        upscaler_buttons.addWidget(upscale_download);upscaler_buttons.addWidget(upscale_check)
+        upscaler_form.addRow(upscaler_buttons)
         engine_form = self.tabs.widget(0).layout()
         self.device = QComboBox(); self.device.addItem('NVIDIA GPU', 'cuda'); self.device.addItem('CPU · images / writing · slower', 'cpu')
         self.device.setCurrentIndex(max(0, self.device.findData(self.profile.get('device', 'cuda'))))
@@ -212,11 +234,15 @@ class LocalModelsPanel(QWidget):
         self.steps = QSpinBox(); self.steps.setRange(4, 100); self.steps.setValue(int(self.profile.get('steps', 30)))
         engine_form.addRow('Default image sampling steps', self.steps)
         self.every = QSpinBox(); self.every.setRange(1, 50); self.every.setValue(int(self.profile.get('preview_every', 5)))
-        engine_form.addRow('Image preview every N steps', self.every)
         self.variant = QComboBox(); self.variant.addItem('Klein Base 4B · FP8 · lower memory', '4b')
         self.variant.addItem('Klein Base 9B · FP8 · more detail, more memory', '9b')
         self.variant.setCurrentIndex(max(0, self.variant.findData(self.profile.get('image_variant', '4b'))))
         self.tabs.widget(2).layout().insertRow(0, 'Image model size', self.variant)
+        self.image_preview_vae=QCheckBox('Decode image previews with VAE (slower)')
+        self.image_preview_vae.setChecked(self.profile.get('image_preview_vae',False) is True)
+        self.image_preview_vae.setToolTip('Off: project the existing clean latent estimate to approximate RGB without VAE decoding. On: periodically decode the estimate through the VAE. The final saved image is always decoded.')
+        self.tabs.widget(2).layout().insertRow(1, '', self.image_preview_vae)
+        self.tabs.widget(2).layout().insertRow(2, 'Image preview every N steps', self.every)
         self.writer_repo = QComboBox(); self.writer_repo.setEditable(True)
         self.writer_repo.addItems(['Qwen/Qwen3-1.7B', 'Qwen/Qwen3-4B-Instruct-2507', 'Qwen/Qwen3-8B', 'Qwen/Qwen3-14B'])
         self.writer_repo.setCurrentText(self.profile.get('writer_repo', 'Qwen/Qwen3-4B-Instruct-2507'))
@@ -242,10 +268,19 @@ class LocalModelsPanel(QWidget):
         self.video_height = QSpinBox(); self.video_height.setRange(256, 2048); self.video_height.setSingleStep(32); self.video_height.setValue(int(self.profile.get('video_height', 544)))
         canvas = QHBoxLayout(); canvas.addWidget(self.video_width); canvas.addWidget(QLabel('×')); canvas.addWidget(self.video_height)
         self.tabs.widget(1).layout().insertRow(4, 'Maximum resolution', canvas)
-        self.video_duration = QDoubleSpinBox(); self.video_duration.setRange(0.01, 15); self.video_duration.setValue(float(self.profile.get('video_duration', 15)))
+        self.video_duration = QDoubleSpinBox(); self.video_duration.setRange(0.01, float("inf")); self.video_duration.setValue(float(self.profile.get('video_duration', 15)))
+        self.video_duration.setDecimals(6);self.video_duration.setKeyboardTracking(False)
         self.video_duration.setSuffix(' seconds')
-        self.video_duration.setToolTip('Maximum requested duration per MiniMax group, before native frame alignment.')
-        self.tabs.widget(1).layout().insertRow(5, 'Maximum group duration', self.video_duration)
+        self.video_duration.setToolTip('Maximum MiniMax group length; seconds and frames snap together to the nearest native 17n+5 frame boundary.')
+        self.video_duration.setMaximum(2147483635/24)
+        self.video_duration_frames=QSpinBox();self.video_duration_frames.setRange(5,2147483635)
+        self.video_duration_frames.setSingleStep(17);self.video_duration.setSingleStep(17/24)
+        self.video_duration_frames.setSuffix(' frames');self.video_duration_frames.setKeyboardTracking(False)
+        duration_row=QHBoxLayout();duration_row.addWidget(self.video_duration);duration_row.addWidget(self.video_duration_frames)
+        self.tabs.widget(1).layout().insertRow(5, 'Maximum group duration', duration_row)
+        self.video_duration.valueChanged.connect(lambda _:self.sync_duration_limit(False))
+        self.video_duration_frames.valueChanged.connect(lambda _:self.sync_duration_limit(True))
+        self.sync_duration_limit(False)
         self.video_preview_mode = QComboBox()
         self.video_preview_mode.addItem('Live latent estimate · no VAE decode', 'noisy')
         self.video_preview_mode.addItem('Denoised estimate · periodic VAE decode', 'denoised')
@@ -269,7 +304,7 @@ class LocalModelsPanel(QWidget):
         row.addWidget(self.scan_button); row.addWidget(self.prepare); row.addWidget(self.check); layout.addLayout(row)
         row = QHBoxLayout()
         self.task = QComboBox()
-        for label, key in [('Image models', 'image'), ('Video models', 'video'), ('Writing model', 'text')]: self.task.addItem(label, key)
+        for label, key in [('Image models', 'image'), ('Video models', 'video'), ('Writing model', 'text'), ('Image upscaler', 'upscale')]: self.task.addItem(label, key)
         row.addWidget(self.task)
         self.assets = QPushButton('Get configuration files'); self.assets.clicked.connect(lambda: self.setup('assets'))
         self.download = QPushButton('Download model set…'); self.download.clicked.connect(self.confirm_download)
@@ -285,17 +320,41 @@ class LocalModelsPanel(QWidget):
             '<a href="https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4b-fp8">Flux 4B</a> · '
             '<a href="https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9b-fp8">Flux 9B</a> · '
             '<a href="https://huggingface.co/settings/tokens">Hugging Face tokens</a>')
+        self.video_sage_attention=QCheckBox('Allow SageAttention')
+        self.video_sage_attention.setChecked(bool(self.profile.get('video_sage_attention',True)))
+        self.video_attention_mode=QComboBox()
+        for label,mode in (('Automatic','auto'),('PyTorch SDPA','torch'),('SageAttention','sage_attention'),
+                           ('Flash Attention 2','flash_attention_2'),('Flash Attention 3','flash_attention_3'),
+                           ('Flash Attention 4','flash_attention_4'),('xFormers','xformers')):
+            self.video_attention_mode.addItem(label,mode)
+        self.video_attention_mode.setCurrentIndex(max(0,self.video_attention_mode.findData(self.profile.get('video_attention_mode','auto'))))
+        self.video_attention_mode.setToolTip('Video attention backend on the actual render host. Automatic selects an installed backend; explicit unavailable modes report an error before loading the model.')
+        self.video_sage_attention.toggled.connect(lambda enabled:self.video_attention_mode.setCurrentIndex(0)
+            if not enabled and self.video_attention_mode.currentData()=='sage_attention' else None)
+        self.video_attention_mode.currentIndexChanged.connect(lambda _:self.video_sage_attention.setChecked(True)
+            if self.video_attention_mode.currentData()=='sage_attention' else None)
+        attention_row=QHBoxLayout();attention_row.setContentsMargins(0,0,0,0);attention_row.setSpacing(10)
+        attention_row.addWidget(self.video_attention_mode,1);attention_row.addWidget(self.video_sage_attention)
+        self.tabs.widget(1).layout().addRow('Attention',attention_row)
         self.links.setText(self.links.text().replace('<a ', '<a style="color:#80dfd2" '))
         self.links.setOpenExternalLinks(True); self.links.setWordWrap(True); layout.addWidget(self.links)
         layout.addStretch()
 
+    def sync_duration_limit(self,frames):
+        from .local_generation import align_h3_frames,align_h3_count
+        count=align_h3_count(self.video_duration_frames.value()) if frames else align_h3_frames(self.video_duration.value())
+        with QSignalBlocker(self.video_duration),QSignalBlocker(self.video_duration_frames):
+            self.video_duration.setValue(count/24)
+            self.video_duration_frames.setValue(count)
+
     def value(self):
         return {**self.profile, **{k + '_loras': v.value() for k, v in self.loras.items()}, **{k: v.text().strip() for k, v in self.fields.items()},
-                'device': self.device.currentData(), 'offload': self.offload.isChecked(),
-                'steps': self.steps.value(), 'preview_every': self.every.value(), 'image_variant': self.variant.currentData(),
+                'upscale_tile':self.upscale_tile.value(), 'device': self.device.currentData(), 'offload': self.offload.isChecked(),
+                'steps': self.steps.value(), 'preview_every': self.every.value(), 'image_preview_vae':self.image_preview_vae.isChecked(), 'image_variant': self.variant.currentData(),
                 'video_preview_mode': self.video_preview_mode.currentData(), 'video_preview_every': self.video_preview_every.value(),
+                'video_attention_mode':self.video_attention_mode.currentData(), 'video_sage_attention':self.video_sage_attention.isChecked(),
                 'video_steps': self.video_steps.value(), 'video_sampler': self.video_sampler.currentData(),
-                'video_width': self.video_width.value(), 'video_height': self.video_height.value(), 'video_duration': self.video_duration.value(),
+                'video_width': self.video_width.value(), 'video_height': self.video_height.value(), 'video_duration': self.video_duration.value(), 'video_max_frames':self.video_duration_frames.value(),
                 'video_variant': self.video_variant.currentData(), 'video_seed': -1 if self.video_random_seed.isChecked() else self.video_seed.value(), 'writer_repo': self.writer_repo.currentText().strip()}
 
     def browse(self, key):
@@ -331,8 +390,12 @@ class LocalModelsPanel(QWidget):
             self.scan_button.setEnabled(True); self.status.setText(message)
         self.owner.start_disk_job(scan_models, (self.fields['models_root'].text(),), ready, failed)
 
+    def upscale_setup(self,kind):
+        self.task.setCurrentIndex(self.task.findData('upscale'));self.setup(kind)
+
     def confirm_download(self):
         task = self.task.currentData()
+        if task == 'upscale':self.setup('download');return
         estimate = {'video': 'about 40 GB for the pruned checkpoint, NVFP4/AWQ encoder and VAEs',
                     'image': 'roughly 13–20 GB, depending on the selected model', 'text': 'the selected writing model and its tokenizer files; the download can be several GB'}[task]
         answer = QMessageBox.question(self, 'Download local model set',
@@ -360,11 +423,14 @@ class LocalModelsPanel(QWidget):
             for key, path in value.get('profile_changes', {}).items():
                 if key in self.fields and self.fields[key].text() == fields_before[key]: self.fields[key].setText(path)
             expected = (value.get('profile_changes', {}).get('python', identity[0]), profile['device'])
-            if kind in ('install', 'probe') and expected == self.runtime_identity(): self.verified_engine = expected
+            if (kind in ('install', 'probe') and expected == self.runtime_identity()
+                    and profile.get('video_sage_attention',True)==self.video_sage_attention.isChecked()):
+                self.verified_engine = expected;self.remember_verification(expected,True)
             self.status.setText(value.get('message', 'Ready.')); finish()
         def fail(message):
             if not current(): return
-            if kind in ('install', 'probe'): self.verified_engine = None
+            if kind in ('install', 'probe'):
+                self.verified_engine = None;self.remember_verification(identity,False)
             self.status.setText(str(message)); self.log.receive_event({'kind': 'error', 'message': str(message)}); finish()
         def finish():
             self.busy = False; self.stop.hide()
@@ -374,7 +440,27 @@ class LocalModelsPanel(QWidget):
                    'video_variant': self.video_variant.currentData(), 'hf_token': self.hf_token.text().strip()}
         self.owner.start_disk_job(run_request, (request, None, self.cancel), ready, fail, progress=event)
 
-    def runtime_identity(self): return self.fields['python'].text().strip(), self.device.currentData()
+    def verification_stamp(self,identity):
+        try:
+            stat=Path(identity[0]).stat();return [stat.st_size,stat.st_mtime_ns,'sage-dependency-v1',self.video_sage_attention.isChecked() if identity[1]=='cuda' else False]
+        except OSError:return None
+
+    def cached_verification(self):
+        identity=self.runtime_identity()
+        try:records=json.loads(self.owner.settings.value('local_engine_verifications','[]'))
+        except (ValueError,TypeError):return None
+        return identity if isinstance(records,list) and any(isinstance(record,dict) and record.get('identity')==list(identity) and record.get('stamp')==self.verification_stamp(identity) for record in records) else None
+
+    def remember_verification(self,identity,success):
+        try:records=json.loads(self.owner.settings.value('local_engine_verifications','[]'))
+        except (ValueError,TypeError):records=[]
+        records=[record for record in records if isinstance(record,dict) and record.get('identity')!=list(identity)] if isinstance(records,list) else []
+        if success:records.append(dict(identity=list(identity),stamp=self.verification_stamp(identity)))
+        self.owner.settings.setValue('local_engine_verifications',json.dumps(records[-24:]));self.owner.settings.sync()
+
+    def runtime_identity(self):
+        python=self.fields['python'].text().strip()
+        return (str(Path(python).expanduser().absolute()) if python else ''),self.device.currentData()
 
     def dispose(self):
         self.disposed = True; self.serial += 1; self.cancel.set()
@@ -389,7 +475,7 @@ class ImageGenerationPanel(QWidget):
         self.image.setAlignment(Qt.AlignmentFlag.AlignCenter); self.image.setMinimumSize(240, 180)
         self.image.setWordWrap(True); layout.addWidget(self.image, 1)
         self.pill = ProgressPill(self.image)
-        self.caption = QLabel('Draft previews show the current clean-image estimate.'); self.caption.setWordWrap(True); layout.addWidget(self.caption)
+        self.caption = QLabel('Sampling previews follow Settings → Local models → Images.'); self.caption.setWordWrap(True); layout.addWidget(self.caption)
         self.cancel = QPushButton('Cancel image generation'); self.cancel.clicked.connect(self.cancel_requested)
         self.cancel.setEnabled(False)
         layout.addWidget(self.cancel)
@@ -406,7 +492,7 @@ class ImageGenerationPanel(QWidget):
         self.log.receive_event(event)
         if event.get('kind') == 'preview' and event.get('media') == 'image':
             self.pixmap = QPixmap(event['path']); self.fit()
-            self.caption.setText('Local image · clean draft estimate')
+            self.caption.setText('Local image · VAE-decoded estimate' if event.get('vae_decoded') else 'Local image · latent preview')
         elif event.get('kind') == 'progress':
             self.pill.update_event(event); self.cancel.setEnabled(True)
             self.caption.setText(event.get('message', 'Rendering image…'))

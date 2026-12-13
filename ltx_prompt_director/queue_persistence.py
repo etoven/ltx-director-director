@@ -3,6 +3,7 @@ import copy
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -12,8 +13,8 @@ from .render_queue import RenderJob
 
 _SECRET={'api_key','hf_token','access_token','refresh_token','authorization','token','key','session_keys'}
 _FIELDS=('id','title','project_id','source','model','kind','details','workspace_key','generation_number',
-         'render_group','group_id','group_title','dependencies','output_path','intermediate','state','percent',
-         'message','error','mode','eta_seconds','elapsed_seconds','reused','force_render','portable','remote_target')
+         'render_group','queue_run_id','group_id','group_title','status_tag','dependencies','output_path','intermediate','state','percent',
+         'message','error','mode','eta_seconds','elapsed_seconds','reused','force_render','return_to_pending','portable','remote_target')
 
 
 def clean(value):
@@ -140,12 +141,32 @@ class QueueStore(QObject):
                     data['workspace_key']=tuple(data.get('workspace_key',()))
                     data['dependencies']=tuple(data.get('dependencies',()))
                     job=RenderJob(**data)
+                    if job.kind == 'Video' and job.generation_number and 'display_group' not in job.portable:
+                        # Earlier releases appended the display ordinal to generated titles.
+                        suffix = rf' · Generation {job.generation_number}(?: · Group (\d+))?$'
+                        match = re.search(suffix, job.title)
+                        if match:
+                            job.title = job.title[:match.start()]
+                            if match[1]:
+                                job.portable['display_group'] = int(match[1])
+                        if re.fullmatch(r'Block \d+ · [\d.]+ s', job.title) and job.group_title:
+                            job.title = re.sub(r' · Generation \d+ · Extensions$', '', job.group_title)
+                        if job.group_title:
+                            job.group_title = re.sub(r' · (?:Generation \d+ · Extensions|Group renders|Missing group videos)$', '', job.group_title)
                 except (TypeError,ValueError,KeyError) as error:
                     # Keep unreadable records in future snapshots, without
                     # withholding all the readable jobs from the queue.
                     self.unrestored_rows.append(copy.deepcopy(row))
                     logging.getLogger(__name__).error('Unreadable saved queue entry %s: %s',row.get('id','unknown'),error)
                     continue
+                if job.return_to_pending and job.state == 'Cancelling':
+                    job.state = 'Waiting'
+                    job.return_to_pending = False
+                    if job.source == 'network' and job.portable:
+                        from uuid import uuid4
+                        job.portable['remote_request_id'] = uuid4().hex
+                        job.portable.pop('remote_resume_only', None)
+                        job.portable.pop('remote_attempted', None)
                 if job.state in {'Waiting','Rendering'}:
                     job.state='Waiting';job.percent=None;job.eta_seconds=None;job.message='Restored · pending'
                     if not job.portable:
@@ -161,6 +182,12 @@ class QueueStore(QObject):
                 restored.append(job)
                 request_id=job.portable.get('remote_request_id')
                 if request_id in receipts:self.remote_pending[job.id]=receipts[request_id]
+            # Older snapshots have no run ID. Join their outstanding jobs by media kind.
+            runs = {}
+            for job in restored:
+                if job.state == 'Waiting':
+                    job.queue_run_id = job.queue_run_id or runs.get(job.kind) or job.id
+                    runs[job.kind] = job.queue_run_id
             self.queue.jobs[:0]=restored
             self.queue._removed_states.update(value.get('removedStates',{}))
             self.queue._removed_outputs.update(value.get('removedOutputs',{}))
@@ -182,7 +209,8 @@ class QueueStore(QObject):
         from .remote_jobs import FEATURE
         for ident,receipt in list(self.remote_pending.items()):
             job=next((item for item in self.queue.jobs if item.id==ident),None)
-            if job is None or job.state=='Complete':self.remote_pending.pop(ident,None);continue
+            if job is None or job.state=='Complete' or receipt.get('request_id') != job.portable.get('remote_request_id'):
+                self.remote_pending.pop(ident,None);continue
             if receipt.get('status')=='downloaded':
                 result=receipt.get('result',{})
                 paths=[result['path']] if result.get('path') else [path for path in result.values() if isinstance(path,str)]
@@ -190,12 +218,16 @@ class QueueStore(QObject):
                     self.remote_pending.pop(ident,None);job.state='Complete';job.percent=100;job.output_path=paths[0]
                     if job.finished:job.finished(result)
                     self.queue.changed.emit();continue
-            if self.queue.active is not None or ident in self.remote_probing:continue
+            if self.queue.destination_busy(job) or ident in self.remote_probing:continue
             # The host must confirm ownership of the request GUID. Names can
             # change or collide; old discovery records may lack feature data.
             peers=copy.deepcopy(list(self.owner.network_render.peers.values()))
-            if not peers:continue
             saved=receipt.get('target',{})
+            endpoint=copy.deepcopy(job.remote_target or saved)
+            if endpoint.get('url'):
+                if endpoint.get('manual_endpoint'):peers=[endpoint]
+                else:peers.insert(0,endpoint)
+            if not peers:continue
             peers.sort(key=lambda peer:(peer.get('id')!=saved.get('id'),peer.get('url')!=saved.get('url'),peer.get('name')!=saved.get('name')))
             self.remote_probing.add(ident)
             def probe(ident=ident,peers=peers,receipt=receipt):
@@ -219,15 +251,19 @@ class QueueStore(QObject):
         if self.frozen or not found:return
         job=next((item for item in self.queue.jobs if item.id==ident),None)
         receipt=self.remote_pending.get(ident)
-        if job is None or receipt is None:return
+        if job is None or receipt is None or receipt.get('request_id') != job.portable.get('remote_request_id'):return
         if cancelled:
             from .remote_jobs import save_receipt
             receipt['status']='cancelled'
             self.owner.start_disk_job(save_receipt,(receipt['request_id'],receipt),lambda result:None,lambda error:None,serialized=True)
             self.remote_pending.pop(ident,None);self.queue.cancel_job(ident);self.queue.changed.emit();return
-        if self.queue.active is not None:return
+        if self.queue.is_running(job):
+            return
+        job.remote_target = target
+        if self.queue.destination_busy(job):
+            return
         self.remote_pending.pop(ident,None)
-        job.remote_target=target;job.portable['remote_resume_only']=True
+        job.portable['remote_resume_only']=True
         job.cancel=threading.Event();job.detach=threading.Event();job.state='Waiting';job.message='Reconnecting to host render…'
         self.bind(job)
         # Attach to existing host work while leaving never-submitted jobs paused.
@@ -247,7 +283,7 @@ class QueueStore(QObject):
             tool=ArtworkTool(provider,spec['model'],key,{**profile,**spec.get('config',{})})
         def started():
             if job.source=='network':
-                peers=[peer for peer in owner.network_render.peers.values() if peer.get('id')==job.remote_target.get('id')]
+                peers=[job.remote_target] if job.remote_target.get('manual_endpoint') else [peer for peer in owner.network_render.peers.values() if peer.get('id')==job.remote_target.get('id')]
                 if not peers:peers=[peer for peer in owner.network_render.peers.values() if peer.get('url')==job.remote_target.get('url')]
                 if not peers and job.remote_target.get('token'):peers=[job.remote_target]
                 if not peers:peers=[peer for peer in owner.network_render.peers.values() if peer['name']==job.remote_target.get('name')]
@@ -257,18 +293,21 @@ class QueueStore(QObject):
                 if job.kind=='Video':
                     owner.project_preview_panel._generation_autoplay=True
                     owner.local_video_log.clear();owner.project_preview_dock.show()
-                    owner.timeline_preview.cancel();owner.grouped_sequence.timeline_active=False
+                    if not owner._preview_is_pinned():
+                        owner.timeline_preview.cancel();owner.grouped_sequence.timeline_active=False
                 elif job.kind=='Image':
-                    owner.image_generation_panel.begin();owner.image_generation_dock.show()
+                    from .image_upscale_ui import image_started
+                    image_started(owner,job.project_id)
         def progress(event):
             if job.kind == 'Video' and event.get('kind') == 'preview':
                 job.preview_event = dict(event)
-            if job.kind=='Video' and str(owner.current_project_id or '')==job.project_id:
+            if job.kind=='Video' and str(owner.current_project_id or '')==job.project_id and owner.accepts_video_preview(job):
                 owner.local_video_log.receive_event(event)
                 if event.get('kind')=='preview':owner.show_video_render_preview(event)
                 elif event.get('kind')=='progress':owner.local_video_pill.update_event(event)
             elif job.kind=='Image' and str(owner.current_project_id or '')==job.project_id:
-                owner.image_generation_panel.receive_event(event)
+                from .image_upscale_ui import image_event
+                image_event(owner,job.project_id,event)
         def ready(result):
             if spec['type']=='video':
                 workspace=(owner.workspace_revision,job.project_id,spec.get('workspace_type',owner.project_type))
@@ -279,8 +318,11 @@ class QueueStore(QObject):
                     return
                 owner.attach_group_video(result['path'], group, workspace, revision,
                                          imported_shots=result.get('_project_shots'))
-                if current_project:
+                if current_project and not owner._preview_is_pinned():
                     owner.project_preview_panel.set_project(job.title,result['path'],preserve_frame=True)
+            elif spec['type'] in ('upscale','image_edit') and result:
+                from .image_upscale_ui import image_ready
+                image_ready(owner,spec,result,job.project_id)
             elif result:
                 # A restored artwork result remains accessible on its queue tile;
                 # apply it only to an unchanged target in the originating project.
@@ -296,9 +338,17 @@ class QueueStore(QObject):
                         if owner.current_project_id==job.project_id:owner.refresh_timeline();owner.mark_dirty()
                         else:owner.project_sessions[job.project_id]['dirty']=True
         def stopped():
+            if job.kind=='Image' and job.state=='Cancelled':
+                from .image_upscale_ui import image_event
+                image_event(owner,job.project_id,dict(kind='error',message='Image generation cancelled.'))
             if job.kind=='Video' and str(owner.current_project_id or '')==job.project_id:
-                owner.project_preview_panel.set_rendering(False);owner.grouped_sequence.show_group()
+                owner.update_render_controls()
+                if not owner._preview_is_pinned() and not owner.project_preview_panel._rendering:
+                    owner.grouped_sequence.show_group()
         def failed(error):
+            if job.kind=='Image':
+                from .image_upscale_ui import image_event
+                image_event(owner,job.project_id,dict(kind='error',message=str(error)))
             owner.statusBar().showMessage(str(error),12000);stopped()
         def factory(cancel,mapping):
             def operation():
@@ -307,7 +357,14 @@ class QueueStore(QObject):
                     # reconnect; local media/checkpoints need not still exist.
                     from .network_render import run_remote_request
                     from .local_generation import LOCAL_PROGRESS
-                    return run_remote_request({},job.remote_target,LOCAL_PROGRESS.get(),cancel,86400)
+                    result=run_remote_request({},job.remote_target,LOCAL_PROGRESS.get(),cancel,86400)
+                    if spec['type'] in ('upscale','image_edit'):
+                        from .image_upscale import run_upscale,run_image_edit
+                        return (run_upscale if spec['type']=='upscale' else run_image_edit)(spec,profile,completed=result)
+                    return result
+                if spec['type'] in ('upscale','image_edit'):
+                    from .image_upscale import run_upscale,run_image_edit
+                    return (run_upscale if spec['type']=='upscale' else run_image_edit)(spec,profile)
                 if spec['type']=='artwork':
                     from .artwork_tools import render_artwork
                     return render_artwork([copy.deepcopy(spec['record'])],tool)

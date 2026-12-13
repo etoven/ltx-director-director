@@ -19,7 +19,7 @@ REMOTE_DETACH=ContextVar('director_remote_detach',default=None)
 SERVICE='_promptdirector._tcp.local.'
 CHUNK=256*1024
 MAX_FILE=4*1024**3
-MEDIA={'.png','.jpg','.jpeg','.webp','.mp4','.mov','.mkv','.webm','.wav','.mp3','.flac','.ogg','.rgb'}
+MEDIA={'.png','.jpg','.jpeg','.webp','.mp4','.mov','.mkv','.webm','.wav','.mp3','.flac','.ogg','.opus','.m4a','.rgb'}
 VIDEO_ARTIFACTS={'.safetensors','.zip'}
 
 
@@ -35,7 +35,7 @@ def receive_json(connection,timeout=None):
 
 
 def map_files(value,files,root=None,*,artifacts=False):
-    if isinstance(value,dict):return {k:v if k in {'prompt','text','message','name','details'} else map_files(v,files,root,artifacts=artifacts) for k,v in value.items() if k not in {'hf_token','api_key','access_token','worker_job_id','job_dir'}}
+    if isinstance(value,dict):return {k:v if k in {'prompt','text','message','name','details','lyrics','language','schema','images'} else map_files(v,files,root,artifacts=artifacts) for k,v in value.items() if k not in {'hf_token','api_key','access_token','worker_job_id','job_dir'}}
     if isinstance(value,list):return [map_files(v,files,root,artifacts=artifacts) for v in value]
     if root is not None and isinstance(value,str) and value.startswith(('data:image/','data:video/','data:audio/')):
         import mimetypes
@@ -93,7 +93,7 @@ def receive_file(connection,header,root,cancel=None,*,artifacts=False):
 def public_profile(profile):
     # Advertise only the model fields needed by the destination selector.
     fields={'video_model','video_encoder','video_vae','audio_vae','video_assets','video_variant',
-            'image_model','image_encoder','image_vae','image_assets','image_variant','video_width','video_height','video_duration','gpu_vram_gib'}
+            'upscale_model','upscale_tile','image_model','image_encoder','image_vae','image_assets','image_variant','video_width','video_height','video_duration','video_max_frames','gpu_vram_gib','audio_models','llm_model'}
     return {key:value for key,value in profile.items() if key in fields}
 
 
@@ -114,11 +114,12 @@ def _run_legacy_request(request,target,on_event,cancel,timeout):
     files={};payload=map_files({key:value for key,value in request.items() if key!='profile'},files,root)
     profile=request.get('profile',{})
     # Never send local model paths, adapters, credentials or arbitrary execution config.
-    controls={key:value for key,value in profile.items() if key in {'video_steps','video_seed','video_sampler','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every'}}
+    controls={key:value for key,value in profile.items() if key in {'video_steps','video_seed','video_sampler','video_attention_mode','video_sage_attention','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every','image_preview_vae','upscale_tile'}}
     payload['controls']=controls;payload['mode']=profile.get('video_variant','')
     start=time.monotonic()
     with connect(target['url'],open_timeout=8,close_timeout=2,max_size=CHUNK*2,proxy=None) as connection:
         json_message(connection,dict(type='render',token=target['token'],request=payload,files=len(files)))
+        if files and on_event:on_event(dict(kind='progress',message='Sending inputs to host…'))
         for key,path in files.items():send_file(connection,key,path,cancel)
         incoming={}
         try:
@@ -157,9 +158,29 @@ def cancel_remote(target,request_id):
 
 def probe_remote(target,request_id):
     from websockets.sync.client import connect
+    if target.get('manual_endpoint') or not target.get('token'):
+        target.update(resolve_saved_target(target))
     with connect(target['url'],open_timeout=3,close_timeout=1,proxy=None) as connection:
         json_message(connection,dict(type='resume',token=target['token'],request_id=request_id,probe=True))
         return receive_json(connection,3).get('type')=='accepted'
+
+
+def resolve_saved_target(target):
+    """Refresh a session at the job's saved endpoint, without multicast."""
+    from websockets.sync.client import connect
+    with connect(target['url'],open_timeout=3,close_timeout=1,proxy=None) as connection:
+        json_message(connection,dict(type='discover'))
+        hello=receive_json(connection,3)
+    if hello.get('protocol')!=1 or not hello.get('token') or not hello.get('id'):
+        raise ValueError('This address is not a compatible Director render host.')
+    result={**target,'id':hello['id']+'.'+SERVICE,'name':target.get('name') or hello['name'],
+            'token':hello['token']}
+    result.pop('offline',None)
+    with connect(result['url'],open_timeout=3,close_timeout=1,proxy=None) as connection:
+        json_message(connection,dict(type='describe',token=result['token']))
+        description=receive_json(connection,5)
+    result.update(profile=description['profile'],features=description.get('features',[]))
+    return result
 
 
 def run_remote_request(request,target,on_event,cancel,timeout):
@@ -167,7 +188,13 @@ def run_remote_request(request,target,on_event,cancel,timeout):
     from websockets.exceptions import ConnectionClosed,InvalidHandshake
     from .local_generation import data_root
     from .remote_jobs import FEATURE,read_receipt,save_receipt
+    if on_event:
+        on_event(dict(kind='progress', message='Connecting to host…'))
     target=dict(target);record=REMOTE_JOB_RECORD.get()
+    if target.get('manual_endpoint') or not target.get('token'):
+        target=resolve_saved_target(target)
+    if target.get('offline'):
+        raise ConnectionError(f"Render host {target['name']} is offline.")
     directory = request.get('job_dir')
     if record and record.get('portable', {}).get('input_bundle'):
         from .video_job_bundle import job_directory
@@ -201,7 +228,7 @@ def run_remote_request(request,target,on_event,cancel,timeout):
     root=data_root()/'remote'/request_id;root.mkdir(parents=True,exist_ok=True,mode=0o700)
     files={};payload={} if resume_only else map_files({key:value for key,value in request.items() if key!='profile'},files,root)
     profile=request.get('profile',{})
-    payload['controls']={key:value for key,value in profile.items() if key in {'video_steps','video_seed','video_sampler','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every'}}
+    payload['controls']={key:value for key,value in profile.items() if key in {'video_steps','video_seed','video_sampler','video_attention_mode','video_sage_attention','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every','image_preview_vae','upscale_tile'}}
     payload['mode']=profile.get('video_variant','')
     action='resume';started=time.monotonic();announced=False
     try:
@@ -214,6 +241,7 @@ def run_remote_request(request,target,on_event,cancel,timeout):
                     if action=='render':message.update(request=payload,files=len(files))
                     json_message(connection,message)
                     if action=='render':
+                        if files and on_event:on_event(dict(kind='progress',message='Sending inputs to host…'))
                         for key,path in files.items():send_file(connection,key,path,cancel)
                     incoming={}
                     while True:
@@ -279,13 +307,18 @@ class NetworkRenderController(QObject):
     peer_found=Signal(object)
     peer_removed=Signal(str)
     status=Signal(str)
+    manual_checked=Signal(object)
     def __init__(self,owner):
         super().__init__(owner);self.owner=owner;self.id=uuid4().hex;self.token=secrets.token_urlsafe(24)
         self.name=socket.gethostname();self.peers={};self.server=None;self.zeroconf=None;self.browser=None;self.service=None
         self.closed=threading.Event();self.inbound={}
         self.detached={};self.detached_lock=threading.Lock()
+        from .network_settings import PORT_KEY,DEFAULT_PORT
+        self.listen_port=int(owner.settings.value(PORT_KEY,DEFAULT_PORT))
+        self._manual_generation=0;self._manual_busy=False;self._manual_ids={}
+        self.manual_checked.connect(self._manual_result)
         self.combo=QComboBox();self.combo.setObjectName('renderDestination');self.combo.addItem('Generate locally',None)
-        self.combo.setToolTip('Destination for MiniMax video and local Flux image renders')
+        self.combo.setToolTip('Destination for local video, image, audio and writing models')
         row=QWidget();self.destination_layout=QHBoxLayout(row);self.destination_layout.setContentsMargins(0,0,0,0);self.destination_layout.setSpacing(5)
         self.destination_layout.addWidget(self.combo,1);owner.project_preview_panel.layout().insertWidget(2,row)
         self.submit_requested.connect(self._submit);self.cancel_requested.connect(owner.render_queue.cancel_job)
@@ -293,13 +326,91 @@ class NetworkRenderController(QObject):
         self.status.connect(lambda message:owner.statusBar().showMessage(message,8000))
         self.local_vram = 0.
         self.gpu_detected.connect(self.set_local_gpu)
-        self.combo.currentIndexChanged.connect(self.update_gpu_indicator)
-        self.combo.currentIndexChanged.connect(lambda _:owner.update_render_controls())
+        self.combo.currentIndexChanged.connect(self._destination_changed)
+        self.restore_destination()
         owner.render_queue.changed.connect(self._queue_changed)
         self.start()
+        self.manual_timer=QTimer(self);self.manual_timer.setInterval(15000)
+        self.manual_timer.timeout.connect(self._poll_manual);self.manual_timer.start()
+        QTimer.singleShot(0,self._poll_manual)
+
+    def reload_manual_hosts(self):
+        self._manual_generation+=1
+        for key in self._manual_ids.values():self.peers.pop(key,None)
+        self._manual_ids.clear();self._sync_destinations();self._poll_manual()
+
+    def _poll_manual(self):
+        if self.closed.is_set() or self._manual_busy:return
+        from .network_settings import saved_hosts,host_url
+        rows=saved_hosts(self.owner.settings)
+        if not rows:return
+        generation=self._manual_generation;self._manual_busy=True
+        def probe():
+            targets=[]
+            for row in rows:
+                if self.closed.is_set():break
+                try:
+                    target=resolve_saved_target(dict(name=row.get('name',''),
+                        url=host_url(row['address'],row['port']),manual_endpoint=True))
+                    if target['id']!=self.id+'.'+SERVICE:targets.append(target)
+                except Exception:continue
+            with contextlib.suppress(RuntimeError):self.manual_checked.emit((generation,targets))
+        threading.Thread(target=probe,daemon=True).start()
+
+    def _manual_result(self,result):
+        self._manual_busy=False
+        if self.closed.is_set():return
+        generation,targets=result
+        if generation!=self._manual_generation:self._poll_manual();return
+        for key in self._manual_ids.values():self.peers.pop(key,None)
+        self._manual_ids={target['url']:target['id'] for target in targets}
+        for target in targets:
+            self.peers[target['id']]=target
+            self.peer_found.emit(target)
+        self._sync_destinations()
 
     @property
     def target(self):return self.combo.currentData() or None
+
+    def _destination_changed(self):
+        self.destination_name = (self.target or {}).get('name', '')
+        settings = self.owner.settings
+        settings.setValue('renderDestination/last', self.destination_name)
+        if self.owner.current_project_id:
+            settings.setValue('renderDestination/projects/' + self.owner.current_project_id, self.destination_name)
+        self.owner.queue_settings_sync()
+        self.owner.mark_dirty()
+        self.update_gpu_indicator()
+        self.owner.update_render_controls()
+
+    def restore_destination(self, name=None, project_id=None):
+        settings = self.owner.settings
+        if name is None:
+            name = settings.value('renderDestination/last', '')
+        if project_id:
+            name = settings.value('renderDestination/projects/' + str(project_id), name)
+        self.destination_name = str(name or '')
+        self._sync_destinations()
+
+    def _sync_destinations(self):
+        # Discovery IDs and tokens change on host restart. Match the saved hostname
+        # but always use the connection details from the current discovery record.
+        selected_id = (self.target or {}).get('id')
+        blocked = self.combo.blockSignals(True)
+        try:
+            self.combo.clear()
+            self.combo.addItem('Generate locally', None)
+            match = 0
+            for target in self.peers.values():
+                self.combo.addItem('Generate on ' + target['name'], target)
+                if target['name'] == self.destination_name and (not match or target['id'] == selected_id):
+                    match = self.combo.count()-1
+            self.combo.setCurrentIndex(match)
+        finally:
+            self.combo.blockSignals(blocked)
+        self.update_gpu_indicator()
+        if getattr(self.owner, 'network_render', None) is self:
+            self.owner.update_render_controls()
 
     def set_local_gpu(self, gib):
         self.local_vram = gib
@@ -319,8 +430,9 @@ class NetworkRenderController(QObject):
         value=load_profile(self.owner.settings)
         if not self.target:return value
         server=self.target.get('profile',{})
+        if 'video_max_frames' not in server:value.pop('video_max_frames',None)
         # Keep authored rendering controls while identifying the host's models.
-        for key in ('video_model','video_encoder','video_vae','audio_vae','video_assets','image_model','image_encoder','image_vae','image_assets','image_variant','video_variant','video_width','video_height','video_duration'):
+        for key in ('video_model','video_encoder','video_vae','audio_vae','video_assets','image_model','image_encoder','image_vae','image_assets','image_variant','video_variant','video_width','video_height','video_duration','video_max_frames'):
             if key in server:value[key]=server[key]
         return value
 
@@ -336,6 +448,8 @@ class NetworkRenderController(QObject):
 
     def validate(self,profile,kind):
         from .local_generation import validate_profile
+        if self.target and self.target.get('offline'):
+            raise ValueError(f"Render host {self.destination_name} is offline.")
         if not self.target:validate_profile(profile,kind)
         elif not self.target.get('profile',{}).get(kind+'_model'):raise ValueError('Configure this model on '+self.target['name']+' first.')
 
@@ -346,22 +460,25 @@ class NetworkRenderController(QObject):
             from .local_generation import gpu_memory
             self.gpu_detected.emit(gpu_memory()['total_gb'])
             from websockets.sync.server import serve
-            from zeroconf import Zeroconf,ServiceInfo,ServiceBrowser
             import psutil
             addresses=[socket.inet_aton(row.address) for rows in psutil.net_if_addrs().values() for row in rows
                        if row.family==socket.AF_INET and not row.address.startswith('127.')]
-            self.server=serve(self._connection,'0.0.0.0',0,max_size=CHUNK*2,open_timeout=8,close_timeout=2)
+            self.server=serve(self._connection,'0.0.0.0',self.listen_port,max_size=CHUNK*2,open_timeout=8,close_timeout=2)
             port=self.server.socket.getsockname()[1]
-            self.zeroconf=Zeroconf()
-            self.service=ServiceInfo(SERVICE,self.id+'.'+SERVICE,addresses=addresses or [socket.inet_aton('127.0.0.1')],port=port,
-                properties={'name':self.name,'id':self.id,'token':self.token,'protocol':'1'})
-            self.zeroconf.register_service(self.service)
-            controller=self
-            class Listener:
-                def add_service(self,zc,kind,name):controller._discover(zc,kind,name)
-                def update_service(self,zc,kind,name):controller._discover(zc,kind,name)
-                def remove_service(self,zc,kind,name):controller.peer_removed.emit(name)
-            self.browser=ServiceBrowser(self.zeroconf,SERVICE,Listener())
+            try:
+                from zeroconf import Zeroconf,ServiceInfo,ServiceBrowser
+                self.zeroconf=Zeroconf()
+                self.service=ServiceInfo(SERVICE,self.id+'.'+SERVICE,addresses=addresses or [socket.inet_aton('127.0.0.1')],port=port,
+                    properties={'name':self.name,'id':self.id,'token':self.token,'protocol':'1'})
+                self.zeroconf.register_service(self.service)
+                controller=self
+                class Listener:
+                    def add_service(self,zc,kind,name):controller._discover(zc,kind,name)
+                    def update_service(self,zc,kind,name):controller._discover(zc,kind,name)
+                    def remove_service(self,zc,kind,name):controller.peer_removed.emit(name)
+                self.browser=ServiceBrowser(self.zeroconf,SERVICE,Listener())
+            except Exception as error:
+                self.status.emit('Automatic render host discovery unavailable: '+str(error)[:160])
             if self.closed.is_set():return
             self.server.serve_forever()
         except Exception as error:
@@ -392,18 +509,14 @@ class NetworkRenderController(QObject):
 
     def _peer(self,target):
         if self.closed.is_set():return
+        saved=self.peers.get(target['id'],{})
+        if saved.get('manual_endpoint'):return
         self.peers[target['id']]=target
-        for i in range(1,self.combo.count()):
-            if self.combo.itemData(i)['id']==target['id']:
-                self.combo.setItemData(i,target)
-                if self.combo.currentIndex()==i:self.update_gpu_indicator()
-                return
-        self.combo.addItem('Generate on '+target['name'],target)
+        self._sync_destinations()
 
     def _remove(self,key):
         self.peers.pop(key,None)
-        for i in range(self.combo.count()-1,0,-1):
-            if self.combo.itemData(i)['id']==key:self.combo.removeItem(i)
+        self._sync_destinations()
 
     def _stream_detached(self,connection,mailbox):
         cursor=0
@@ -422,6 +535,8 @@ class NetworkRenderController(QObject):
                 outgoing={}
                 artifacts = kind == 'result' or kind == 'event' and value.get('kind') == 'artifact'
                 encoded=map_files(value,outgoing,artifacts=artifacts)
+                if kind == 'result' and outgoing:
+                    json_message(connection, dict(type='event', event=dict(kind='progress', message='Receiving output…')))
                 for key,path in outgoing.items():send_file(connection,key,path)
                 if kind=='result':
                     json_message(connection,dict(type='result',result=encoded))
@@ -438,6 +553,9 @@ class NetworkRenderController(QObject):
         try:
             if not ipaddress.ip_address(connection.remote_address[0]).is_private:raise ValueError('Network rendering is limited to the LAN.')
             message=receive_json(connection,8)
+            if message.get('type')=='discover':
+                # Same private-network session information as the mDNS record.
+                json_message(connection,dict(protocol=1,id=self.id,name=self.name,token=self.token));return
             if not secrets.compare_digest(str(message.get('token','')),self.token):raise ValueError('Unknown Director session.')
             from .remote_jobs import DetachedJob,FEATURE
             kind=message.get('type');request_id=message.get('request_id') or uuid4().hex
@@ -465,7 +583,7 @@ class NetworkRenderController(QObject):
                 delivered=[key for key,value in self.detached.items() if value.acknowledged and value.terminal]
                 for key in delivered[:-100]:self.detached.pop(key,None)
             request=message.get('request',{})
-            if request.get('kind') not in {'image','video'}:raise ValueError('Only MiniMax video and Flux image rendering are supported.')
+            if request.get('kind') not in {'image','video','text','audio'}:raise ValueError('Unsupported network render model.')
             from .local_generation import data_root,validate_profile
             root=data_root()/'network-inputs'/uuid4().hex;root.mkdir(parents=True,mode=0o700)
             count=message.get('files',0)
@@ -482,20 +600,38 @@ class NetworkRenderController(QObject):
                     for child,item in value.items():validate_media(item,child)
                 elif isinstance(value,list):
                     for item in value:validate_media(item,key)
-                elif key in {'source','path','audio_path','image','video','audio','references','reference_images','referenceImages'} and isinstance(value,str) and value:
+                elif key in {'sample','source','mask','path','audio_path','image','video','audio','references','reference_images','referenceImages'} and isinstance(value,str) and value:
                     if value not in known and not value.startswith(('data:image/','data:video/','data:audio/')):
                         raise ValueError('Reference media must be transferred from the submitting Director.')
             validate_media(request)
             controls=request.pop('controls',{});mode=request.pop('mode','')
             config=remote_profile(config,request['kind'],mode)
-            allowed={'video_steps','video_seed','video_sampler','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every'}
+            allowed={'video_steps','video_seed','video_sampler','video_attention_mode','video_sage_attention','video_preview_mode','video_preview_every','image_width','image_height','steps','preview_every','image_preview_vae','upscale_tile'}
             config.update({key:value for key,value in controls.items() if key in allowed})
-            validate_profile(config,request['kind'])
+            audio_settings = config.pop('audio_settings', {})
+            audio_kind = request.get('audio_kind')
+            if request['kind'] == 'audio':
+                from .audio_generation import validate_audio
+                if audio_kind not in audio_settings:
+                    raise ValueError('Unknown audio model.')
+                audio_config = audio_settings[audio_kind]
+                validate_audio(audio_config, audio_kind)
+                if audio_kind == 'dialog' and request.get('sample') not in known:
+                    raise ValueError('Transfer a voice sample for dialogue.')
+                config = dict(python=audio_config['python'], device=audio_config.get('device', 'cuda'))
+            elif request['kind'] == 'image' and request.get('operation') == 'upscale':
+                if request.get('scale') not in (2,4):raise ValueError('Choose 2× or 4× image upscaling.')
+            else:
+                validate_profile(config,request['kind'])
             if request['kind'] == 'video':
                 from .local_generation import validate_video_limits
-                validate_video_limits(config, request['width'], request['height'], request['duration'])
+                validate_video_limits(config, request['width'], request['height'], request['duration'],frame_count=request.get('frame_count'))
             # Build a strict request, excluding caller-controlled runtime/execution paths.
-            allowed_request={'kind','prompt','source','references','width','height','duration','steps','seed','segments','conditioning','reference_images','referenceImages','fps','audio','transition','continuation'}
+            allowed_request={'kind','operation','scale','prompt','source','mask','references','width','height','duration','frame_count','steps','seed','segments','conditioning','reference_images','referenceImages','fps','audio','transition','continuation'}
+            if request['kind'] == 'audio':
+                allowed_request = {'kind','audio_kind','prompt','lyrics','language','duration','seed','steps','emotion','emotion_strength','speed','sample'}
+            elif request['kind'] == 'text':
+                allowed_request = {'kind','prompt','images','schema'}
             transport_artifacts = request['kind'] == 'video' and request.get('transport_video_artifacts') is True
             stream_frames = request.get('stream_conditioning_frames') is True
             request={key:value for key,value in request.items() if key in allowed_request}
@@ -503,6 +639,8 @@ class NetworkRenderController(QObject):
                 request['transport_video_artifacts'] = True
                 request['stream_conditioning_frames'] = stream_frames
                 request['job_dir'] = str(root)
+            if request['kind'] == 'audio':
+                request['audio_config'] = audio_config
             request['profile']=config
             events=mailbox;accepted=queue.Queue()
             self.submit_requested.emit(dict(type='render',request=request,events=events,accepted=accepted,
@@ -522,29 +660,45 @@ class NetworkRenderController(QObject):
     def _submit(self,message):
         from .local_generation import load_profile,run_request
         if message['type']!='render':
-            message['response'].put({**load_profile(self.owner.settings), 'gpu_vram_gib': self.local_vram})
+            from .audio_generation import load_audio_settings, validate_audio
+            audio = load_audio_settings(self.owner.settings)
+            configured = []
+            for kind, settings in audio.items():
+                try:
+                    validate_audio(settings, kind)
+                except ValueError:
+                    continue
+                configured.append(kind)
+            message['response'].put({**load_profile(self.owner.settings), 'gpu_vram_gib': self.local_vram,
+                                     'audio_settings': audio, 'audio_models': configured})
             return
         request=message['request'];events=message['events']
         def progress(event):events.put(('event',event))
 
+        uploads = tuple(message.get('uploads', ()))
         def discard_uploads():
-            for path in message.get('uploads', ()):
+            for path in uploads:
                 with contextlib.suppress(OSError):
                     path.unlink(missing_ok=True)
 
         def operation():
-            try:
-                return self._run_host_request(request,cancel)
-            finally:
-                discard_uploads()
+            return self._run_host_request(request,cancel)
+
+        # A cancelled host tile can be re-cued with the same uploaded media.
+        # Release the files when the last recipe using this operation is gone.
+        import weakref
+        weakref.finalize(operation, discard_uploads)
 
         def cancelled():
-            discard_uploads()
             events.put(('error', 'Remote render cancelled.'))
 
+        from .audio_generation import NAMES
+        model = {'video': 'MiniMax H3', 'image': 'Flux 2 Klein', 'text': request['profile'].get('llm_model', ''),
+                 'audio': NAMES.get(request.get('audio_kind'), '')}[request['kind']]
+        if request.get('operation') == 'upscale':model='Real-ESRGAN'
         cancel=threading.Event()
         job=self.owner.render_queue.enqueue(operation,(),lambda result:events.put(('result',result)),lambda error:events.put(('error',error)),
-            title='Network render · '+self.name,source='local',model='MiniMax H3' if request['kind']=='video' else 'Flux 2 Klein',
+            title='Network render · '+self.name,source='local',model=model,
             kind=request['kind'].title(),mode=request['profile'].get('video_variant','') if request['kind']=='video' else '',
             progress=progress,cancel=cancel,cancelled=cancelled)
         events.job_id=job.id
@@ -562,6 +716,7 @@ class NetworkRenderController(QObject):
 
     def close(self):
         self.closed.set()
+        self.manual_timer.stop()
         for key in tuple(self.inbound):self.owner.render_queue.cancel_job(key)
         if self.server:self.server.shutdown()
         if self.browser:self.browser.cancel()

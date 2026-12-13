@@ -10,7 +10,7 @@ _KEY = None
 _MODEL = None
 FIELDS = {
     'image': ('image_model','image_encoder','image_vae','image_assets','image_variant','device','offload'),
-    'video': ('video_model','video_encoder','video_vae','audio_vae','video_assets','video_variant','device','offload','vram_gb'),
+    'video': ('video_model','video_encoder','video_vae','audio_vae','video_assets','video_variant','device','offload','vram_gb','video_attention_mode','video_sage_attention'),
     'text': ('llm_model','device'),
 }
 
@@ -40,6 +40,7 @@ def runtime_key(request):
     fields=('source','model','encoder','vae','device') if kind=='audio' else FIELDS.get(kind,())
     values={key:(str(Path(config[key]).expanduser().absolute()) if key=='source' and config.get(key) else file_identity(config.get(key))) for key in fields}
     if kind=='audio':values['execution_device']=profile.get('device',config.get('device','cuda'))
+    if kind=='image':values['inpaint_pipeline']=request.get('operation')=='image_edit' and bool(request.get('mask'))
     if kind in ('image','video'):
         values['loras']=[(file_identity(row.get('path')),row.get('weight',1)) for row in profile.get(kind+'_loras',[])
                          if row.get('enabled',True) and float(row.get('weight',1))!=0]

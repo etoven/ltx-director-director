@@ -230,6 +230,7 @@ class FolderTree(QTreeWidget):
 class MediaCatalog(QWidget):
     add_to_timeline = Signal(list)
     view_requested = Signal(dict)
+    edit_requested = Signal(dict)
     def __init__(self, parent=None, store=None):
         super().__init__(parent)
         self.task_owner = parent
@@ -512,6 +513,8 @@ class MediaCatalog(QWidget):
         menu.addAction('Add to timeline', lambda: self.add_to_timeline.emit([e['path'] for e in entries if Path(e['path']).is_file()]))
         if len(entries) == 1:
             menu.addAction('View media', lambda: self.view_requested.emit(entries[0]))
+            if Path(entries[0]['path']).suffix.lower() not in TIMELINE_VIDEO_SUFFIXES:
+                menu.addAction('Edit Image…', lambda: self.edit_requested.emit(entries[0]))
             menu.addAction('Rename (F2)', lambda: self.rename_entries(entries))
         menu.addAction('Edit details…', lambda: self.edit_details(entries))
         move = menu.addMenu('Move to folder')

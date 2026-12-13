@@ -54,6 +54,8 @@ def _source_stream(segment):
 
 def clear_archived_source(segment) -> None:
     """A replacement must never fall back to the previous image or its digest."""
+    segment.upscale_original_path = ""
+    segment.upscale_factor = 0
     for key in ("_archive_source", "_media_digest", "_source_size", "_source_suffix", "_materialized_stat"):
         if hasattr(segment, key):
             delattr(segment, key)
@@ -89,13 +91,15 @@ def _reference_records(payload):
 
 
 def _grouped_media(payload):
+    for frame in payload.get('frames', []):
+        if frame.get('upscale_original_path'):yield frame, 'upscale_original_path'
     for options in payload.get('renderGroupOptions',{}).values():
         clip=options.get('clip',{})
         for key in ('path','preview_path'):
             if clip.get(key):yield clip,key
     originals=[raw for options in payload.get('renderGroupOptions',{}).values() for raw in options.get('authoringOriginal',[])]
     for raw in [*payload.get('groupedSequence',{}).get('authoring',[]),*originals]:
-        for key in ('media_path','preview_path'):
+        for key in ('media_path','preview_path','upscale_original_path'):
             if raw.get(key):yield raw,key
 
 
@@ -176,7 +180,8 @@ def localize_project_media(payload, directory, segments=None):
                 return str(store_project_media_stream(stream, directory, segment.name,
                                                       getattr(segment, '_media_digest', '')))
 
-    for index, frame in enumerate(payload.get('frames', [])):
+    frames = enumerate(payload.get('frames', []))
+    for index, frame in sorted(frames, key=lambda item: item[1].get('kind') == 'video'):
         if frame.get('kind') not in {'image', 'video'}:
             continue
         if segments is not None and index < len(segments):
@@ -466,20 +471,6 @@ def load_project_archive(path: str | Path, media_directory=None) -> dict:
             frame["name"] = safe_media_filename(frame.get("name", ""), "Segment", suffix=suffix)
             frame["_archiveMediaPath"] = str(_member_cache_path(frame["archiveSource"], source, suffix))
             frame["_archiveSourceSize"] = info.file_size
-        for record,key in _grouped_media(payload):
-            if record.get('groupArchive_'+key):
-                if media_directory is not None and key != 'preview_path':
-                    stored = Path(record.get(key) or '').resolve()
-                    if stored.is_relative_to(Path(media_directory).resolve()) and stored.is_file():
-                        record.pop('archiveOriginal', None)
-                        continue
-                try:
-                    record[key]=str(_cached_member(archive,record['groupArchive_'+key],source))
-                except (KeyError, zipfile.BadZipFile):
-                    kind = 'preview' if key == 'preview_path' else record.get('kind', 'video')
-                    frames = int(record.get('trim_start') or 0) + round(float(record.get('duration') or 1)*24)
-                    record[key] = str(placeholder(kind if kind != 'text' else 'image', frames))
-                record.pop('archiveOriginal',None)
         for entry in payload.get('combinedSources', []):
             if entry.get('archiveProject'):
                 member=entry['archiveProject']
@@ -532,6 +523,20 @@ def load_project_archive(path: str | Path, media_directory=None) -> dict:
                 if ref.get('kind', 'image') == 'image':
                     ref["name"] = safe_media_filename(ref.get("name", ""), "Reference", suffix=MEDIA_SUFFIXES.get(mime, ".png"))
                 ref["image"] = f"data:{mime};base64," + base64.b64encode(raw).decode()
+        for record,key in sorted(_grouped_media(payload), key=lambda pair: pair[1] != 'preview_path' and pair[0].get('kind', 'video') == 'video'):
+            if record.get('groupArchive_'+key):
+                if media_directory is not None and key != 'preview_path':
+                    stored = Path(record.get(key) or '').resolve()
+                    if stored.is_relative_to(Path(media_directory).resolve()) and stored.is_file():
+                        record.pop('archiveOriginal', None)
+                        continue
+                try:
+                    record[key]=str(_cached_member(archive,record['groupArchive_'+key],source))
+                except (KeyError, zipfile.BadZipFile):
+                    kind = 'preview' if key == 'preview_path' else record.get('kind', 'video')
+                    frames = int(record.get('trim_start') or 0) + round(float(record.get('duration') or 1)*24)
+                    record[key] = str(placeholder(kind if kind != 'text' else 'image', frames))
+                record.pop('archiveOriginal',None)
     return payload
 
 
@@ -574,6 +579,25 @@ def source_dimensions(segment):
                 return image.size
     except (OSError, KeyError, zipfile.BadZipFile):
         return None
+
+
+def opening_rows(project):
+    if project.get('workspaceDefinition', {}).get('engine', project.get('projectType')) == 'shot_sequence':
+        authoring = project.get('groupedSequence', {}).get('authoring')
+        if authoring:
+            return authoring
+    return project.get('frames', [])
+
+
+def opening_timeline(path):
+    """Read editable text without opening any archived media members."""
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as archive:
+            project = json.loads(archive.read(MANIFEST))
+    else:
+        project = json.loads(Path(path).read_text(encoding='utf-8'))
+    rows = opening_rows(project)
+    return [(row.get('name') or f'Segment {i+1}', row.get('prompt', '')) for i, row in enumerate(rows)]
 
 
 def read_project(path: str | Path, media_directory=None) -> dict:

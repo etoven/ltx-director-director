@@ -40,7 +40,7 @@ class WorkspaceEditor(QWidget):
         self.current_id = None
         self.drafts = {}
         outer = QVBoxLayout(self)
-        note = QLabel("Workspace definitions control prompt layout, references, audio and AI instructions.")
+        note = QLabel("Model definitions control prompt layout, references, audio and AI instructions.")
         note.setWordWrap(True); outer.addWidget(note)
         body = QHBoxLayout()
         self.list = QListWidget()
@@ -57,6 +57,7 @@ class WorkspaceEditor(QWidget):
         self.engine.addItem("Generic", "generic")
         self.engine.addItem("Generic Prompt Refine", "minimax_prompt")
         self.engine.addItem("Shot Sequence", "shot_sequence")
+        self.engine.addItem("FLUX.2 Klein I2I", "flux_klein_i2i")
         self.mode = QComboBox()
         self.mode.addItem("One unified prompt", "unified")
         self.mode.addItem("Per-segment prompts", "segmented")
@@ -116,7 +117,7 @@ class WorkspaceEditor(QWidget):
         body.addWidget(self.sections, 1)
         outer.addLayout(body, 1)
         buttons = QHBoxLayout()
-        for title, action in (("New", self.new), ("Delete", self.delete),
+        for title, action in (("New", self.new), ("Rename…", self.rename), ("Delete", self.delete),
                               ("Import…", self.import_definition), ("Export", self.export), ("Restore stock", self.restore)):
             button = QPushButton(title)
             button.clicked.connect(action)
@@ -156,6 +157,10 @@ class WorkspaceEditor(QWidget):
             self.references.setChecked(False);self.slots.setValue(0);self.kinds.setText("video")
             self.no_length_limit.setChecked(True)
             return
+        if self.engine.currentData() == "flux_klein_i2i":
+            self.mode.setCurrentIndex(self.mode.findData("prompt_only"));self.global_prompt.setChecked(False);self.audio.setChecked(False)
+            self.references.setChecked(False);self.slots.setValue(0);self.kinds.clear();self.no_length_limit.setChecked(True)
+            self.variables.setText("${current_prompt}, ${image_edit_instruction}");return
         if self.engine.currentData() == "minimax_prompt":
             for kind, editor in (("generate", self.generate), ("refine", self.refine)):
                 if any(editor.markdown() == stock_prompt(engine, kind)
@@ -289,6 +294,16 @@ class WorkspaceEditor(QWidget):
         except (ValueError, OSError) as error:
             QMessageBox.warning(self, "Workspace", str(error))
             return False
+
+    def rename(self):
+        if not self.current_id:return
+        from PySide6.QtWidgets import QInputDialog
+        name,ok=QInputDialog.getText(self,'Rename workspace template','Name',text=self.name.text())
+        if ok and name.strip():
+            self.name.setText(name.strip());self.stage()
+            # Keep IDs, project associations and the current unsaved draft.
+            item=self.list.currentItem() if hasattr(self,'list') else None
+            if item is not None:item.setText(name.strip())
 
     def delete(self):
         if self.current_id:

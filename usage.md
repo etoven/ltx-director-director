@@ -33,7 +33,23 @@ AI generation is an explicit action. Switching workspaces and adding media let y
 
 Local video, local artwork and cloud image requests share the **Render Queue** on the right icon rail. Render jobs run in order; pause waiting jobs or cancel an individual request. Project thumbnails show a spinner and Waiting or Rendering badge, with distinct local-chip and cloud icons. The project's saved status color stays unchanged.
 
+Enter a **Job name** in the render queue before submitting, or right-click a queued job to rename it. For a video job with saved inputs, choose **Load backup project** to open the project as it was when queued. The live Chromecast strip shows the job name, sequence position, sampling step, percent, sequence countdown (⏱), and elapsed / estimated total job time (Σ). Estimates appear as render timings become available.
+
+The render destination in Video Preview also applies to MiniMax Music, IndexTTS dialogue, Stable Audio Foley and the local writing model. Configure the models on the receiving Director. Choose the voice sample on the submitting computer for dialogue.
+
+In the sequence’s Segment Prompt toolbar, open the arrow beside **Refine** and choose **Refine with intent…** to give one-time instructions for the selected segment.
+
 Click a panel's icon to open it; click again or use its heading arrow to collapse the column. Drag panel headings to rearrange supported docks. [Read the illustrated queue and panel guide](docs/render-queue-and-panels.md).
+
+## Write a story across groups
+
+Open **Panels → Project Narrative** and describe the story from beginning to end. **Generate** writes the group production prompts and the individual segment prompts using each group’s workspace. Linked groups and source-video groups provide continuity for the surrounding scenes.
+
+Leave **Total runtime** on **Auto** to keep the existing timeline length, or enter the finished duration in seconds. Director accounts for blend overlaps and adds text beats and groups when the story needs more time. Use **Refine → Refine with intent…** to revise the story with a specific change. Use the Markdown toolbar for headings, bold, italics and lists. Generate and Refine update an editable outline below your notes in the same box.
+
+Drop an opening picture or click the picture box to browse. A vision-capable writer uses the picture for the story and opening segment. Director also attaches the original as the opening frame if that segment has no media. The picture, notes, outline and runtime travel with the project. Use **Add images…** to attach multiple additional visual references for narrative generation and refinement; select entries and choose **Remove selected** to remove them. These images guide the outline and each group. The writer can also place them into suitable empty timeline beats while preserving existing media. They travel with the project and require a vision-capable writing provider.
+
+New MiniMax groups use Keyframes and a source-side perceptual crossfade. The one-second target snaps to 22 frames (0.9167 seconds), normally 11 frames per side. The flag on a MiniMax sequence reminds you to check the initial render and generate references in Full mode if visual context drifts.
 
 ## Extend local MiniMax videos
 

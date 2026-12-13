@@ -13,10 +13,42 @@ import socket
 import threading
 import time
 from urllib.parse import urlsplit
-from PySide6.QtCore import QObject,Signal,QTimer,Qt
-from PySide6.QtGui import QImage,QColor,QIcon
-from PySide6.QtMultimedia import QMediaPlayer
-from PySide6.QtWidgets import QMenu
+from PySide6.QtCore import QObject,Signal,QTimer,Qt,QUrl,QEvent
+from PySide6.QtGui import QImage,QColor,QIcon,QDesktopServices,QPixmap
+from PySide6.QtMultimedia import QMediaPlayer,QVideoSink
+from PySide6.QtWidgets import QMenu,QLabel
+
+
+def phone_qr_png(url):
+    """Local QR with a full quiet zone; no third-party URL service."""
+    import qrcode
+    image=qrcode.make(url,box_size=6,border=4)
+    output=BytesIO();image.save(output,format='PNG');return output.getvalue()
+
+
+class PhonePreviewQR(QLabel):
+    def __init__(self,parent,url,png):
+        super().__init__(parent)
+        self.url=url
+        self.setAccessibleName('Scan to open live preview on your phone')
+        self.setToolTip('Scan to open live preview on your phone\n'+url)
+        self.setStyleSheet('background:white;border:0;')
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.image=QPixmap();self.image.loadFromData(png)
+        parent.installEventFilter(self);self.place()
+
+    def place(self):
+        parent=self.parentWidget()
+        # Nearest-neighbor scaling keeps QR edges crisp.
+        size=min(180,max(100,parent.width()//5),max(1,parent.height()-40))
+        self.setPixmap(self.image.scaled(size,size,Qt.AspectRatioMode.KeepAspectRatio,
+                                        Qt.TransformationMode.FastTransformation))
+        self.resize(size,size);self.move(max(0,parent.width()-size-24),min(64,max(0,parent.height()-size-16)))
+        self.raise_();self.show()
+
+    def eventFilter(self,watched,event):
+        if event.type() in (QEvent.Type.Resize,QEvent.Type.Show):self.place()
+        return False
 
 
 class PreviewMediaServer:
@@ -37,6 +69,22 @@ class PreviewMediaServer:
                 parts=urlsplit(self.path).path.split('/')
                 if len(parts)!=3 or not secrets.compare_digest(parts[1],server.token):self.send_error(404);return
                 name=parts[2]
+                if name in ('cast-metrics.png', 'render-metrics.png', 'render-stages.png'):
+                    data = files('ltx_prompt_director').joinpath('assets', name).read_bytes()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'image/png')
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    if body:self.wfile.write(data)
+                    return
+                if name=='phone-qr.png':
+                    host=self.headers.get('Host','localhost:'+str(server.http.server_port))
+                    url=f'http://{host}/{server.token}/canvas'
+                    data=phone_qr_png(url)
+                    self.send_response(200);self.send_header('Content-Type','image/png')
+                    self.send_header('Content-Length',str(len(data)));self.end_headers()
+                    if body:self.wfile.write(data)
+                    return
                 if name=='canvas':
                     page=files('ltx_prompt_director').joinpath('assets/cast-preview.html').read_text(encoding='utf-8')
                     page=page.replace('__WS_PORT__',str(server.websocket.socket.getsockname()[1]))
@@ -87,6 +135,7 @@ class PreviewMediaServer:
         if connection.request.path!=f'/{self.token}/frames':connection.close(1008,'Unknown preview session');return
         with self.changed:self.connections.add(connection)
         seen=0
+        sent_badge = None
         try:
             while not self.closed.is_set():
                 with self.changed:
@@ -94,7 +143,15 @@ class PreviewMediaServer:
                     if self.closed.is_set():break
                     if self.sequence==seen:continue
                     header,pixels=self.latest;seen=header['sequence']
-                connection.send(json.dumps(header));connection.send(pixels)
+                packet = header
+                if header.get('status'):
+                    status = dict(header['status'])
+                    badge = status.pop('group_badge', '')
+                    if badge != sent_badge:
+                        status['group_badge'] = badge
+                        sent_badge = badge
+                    packet = dict(header, status=status)
+                connection.send(json.dumps(packet));connection.send(pixels)
                 # One in-flight frame per receiver. A slow TV skips stale frames.
                 acknowledgement=json.loads(connection.recv(timeout=10))
                 if acknowledgement.get('presented')!=seen:break
@@ -114,7 +171,53 @@ class PreviewMediaServer:
         self.websocket.shutdown();self.http.shutdown();self.http.server_close()
 
 
+def cast_members(job, jobs):
+    live = [entry for entry in jobs if entry.state in {'Waiting', 'Rendering', 'Cancelling'}]
+    runs = {entry.queue_run_id for entry in live if entry.queue_run_id}
+    batches = {entry.group_id for entry in live if entry.group_id}
+    completed = [entry for entry in jobs if entry.state == 'Complete'
+                 and (entry.queue_run_id in runs or entry.group_id in batches)]
+    return completed + [job] + [entry for entry in live if entry is not job]
+
+
+def cast_elapsed(members, now):
+    # Concurrent intervals contribute wall time only once.
+    intervals = []
+    historical = 0
+    for entry in members:
+        if entry.started_at is None:
+            historical += entry.elapsed_seconds or 0
+        elif entry.state in {'Rendering', 'Cancelling', 'Complete'}:
+            end = entry.started_at + (entry.elapsed_seconds or 0) if entry.state == 'Complete' else now
+            intervals.append((entry.started_at, end))
+    last = 0
+    for start, end in sorted(intervals):
+        historical += max(0, end - max(start, last))
+        last = max(last, end)
+    return historical
+
+
+def cast_job_status(job, jobs):
+    now = time.monotonic()
+    members = cast_members(job, jobs)
+    from .render_queue import estimated_remaining
+    remaining = job.eta_seconds if job.eta_seconds is not None else job.expected_seconds
+    outstanding = [entry for entry in jobs if entry.state in {'Waiting', 'Rendering', 'Cancelling'}]
+    remaining_total = estimated_remaining(outstanding, now)
+    total = None if remaining_total is None else cast_elapsed(members, now) + remaining_total
+    from .render_stages import display_stage, ROWS
+    stage, label = display_stage(job)
+    return dict(stage_row=ROWS.index(stage), stage_label=label, name=job.title, group=job.display_group, group_badge=job.group_badge,
+                mode=job.mode if job.mode in ('fl2va','ref2va') else '', model=job.model, kind=job.kind, sequence=f'{members.index(job)+1}/{len(members)}',
+                step=f'{job.sampling_step}/{job.sampling_steps}' if job.sampling_steps else str(job.sampling_step or '—'),
+                layer=job.network_layer,
+                percent=f'{job.percent:.0f}%' if job.percent is not None else job.state,
+                remaining=None if remaining is None else round(remaining),
+                total=None if total is None else round(total))
+
+
 class CastPreviewController(QObject):
+    phone_server_ready=Signal(object)
     device_found=Signal(object)
     status=Signal(str)
     server_ready=Signal(int,object)
@@ -134,8 +237,18 @@ class CastPreviewController(QObject):
         self.connected_icon = QIcon(str(files('ltx_prompt_director').joinpath('assets/toolbar-cast-connected.svg')))
         self.update_cast_button()
         preview.cast_controller = self
+        self.followed_job = None
+        self.preview_key = None
+        self.preview_image = QImage()
+        self.preview_player = QMediaPlayer(self)
+        self.preview_sink = QVideoSink(self)
+        self.preview_player.setVideoSink(self.preview_sink)
+        self.preview_player.setLoops(QMediaPlayer.Loops.Infinite)
+        self.preview_sink.videoFrameChanged.connect(self._movie_frame)
         self.restore_mute = None
         self.media_url = None
+        self.browser_view = False
+        self.pending_browser = False
         self.commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix='director-cast')
         self.button.clicked.connect(lambda: self.menu(self.button))
         self.fullscreen_button.clicked.connect(lambda: self.menu(self.fullscreen_button))
@@ -143,7 +256,42 @@ class CastPreviewController(QObject):
         self.status.connect(lambda message:owner.statusBar().showMessage(message,8000))
         self.timer=QTimer(self);self.timer.setInterval(1000//24);self.timer.timeout.connect(self.update)
         self.server_ready.connect(self._accept_server);self.connection_done.connect(self._connection_done)
+        self.phone_codes=[]
+        self.phone_server_ready.connect(self._phone_server_ready)
+        QTimer.singleShot(0,self.enable_phone_preview)
         self.discover()
+
+    def enable_phone_preview(self):
+        if self.closed.is_set():return
+        if self.server is not None:
+            self._phone_server_ready(self.server);return
+        def create():
+            try:
+                server=PreviewMediaServer()
+                if self.closed.is_set():server.close();return
+                self.phone_server_ready.emit(server)
+            except OSError as error:self.status.emit('Phone preview unavailable: '+str(error))
+        self.commands.submit(create)
+
+    def _phone_server_ready(self,server):
+        if self.closed.is_set():server.close();return
+        if self.server is not None and self.server is not server:server.close()
+        else:self.server=server
+        self.browser_view=True;self.timer.start()
+        from PySide6.QtNetwork import QNetworkInterface,QAbstractSocket
+        if self.device is not None:
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as route:
+                route.connect((self.device.cast_info.host,8009));host=route.getsockname()[0]
+        else:
+            host=next((ip.toString() for ip in QNetworkInterface.allAddresses()
+                if ip.protocol()==QAbstractSocket.NetworkLayerProtocol.IPv4Protocol
+                and not ip.isLoopback() and not ip.isLinkLocal()),'127.0.0.1')
+        url=self.server.url(host,'canvas');png=phone_qr_png(url)
+        for code in self.phone_codes:code.deleteLater()
+        panel=self.owner.project_preview_panel
+        self.phone_codes=[PhonePreviewQR(parent,url,png) for parent in
+                          (panel.video_surface,panel.fullscreen_window)]
+        self.update()
 
     def discover(self):
         if self.browser is not None:return
@@ -183,6 +331,34 @@ class CastPreviewController(QObject):
         if self.device:menu.addAction('Stop casting',self.stop)
         menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
 
+    def open_in_browser(self):
+        if self.closed.is_set():
+            return
+        if self.server is None and self.busy:
+            self.pending_browser = True
+            return
+        try:
+            if self.server is None:
+                self.server = PreviewMediaServer()
+                self.snapshot_key = None
+            self.browser_view = True
+            self.timer.start()
+            self.update()
+            if self.device is not None:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                    route.connect((self.device.cast_info.host, 8009))
+                    host = route.getsockname()[0]
+            else:
+                from PySide6.QtNetwork import QNetworkInterface, QAbstractSocket
+                host = next((ip.toString() for ip in QNetworkInterface.allAddresses()
+                             if ip.protocol() == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol
+                             and not ip.isLoopback() and not ip.isLinkLocal()), '127.0.0.1')
+            url = self.media_url or self.server.url(host, 'canvas')
+            if not QDesktopServices.openUrl(QUrl(url)):
+                self.status.emit('Open this preview URL in your browser: ' + url)
+        except OSError as error:
+            self.status.emit('Could not open the browser preview: ' + str(error))
+
     def start(self,key,source='video'):
         continuous = self.device is self.devices[key] and self.signature == ('live',)
         if not continuous:
@@ -192,6 +368,8 @@ class CastPreviewController(QObject):
             self.media_url = None
         self.device = self.devices[key]
         self.source = source
+        self.followed_job = None
+        self._clear_job_preview()
         self.snapshot_key=None;self.retry_after=0
         self.update_cast_button()
         self.timer.start()
@@ -248,17 +426,70 @@ class CastPreviewController(QObject):
             self.restore_mute = None
             audio.suppressed = False
 
+    def _clear_job_preview(self):
+        self.preview_key = None
+        self.preview_player.stop()
+        self.preview_player.setSource(QUrl())
+        self.preview_image = QImage()
+
+    def _movie_frame(self, frame):
+        if frame.isValid() and self.preview_key and self.preview_key[0] == 'video':
+            from .video_runtime import video_frame_image
+            image=video_frame_image(frame)
+            if not image.isNull():self.preview_image=image
+
+    def _job_frame(self, job):
+        from .local_latent_player import nearest_latent_index, read_latent_preview_image
+        event = job.preview_event or {}
+        media, path = event.get('media'), event.get('path')
+        if not path or media not in {'video', 'latent_frames', 'image'}:
+            return self.preview_image
+        index = 0
+        if media == 'latent_frames':
+            frame = int((time.monotonic() - (job.started_at or 0)) * event['fps']) % max(1, event['frames'])
+            index = nearest_latent_index(max(1, event['latent_frames']), frame)
+        key = (media, path, id(event), index)
+        if key != self.preview_key:
+            if media == 'video':
+                self.preview_key = key
+                self.preview_player.setSource(QUrl.fromLocalFile(path))
+                self.preview_player.play()
+            else:
+                try:
+                    image = read_latent_preview_image(event, index)
+                except (OSError, ValueError):
+                    return self.preview_image
+                self.preview_key = key
+                if not image.isNull():
+                    self.preview_image = image
+        return self.preview_image
+
     def update(self):
-        if self.device is None or self.closed.is_set():return
+        if self.closed.is_set() or (self.device is None and not self.browser_view):return
+        if self.device is None and self.snapshot is not None and self.server is not None and not self.server.connections:return
         panel=self.owner.project_preview_panel
         image=self.owner.image_generation_panel.pixmap.toImage() if self.source=='image' else panel.current_frame
-        kind='Image' if self.source=='image' else 'Video'
-        active=next((job for job in self.owner.render_queue.jobs if job.kind==kind and job.state in {'Rendering','Waiting','Cancelling'}),None)
+        jobs = self.owner.render_queue.jobs
+        active = next((job for job in jobs if job.state in {'Rendering', 'Cancelling'}), None)
+        if active is None:
+            active = next((job for job in jobs if job.state == 'Waiting'), None)
+        if active and self.followed_job != active.id:
+            if self.followed_job is not None:
+                self.source = 'image' if active.kind == 'Image' else 'video'
+            self.followed_job = active.id
+            self._clear_job_preview()
+        following = active is not None and (self.source == 'video' or active.kind == 'Image')
+        if following:
+            image = self._job_frame(active)
+        elif active is None and self.followed_job is not None:
+            self._clear_job_preview()
+            self.followed_job = None
+        status = cast_job_status(active, jobs) if active else None
         caption=''
         if active:
             from .local_widgets import progress_text
             caption=active.title+' · '+progress_text(active.progress_event)
-        key=(self.source,image.cacheKey() if image is not None else None,caption)
+        key=(self.followed_job,self.source,image.cacheKey() if image is not None else None,caption,status,active.eta_updated_at if active else None)
         server=self.server
         if key!=self.snapshot_key:
             self.snapshot_key=key
@@ -267,12 +498,20 @@ class CastPreviewController(QObject):
             if image.width()>960 or image.height()>540:
                 image=image.scaled(960,540,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
             image=image.convertToFormat(QImage.Format.Format_RGBA8888)
-            self.snapshot=(dict(width=image.width(),height=image.height(),caption=caption,format='rgba'),bytes(image.constBits()))
+            if status:
+                members = cast_members(active, jobs)
+                elapsed = cast_elapsed(members, time.monotonic())
+                status = dict(status, elapsed=round(elapsed), running=active.state == 'Rendering')
+            if status and active.eta_seconds is not None and active.eta_updated_at is not None:
+                status = dict(status, remaining=max(0, round(active.eta_seconds - (time.monotonic() - active.eta_updated_at))))
+            self.snapshot=(dict(width=image.width(),height=image.height(),caption=caption,status=status,format='rgba'),bytes(image.constBits()))
             if server is not None and not server.closed.is_set():server.push(*self.snapshot)
+        if self.device is None:
+            return
         path=panel.pending_preview_path
-        attached=self.source=='video' and not panel._rendering and path and Path(path).suffix.lower() in {'.mp4','.mov','.mkv','.webm'} and Path(path).is_file()
+        attached=not following and self.source=='video' and not panel._rendering and path and Path(path).suffix.lower() in {'.mp4','.mov','.mkv','.webm'} and Path(path).is_file()
         buffer = getattr(panel, '_memory_buffer', None)
-        memory = (self.source == 'video' and not panel._rendering and buffer is not None and buffer.isOpen())
+        memory = (not following and self.source == 'video' and not panel._rendering and buffer is not None and buffer.isOpen())
         attached = bool(attached or memory)
         signature = ('memory', panel._source_generation) if memory else ('media', path) if attached else ('live',)
         if signature == self.signature:
@@ -329,15 +568,21 @@ class CastPreviewController(QObject):
             threading.Thread(target=server.close,daemon=True).start();return
         self.server=server
         if self.snapshot is not None:server.push(*self.snapshot)
+        if self.pending_browser:
+            self.pending_browser = False
+            self.open_in_browser()
 
     def _connection_done(self,generation,error):
         if generation!=self.generation:return
         self.busy=False
         if error:
+            self.pending_browser = False
             self.status.emit(error);self.signature=None;self.retry_after=time.monotonic()+3
             self.mute_local(False)
 
     def stop(self):
+        self._clear_job_preview()
+        self.followed_job = None
         self.generation+=1;device=self.device;self.device=None;self.timer.stop()
         self.update_cast_button()
         self.busy=False;self.signature=None;self.snapshot=None;self.snapshot_key=None
@@ -347,6 +592,10 @@ class CastPreviewController(QObject):
             def stop_device():
                 with contextlib.suppress(Exception):device.quit_app()
             threading.Thread(target=stop_device,daemon=True).start()
+        self.pending_browser = False
+        if self.browser_view and not self.closed.is_set():
+            self.timer.start()
+            return
         server,self.server=self.server,None
         if server:threading.Thread(target=server.close,daemon=True).start()
 

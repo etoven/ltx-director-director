@@ -46,9 +46,10 @@ def test_preflight_accepts_existing_h3_encoders_and_rejects_incomplete_setup(tmp
     local.validate_profile(profile, 'video')
     assert local.align_h3_frames(5) == 124
     assert local.align_h3_frames(14.3) == 345
-    assert local.align_h3_frames(14.37) == 362
+    assert local.align_h3_frames(14.37) == 345
     assert local.align_h3_frames(15) == 362
-    with pytest.raises(ValueError): local.align_h3_frames(20)
+    assert local.align_h3_frames(20) == 481
+    with pytest.raises(ValueError): local.align_h3_frames(float('inf'))
 
 
 def fake_worker(monkeypatch, code):

@@ -7,7 +7,7 @@ from ltx_prompt_director.models import Segment
 from ltx_prompt_director.blend_conditioning import outgoing_spec,outgoing_reference,append_outgoing
 from ltx_prompt_director.video_extensions import continuation_reference
 from ltx_prompt_director.queue_persistence import video_spec
-from ltx_prompt_director.local_conditioning import render_conditioning_inputs,install_ref2va_conditioning,ref2va_audio_window,ref2va_video_window
+from ltx_prompt_director.local_conditioning import render_conditioning_inputs,install_ref2va_conditioning,ref2va_video_window
 
 
 def test_text_edges_use_asymmetric_trimmed_windows_and_survive_queue_spec(tmp_path,monkeypatch):
@@ -83,7 +83,7 @@ def test_ref2va_uses_native_video_audio_masks_without_reference_blocks():
     frames=[Image.new('RGB',(64,64),'red') for _ in range(11)]
     head=dict(kind='video',name='Incoming',duration=22/24,timeline_time=0,boundary='incoming')
     tail=dict(kind='video',name='Outgoing',duration=22/24,timeline_time=(362-22)/24,boundary='outgoing')
-    trims = [ref2va_audio_window(ref) for ref in (head, tail)]
+    trims = [ref2va_video_window(ref) for ref in (head, tail)]
     wave = torch.ones(2, round(32000 * 11 / 24))
     old_video=video.process;old_audio=audio.process
     with patch.dict(sys.modules,{'diffsynth.utils.data.audio':audio_module}),job_scope(pipe):
@@ -134,12 +134,12 @@ def test_keyframes_start_image_in_last_segment_keeps_following_blend(tmp_path):
     assert end['path'] == str(group_three_start) and end['kind'] == 'image'
     assert round(end['timeline_time'] * 24) == align_h3_frames(4) - 1
 
-    # The outgoing tail matches the second half of the following opening window.
+    # The outgoing tail matches the first frames after the following source In trim.
     owner.render_group_options['2'] = {'clip': dict(path=str(movie), duration=3, trim_start=12)}
     own, outgoing = conditions()
     assert own['path'] == str(group_two_start)
     assert outgoing['path'] == str(movie) and outgoing['boundary'] == 'outgoing'
-    assert outgoing['start'] == pytest.approx(.5 + 11 / 24)
+    assert outgoing['start'] == pytest.approx(.5)
     assert outgoing['timeline_start'] == pytest.approx(align_h3_frames(4) / 24 - 11 / 24)
     assert round(outgoing['timeline_end'] * 24) % 17 == 5
     aligned_out = align_conditioning_timeline([outgoing], 4)[0]
@@ -247,7 +247,7 @@ def test_borrowed_webm_frames_keep_order_and_are_center_cropped_in_memory(tmp_pa
     crops = read_reference_video(path, start=2/24, duration=11/24,
                                  width=96, height=64, fill_tail=False, crop_matte=True,
                                  crop_aspect=(960, 544))
-    assert len(crops) == 11 and all(frame.size == (136, 77) for frame in crops)
+    assert len(crops) == 11 and all(frame.size == (120, 68) for frame in crops)
     assert [frame.getpixel((50, 30))[0] for frame in crops] == pytest.approx(red, abs=5)
 
 
@@ -259,33 +259,14 @@ def test_keyframes_end_still_crops_to_render_aspect_without_stretching():
     source.paste('green', (0, 60, 2155, 1307))
     fitted = _fit_timeline_image(source, (960, 544), (960, 544))
 
-    assert fitted.size == (2155, 1221)
-    assert fitted.getpixel((1077, 0)) == fitted.getpixel((1077, 1220)) == (0, 128, 0)
+    assert fitted.size == (2130, 1207)
+    assert fitted.width * 544 == fitted.height * 960
+    assert fitted.getpixel((1077, 0)) == fitted.getpixel((1077, 1206)) == (0, 128, 0)
     assert _fit_timeline_image(Image.new('RGB', (960, 544)), (960, 544), (960, 544)).size == (960, 544)
     assert source.getpixel((1077, 0)) == (255, 0, 0)
     reference = _fit_timeline_image(source, (960, 544))
-    assert reference.getpixel((480, 0)) == (255, 0, 0)
-
-
-@pytest.mark.parametrize('overlap_frames', [22, 39, 56])
-def test_ref2va_audio_borrows_only_its_half_of_the_blend(overlap_frames):
-    overlap = overlap_frames / 24
-    half = overlap / 2
-    duration = 362 / 24
-    incoming = dict(boundary='incoming', start=3, timeline_time=0, duration=overlap)
-    outgoing = dict(boundary='outgoing', start=.5, timeline_time=duration-overlap, duration=overlap)
-
-    head = ref2va_audio_window(incoming)
-    tail = ref2va_audio_window(outgoing)
-    assert head['start'] == 3 and head['timeline_time'] == 0
-    assert head['duration'] == tail['duration'] == half
-    assert tail['start'] == pytest.approx(.5 + half)
-    assert tail['timeline_time'] == pytest.approx(duration - half)
-    assert tail['timeline_time'] + tail['duration'] == pytest.approx(duration)
-    assert outgoing['duration'] == incoming['duration'] == overlap
-    ordinary = dict(start=.5, timeline_time=2, duration=3)
-    assert ref2va_audio_window(ordinary) == ordinary
-
+    assert reference.size == fitted.size
+    assert reference.getpixel((480, 0)) == (0, 128, 0)
 
 
 @pytest.mark.parametrize(("total", "side", "outgoing", "incoming"), [

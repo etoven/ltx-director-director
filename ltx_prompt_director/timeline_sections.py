@@ -29,7 +29,7 @@ class TimelineGrid(QWidget):
         scale = owner.pixels_per_second
         paint_timeline_grid(painter, bounds, origin, scale)
         if owner.ruler.playhead is not None:
-            x = round(origin + owner.ruler.playhead * scale)
+            x = self.mapFromGlobal(owner.ruler.mapToGlobal(QPoint(round(owner.ruler.x_at(owner.ruler.playhead)), 0))).x()
             if gutter <= x < self.width():
                 painter.setPen(QColor('#f2c96b'))
                 painter.drawLine(x, 0, x, self.height())
@@ -93,8 +93,8 @@ class TimelineSections(QObject):
         self.viewport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.viewport.setMinimumHeight(80)
         layout.addWidget(self.viewport, 1)
-        for widget in (owner.timeline_cache_coverage, owner.timeline_bottom_scroll):
-            layout.addWidget(widget)
+        layout.addWidget(owner.timeline_bottom_scroll)
+        outer.insertWidget(2,owner.timeline_cache_coverage)
         workspace.setObjectName('timelineSharedPanel')
         workspace.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         owner.timeline.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -146,7 +146,7 @@ class TimelineSections(QObject):
         elif widget is audio and point.x() - audio.panel.timeline_scroll.horizontalScrollBar().value() < audio.panel.left:
             candidates = ((f'audio{lane}', 32, audio.lane_y(lane + 1)) for lane in range(audio.panel.lane_count))
         elif widget is shots.canvas and point.x() - shots.horizontalScrollBar().value() < shots.LEFT:
-            candidates = ((f'shot{lane}', 56 if lane < 2 else 32, shots.lane_y(lane + 1)) for lane in range(4))
+            candidates = ((f'shot{lane}', 56 if lane < 2 else 32, shots.lane_y(lane + 1)) for lane in range(2))
         else:
             return None
         return next(((key, default) for key, default, bottom in candidates
@@ -188,6 +188,11 @@ class TimelineSections(QObject):
 
     def update_lane_geometry(self):
         audio = self.owner.audio_panel
+        if self.owner.workspace_engine != 'shot_sequence':
+            show_audio = (self.owner.studio.supports_conditioning_audio()
+                          or (bool(audio.display_clips) and not self.owner.prompt_only_workspace))
+            audio.scroll.setVisible(show_audio)
+            self.empty_lane_space.setVisible(not show_audio)
         height = audio.canvas.lane_y(audio.lane_count)
         if audio.scroll.minimumHeight() != height:
             audio.scroll.setMinimumHeight(height)
@@ -205,19 +210,18 @@ class TimelineSections(QObject):
             owner.shot_sequence_panel.shots.attach_audio(audio)
         else:
             owner.shot_sequence_panel.shots.detach_audio()
-        show_audio = not sequence and owner.studio.supports_conditioning_audio()
-        audio.scroll.setVisible(show_audio)
-        self.empty_lane_space.setVisible(not show_audio)
+        if sequence:
+            audio.scroll.hide()
+            self.empty_lane_space.hide()
         audio.body.show()
         self.frame.setVisible(not sequence and not owner.prompt_only_workspace)
-        for index, widget in enumerate((owner.timeline_cache_coverage, owner.timeline_bottom_scroll), 1):
-            if sequence:
-                footer = owner.shot_sequence_panel.lane_footer
-                if footer.indexOf(widget) < 0:
-                    footer.addWidget(widget)
-            elif self.layout.indexOf(widget) < 0:
-                self.layout.insertWidget(self.layout.indexOf(self.viewport) + index, widget)
-            widget.show()
+        coverage=owner.timeline_cache_coverage
+        if self.outer.indexOf(coverage)<0:self.outer.insertWidget(2,coverage)
+        coverage.show()
+        bottom=owner.timeline_bottom_scroll
+        footer=owner.shot_sequence_panel.lane_footer if sequence else self.layout
+        if footer.indexOf(bottom)<0:footer.addWidget(bottom)
+        owner.studio._sync_scrollbar()
         self.update_lane_geometry()
         self.timer.start()
 
@@ -236,5 +240,11 @@ class TimelineSections(QObject):
         if self.brackets_layout is not None:
             self.brackets_layout.setContentsMargins(owner.main_track_label.width(), 0, 0, 0)
         owner.timeline_height = owner.timeline.height()
-        owner.studio.update_playhead()
-        owner.update_timeline_layout()
+        size = owner.timeline.viewport().size()
+        dimensions = (size.height(), size.width() if owner.timeline_fit_mode else None)
+        if dimensions != getattr(self, '_last_track_dimensions', None):
+            self._last_track_dimensions = dimensions
+            owner.update_timeline_layout(geometry_only=True)
+        else:
+            owner.sync_audio_timeline()
+            owner.studio.update_playhead()

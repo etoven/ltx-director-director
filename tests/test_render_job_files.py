@@ -33,7 +33,8 @@ def test_cleanup_only_selected_completed_group_and_file_export_drag(tmp_path):
     class Drag:
         def __init__(self,parent):pass
         def setMimeData(self,mime):drags.append(mime.urls()[0].toLocalFile())
-        def exec(self,action):assert action==Qt.DropAction.CopyAction
+        def exec(self,actions,default):
+            assert actions & Qt.DropAction.MoveAction and default == Qt.DropAction.CopyAction
     panel.list.setCurrentRow(3)
     with patch('ltx_prompt_director.render_widgets.QDrag',Drag):panel.list.startDrag(Qt.DropAction.CopyAction)
     assert drags==[jobs[-1].output_path]

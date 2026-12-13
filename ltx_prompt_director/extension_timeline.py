@@ -1,10 +1,12 @@
 """Timeline brackets for independently rendered video blocks."""
-from PySide6.QtCore import Qt, QRectF, QSize
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QRectF, QSize, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget, QComboBox, QSizePolicy, QStylePainter, QStyleOptionComboBox, QStyle, QMenu, QToolButton
 
 from .blend_conditioning import available_join_reference_counts
-from .blend_timing import DEFAULT_SECONDS
+from .blend_timing import DEFAULT_SECONDS, playback_overlap, blend_control_duration
 
 
 def preview_bounds(card,viewport):
@@ -29,6 +31,9 @@ class BlendComboBox(QComboBox):
         painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel,option)
 
 
+from .render_groups import REFERENCE_REVIEW_NOTE, reference_review_applies
+
+
 class ExtensionBrackets(QWidget):
     def __init__(self, owner):
         super().__init__()
@@ -36,6 +41,7 @@ class ExtensionBrackets(QWidget):
         self.setFixedHeight(42)
         self.setMouseTracking(True)
         self.group_resize = None
+        self.group_drag = None
         self.delete_button = QToolButton(self)
         self.delete_button.setText('×')
         self.delete_button.setAccessibleName('Delete timeline group')
@@ -44,7 +50,7 @@ class ExtensionBrackets(QWidget):
         self.delete_button.hide()
         self.link_buttons = {}
         self.hover_group = None
-        self.setToolTip('Each bracket is one render block. Select a segment to edit that group using the timeline settings below. Joins blend without adding time.')
+        self.setToolTip('Drag a group header to reorder the complete group. Drag its right edge to resize. Joins blend without adding time.')
 
     def spans(self):
         result=[]
@@ -85,6 +91,13 @@ class ExtensionBrackets(QWidget):
         if link:
             self.owner.open_library_project(project_id=link['id'], reveal=True)
 
+    def duration_text(self, group):
+        from .studio_ui import timeline_frames
+        frames = round(self.owner.render_group_duration(group) * 24)
+        if timeline_frames(self.owner):
+            return f'{frames}f'
+        return f'{frames / 24:.6f}'.rstrip('0').rstrip('.') + ' s'
+
     def group_blend_counts(self, groups):
         counts = {group: [None, None] for group in groups}
         for previous, following in zip(groups, groups[1:]):
@@ -95,12 +108,33 @@ class ExtensionBrackets(QWidget):
                 counts[following][0] = incoming
         return counts
 
+    def attached_video(self, group):
+        options = self.owner.render_group_options.get(str(group), {})
+        return (options.get('clip') or {}).get('path')
+
     def contextMenuEvent(self, event):
         group = next((key for key, left, right in self.spans() if left <= event.pos().x() <= right), None)
         if group is None:
             return
+        self.owner.select_timeline_group(group)
+        self.owner.select_render_group(group)
         actions = self.owner.timeline_groups
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        from .panel_design import add_status_menu
+        project_id = self.owner.current_project_id
+        for label, priority in [('Queue Group', 'queue'), ('Render Next', 'next'), ('Render Now', 'now')]:
+            menu.addAction(label, lambda checked=False, order=priority: self.owner.queue_timeline_group(group, order))
+        video = self.attached_video(group)
+        if video:
+            source = Path(video)
+            menu.addAction('Download Attached Video', lambda: self.owner.download_video_file(source, source.name))
+        menu.addSeparator()
+        add_status_menu(menu, 'Status', self.owner.project_status_tags(),
+                        self.owner.timeline_group_status(project_id, group),
+                        lambda name: self.owner.set_timeline_group_status(project_id, group, name))
+        menu.addAction('Export…', lambda: actions.export_group(group))
+        menu.addAction('Replace…', lambda: actions.replace_group(group))
         menu.addAction('Make group its own project', lambda: actions.extract(group))
         link = self.owner.render_group_options.get(str(group), {}).get('projectLink')
         if link:
@@ -109,6 +143,8 @@ class ExtensionBrackets(QWidget):
         menu.addAction('Add linked project group…', lambda: actions.choose_link())
         menu.addSeparator()
         menu.addAction('Delete entire group', lambda: actions.delete(group))
+        menu.addSeparator()
+        self.owner.add_project_save_actions(menu)
         menu.exec(event.globalPos())
 
     def leaveEvent(self, event):
@@ -116,10 +152,22 @@ class ExtensionBrackets(QWidget):
         super().leaveEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self.group_drag is not None:
+            drag = self.group_drag
+            if abs(event.globalPosition().x()-drag['x']) > 8:
+                drag['active'] = True
+                spans = self.spans()
+                drag['before'] = next((key for key,left,right in spans
+                                       if event.position().x() < (left+right)/2), None)
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.update()
+            event.accept();return
         if self.group_resize is not None:
-            origin, duration, scale = self.group_resize
-            delta = (event.globalPosition().x() - origin) / scale
-            self.owner.requested_length.setValue(max(.01, duration + delta))
+            resize=self.group_resize
+            delta = (event.globalPosition().x() - resize['origin']) / resize['scale']
+            self.owner.requested_length.setValue(max(1, round((resize['duration'] + delta) * 24)) / 24)
+            self.restore_resize_scroll(resize)
+            QTimer.singleShot(0,lambda:self.restore_resize_scroll(resize))
             event.accept()
             return
         groups = list(self.owner.render_groups())
@@ -131,11 +179,15 @@ class ExtensionBrackets(QWidget):
                 resize = right - event.position().x() < 10 and not self.owner.ai_busy and not self.owner.linked_group(group)
                 self.setCursor(Qt.CursorShape.SizeHorCursor if resize else Qt.CursorShape.ArrowCursor)
                 incoming, outgoing = self.group_blend_counts(groups)[group]
-                details = [f'Group {groups.index(group)+1} · {self.owner.render_group_duration(group):g} s']
+                details = [f'Group {groups.index(group)+1} · {self.duration_text(group)}']
+                if self.attached_video(group):
+                    details.append('Video attached')
                 if incoming is not None:
                     details.append(f'{incoming} incoming reference frames')
                 if outgoing is not None:
                     details.append(f'{outgoing} outgoing reference frames')
+                if reference_review_applies(self.owner, group):
+                    details.append(REFERENCE_REVIEW_NOTE)
                 self.setToolTip('Drag to resize the group' if resize else ' · '.join(details))
                 break
         else:
@@ -149,16 +201,39 @@ class ExtensionBrackets(QWidget):
             for group,left,right in self.spans():
                 if left<=event.position().x()<=right:
                     row=next(i for i,s in enumerate(self.owner.segments) if s.render_group==group)
-                    self.owner.timeline.setCurrentRow(row)
+                    scroll=self.owner.timeline.horizontalScrollBar().value()
+                    modifiers=event.modifiers()
+                    self.owner.select_timeline_group(group,modifiers,row)
+                    if modifiers & (Qt.KeyboardModifier.ControlModifier|Qt.KeyboardModifier.ShiftModifier):
+                        event.accept();return
                     if right - event.position().x() < 10 and not self.owner.ai_busy and not self.owner.linked_group(group):
-                        self.group_resize = (event.globalPosition().x(), self.owner.render_group_duration(group),
-                                             max(.1, self.owner.pixels_per_second))
+                        self.owner.keep_timeline_scale()
+                        self.group_resize = dict(origin=event.globalPosition().x(),duration=self.owner.render_group_duration(group),
+                                             scale=max(.1,self.owner.pixels_per_second),scroll=scroll)
+                        self.restore_resize_scroll(self.group_resize)
+                        resize=self.group_resize
+                        QTimer.singleShot(0,lambda:self.restore_resize_scroll(resize))
+                        self.grabMouse()
+                    else:
+                        self.group_drag = dict(group=group,x=event.globalPosition().x(),active=False,before=group)
                         self.grabMouse()
                     event.accept();return
         super().mousePressEvent(event)
 
+    def restore_resize_scroll(self,resize):
+        if self.group_resize is resize:
+            self.owner.timeline.horizontalScrollBar().setValue(resize['scroll'])
+
     def mouseReleaseEvent(self, event):
+        if self.group_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+            drag=self.group_drag;self.group_drag=None;self.releaseMouse();self.unsetCursor();self.update()
+            if drag['active']:
+                self.owner.timeline_groups.reorder(drag['group'],drag['before'])
+            elif self.owner.grouped_sequence.enabled:
+                self.owner.seek_timeline_point(event.globalPosition().toPoint())
+            event.accept();return
         if self.group_resize is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.restore_resize_scroll(self.group_resize)
             self.group_resize = None
             self.releaseMouse()
             event.accept()
@@ -170,35 +245,60 @@ class ExtensionBrackets(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(),QColor('#171f24'))
         painter.scale(1, self.height() / 42)
-        selected=self.owner.current_segment()
+        selected_groups=self.owner.timeline_selected_groups()
         groups = list(self.owner.render_groups())
         counts = self.group_blend_counts(groups)
         spans = self.spans()
         self.position_links(spans)
         for group,left,right in spans:
             if right<0 or left>self.width():continue
-            active=selected and selected.render_group==group
+            active=group in selected_groups
             linked = self.owner.linked_group(group)
             color = QColor('#969696' if linked else '#9bdacb' if active else '#638f9e')
-            painter.setPen(QPen(color,2 if active else 1))
+            panel = getattr(self.owner, 'render_queue_panel', None)
+            tag_color = None
+            if panel is not None:
+                status = self.owner.timeline_group_status(self.owner.current_project_id, group)
+                tag_color = panel.status_colors.get(status.casefold())
+            if tag_color:
+                color = QColor(tag_color)
+                painter.fillRect(QRectF(left+3, 0, right-left-6, 41), color.darker(240))
+            if active:
+                tint=QColor('#58cbe8');tint.setAlpha(52)
+                painter.fillRect(QRectF(left+3,0,right-left-6,41),tint)
+                color=QColor('#7ce5ff')
+            painter.setPen(QPen(color,2.5 if active else 1))
             left+=3;right-=3
             painter.drawLine(left,25,left,9);painter.drawLine(left,9,right,9);painter.drawLine(right,9,right,25)
             if right - left > 16:
                 painter.drawLine(right-3,13,right-3,22)
-            length=self.owner.render_group_duration(group)
             group_label = f'Group {groups.index(group)+1}'
+            if reference_review_applies(self.owner, group):
+                group_label = '⚑ ' + group_label
             link = self.owner.render_group_options.get(str(group), {}).get('projectLink', {})
-            title = f'{group_label} · {length:g} s' + (' · Linked (read-only)' if link else '')
+            title = f'{group_label} · {self.duration_text(group)}' + (' · Linked (read-only)' if link else '')
             visible_left=max(0,left);visible_right=min(self.width(),right)
             if linked:
                 visible_right = max(visible_left, visible_right-55)
             available = max(0, visible_right-visible_left-12)
+            attached = self.attached_video(group)
+            icon_size = min(round(16 * self.height() / 42), available) if attached else 0
+            icon_space = icon_size + 3 if icon_size else 0
+            available = max(0, available - icon_space)
             metrics = painter.fontMetrics()
             label = title if metrics.horizontalAdvance(title) <= available else group_label
             label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, available)
-            width=painter.fontMetrics().horizontalAdvance(label)+10
+            width=painter.fontMetrics().horizontalAdvance(label)+10+icon_space
             rect=QRectF((visible_left+visible_right-width)/2,0,width,19)
-            painter.fillRect(rect,QColor('#171f24'));painter.drawText(rect,Qt.AlignmentFlag.AlignCenter,label)
+            painter.fillRect(rect, QColor('#24515f') if active else color.darker(240) if tag_color else QColor('#171f24'))
+            if tag_color:
+                painter.setPen(QColor('#e2ebf1'))
+            if icon_size:
+                from .render_widgets import metric_image
+                image = metric_image('video')
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawPixmap(QRectF(rect.left()+5, 1.5, icon_size, 16), image, QRectF(image.rect()))
+            painter.drawText(rect.adjusted(icon_space, 0, 0, 0),Qt.AlignmentFlag.AlignCenter,label)
             incoming, outgoing = counts[group]
             shares = [(incoming, 'In', Qt.AlignmentFlag.AlignLeft, '#85ddd1'),
                       (outgoing, 'Out', Qt.AlignmentFlag.AlignRight, '#f0b276')]
@@ -216,6 +316,10 @@ class ExtensionBrackets(QWidget):
                 painter.setPen(QColor(color))
                 painter.drawText(QRectF(x, 22, label_width, 18), alignment, label)
 
+        if self.group_drag and self.group_drag['active']:
+            spans=self.spans();before=self.group_drag['before']
+            x=next((left for key,left,right in spans if key==before),spans[-1][2] if spans else 0)
+            painter.setPen(QPen(QColor('#72dce2'),3));painter.drawLine(round(x),0,round(x),42)
 
 
 class BlendEdgeHandle(QWidget):
@@ -231,12 +335,17 @@ class BlendEdgeHandle(QWidget):
 
     def mousePressEvent(self,event):
         if event.button()==Qt.MouseButton.LeftButton:
-            self.anchor=event.globalPosition().x();self.original=self.control.length.value();self.grabMouse();event.accept()
+            self.anchor=event.globalPosition().x();self.original=self.control.length.value();self.scale=max(.001,self.control.owner.pixels_per_second);self.grabMouse();event.accept()
 
     def mouseMoveEvent(self,event):
         if self.anchor is None:return
-        delta=2*(event.globalPosition().x()-self.anchor)/max(.001,self.control.owner.pixels_per_second)
-        self.control.length.setValue(max(0,min(15,self.original+delta*self.side)))
+        delta=2*(event.globalPosition().x()-self.anchor)/self.scale
+        owner = self.control.owner
+        frames = round(max(0, self.original+delta*self.side) * 24)
+        from .studio_ui import snap
+        frames = round(snap(owner,frames/24,self.scale)*24)
+        maximum = round(self.control.maximum_duration() * 24)
+        self.control.length.setValue(max(1, min(maximum, frames)) / 24)
         event.accept()
 
     def mouseReleaseEvent(self,event):
@@ -245,10 +354,16 @@ class BlendEdgeHandle(QWidget):
 
 class BlendControl(QWidget):
     """A single mix region, resized directly by its two timeline edges."""
-    def __init__(self,owner,group):
-        super().__init__()
+    def __init__(self,owner,group,parent=None):
+        super().__init__(parent)
         from PySide6.QtWidgets import QVBoxLayout,QHBoxLayout,QLabel,QDoubleSpinBox,QComboBox
         from .shot_sequence import MODES
+        class DurationEditor(QDoubleSpinBox):
+            def resizeEvent(self,event):
+                super().resizeEvent(event)
+                # The application's spin-button styling reserves an edit field
+                # even with NoButtons; this compact field has no button column.
+                self.lineEdit().setGeometry(2,2,max(1,self.width()-4),max(1,self.height()-4))
         self.owner=owner;self.group=group
         self.setToolTip('Drag either edge to change blend length. Right-click for blend mode and side at narrow zoom.');self.setObjectName('extensionBlendBox');self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground,True)
         self.setStyleSheet('#extensionBlendBox{background:#14262d;border-top:1px solid #63868e;border-bottom:1px solid #63868e;border-left:0;border-right:0;} QLabel{background:transparent;border:0;color:#b9dfd7}')
@@ -257,15 +372,28 @@ class BlendControl(QWidget):
         row.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.setMinimumWidth(0)
         self.left_handle=BlendEdgeHandle(self,-1);row.addWidget(self.left_handle)
-        setting=owner.extension_transition(group);self._last_blend_length=setting['overlap'] or DEFAULT_SECONDS
-        # Internal bounded value; the only visible length controls are the edges.
+        setting=owner.extension_transition(group);self._last_blend_length=blend_control_duration(setting) or owner.render_group_options.get(str(group),{}).get('blendLength') or DEFAULT_SECONDS
+        if 'playback_frames' in setting:self._last_blend_length=2*setting['playback_frames']/24
+        # Keep a seconds-valued backing control for the existing handle and transition routes.
         self.length=QDoubleSpinBox(self);groups=list(owner.render_groups());index=groups.index(group)
-        maximum=min(owner.render_group_duration(group),owner.render_group_duration(groups[index-1]))
+        maximum=self.maximum_duration()
         self.length.setRange(0,maximum);self.length.setDecimals(4)
-        self.length.setValue(0 if setting['blend']=='cut' else setting['overlap']);self.length.hide()
+        self.length.setValue(blend_control_duration(setting));self.length.hide()
         middle=QVBoxLayout();middle.setContentsMargins(0,0,0,0);middle.setSpacing(2)
-        self.title=QLabel(self);self.title.hide()
+        self.duration_editor = DurationEditor(self)
+        self.duration_editor.setAccessibleName('Blend duration')
+        self.duration_editor.setKeyboardTracking(False)
+        self.duration_editor.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.duration_editor.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self.duration_editor.setMinimumWidth(0)
+        self.duration_editor.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.duration_editor.setStyleSheet('QDoubleSpinBox{font-size:10px;color:#d3e6e8;padding:1px 0;min-width:0;}'
+            'QDoubleSpinBox QLineEdit{font-size:10px;color:#d3e6e8;padding:0;min-width:0;}')
+        self.duration_editor.lineEdit().setMinimumWidth(0)
+        self.duration_editor.editingFinished.connect(self.edit_duration)
+        middle.addWidget(self.duration_editor)
         self.diagram=BlendDiagram(owner,group);middle.addWidget(self.diagram,1)
+        self.diagram.control=self
         self.mode=BlendComboBox();self.mode.setMinimumWidth(0);self.mode.setMinimumContentsLength(1)
         self.mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon);self.mode.setAccessibleName('Blend mode')
         for mode in MODES:self.mode.addItem(blend_type_icon(mode),'Hard cut' if mode=='cut' else mode.replace('_',' ').title(),mode)
@@ -275,8 +403,7 @@ class BlendControl(QWidget):
         row.addLayout(middle,1)
         self.right_handle=BlendEdgeHandle(self,1);row.addWidget(self.right_handle)
         def title():
-            index=list(owner.render_groups()).index(group)
-            self.title.setText(f'{index} → {index+1} · {self.length.value():g} s')
+            self.update_duration_label()
         def update():
             from .blend_timing import blend_seconds
             cut = self.mode.currentData() == 'cut'
@@ -284,8 +411,9 @@ class BlendControl(QWidget):
             self.mode.setToolTip(self.mode.currentText())
             if cut and previous:
                 self._last_blend_length = previous
-            snapped = blend_seconds(previous or self._last_blend_length, maximum, cut=cut)
+            snapped = blend_seconds(previous or self._last_blend_length, self.maximum_duration(), cut=cut)
             self.length.blockSignals(True)
+            self.length.setMaximum(self.maximum_duration())
             self.length.setValue(snapped)
             self.length.blockSignals(False)
             if snapped:
@@ -301,6 +429,34 @@ class BlendControl(QWidget):
         self.side.currentIndexChanged.connect(side_changed)
         title()
         for control in (self.length,self.left_handle,self.right_handle):control.setEnabled(setting['blend']!='cut')
+
+    def maximum_duration(self):
+        groups = list(self.owner.render_groups())
+        index = groups.index(self.group)
+        maximum=min(self.owner.render_group_duration(self.group),self.owner.render_group_duration(groups[index-1]))
+        return maximum*(2 if 'playback_frames' in self.owner.extension_transition(self.group) else 1)
+
+    def edit_duration(self):
+        from .studio_ui import timeline_frames
+        value = self.duration_editor.value()
+        frames = round(value if timeline_frames(self.owner) else value * 24)
+        self.length.setValue(min(self.maximum_duration(), max(1, frames) / 24))
+        self.update_duration_label()
+
+    def update_duration_label(self):
+        from .studio_ui import timeline_frames
+        frames = round(self.length.value() * 24)
+        use_frames = timeline_frames(self.owner)
+        self.duration_editor.blockSignals(True)
+        self.duration_editor.setDecimals(0 if use_frames else 6)
+        self.duration_editor.setRange(0, round(self.maximum_duration()*24) if use_frames else self.maximum_duration())
+        self.duration_editor.setSingleStep(1 if use_frames else 1/24)
+        self.duration_editor.setSuffix('f' if use_frames else 's')
+        self.duration_editor.setValue(frames if use_frames else frames/24)
+        self.duration_editor.setEnabled(self.mode.currentData() != 'cut')
+        self.duration_editor.blockSignals(False)
+        self.duration_editor.setToolTip('Edit blend duration · Enter to apply' +
+            f'\n{frames} frames · {frames / 24:.6f} seconds')
 
     def contextMenuEvent(self,event):
         from PySide6.QtWidgets import QMenu
@@ -361,17 +517,39 @@ class BlendDiagram(QWidget):
         super().__init__();self.owner=owner;self.group=group
         self.setObjectName("extensionBlendDiagram")
         self.setMinimumHeight(36)
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
         self.update_details()
+
+    def mousePressEvent(self,event):
+        if hasattr(self,'control'):self.control.right_handle.mousePressEvent(event)
+
+    def mouseMoveEvent(self,event):
+        if hasattr(self,'control'):self.control.right_handle.mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self,event):
+        if hasattr(self,'control'):self.control.right_handle.mouseReleaseEvent(event)
 
     def update_details(self):
         setting = self.owner.extension_transition(self.group)
-        outgoing, incoming = self.reference_counts = available_join_reference_counts(self.owner, self.group)
+        if setting['blend']=='cut':
+            outgoing=incoming=0
+        elif 'playback_frames' in setting:
+            outgoing=incoming=int(setting['playback_frames'])
+        else:
+            outgoing,incoming=available_join_reference_counts(self.owner,self.group)
+        self.reference_counts=outgoing,incoming
         if setting['blend'] == 'cut':
             details = 'Hard cut · 0 outgoing references · 0 incoming references'
+        elif 'playback_frames' in setting:
+            options=self.owner.render_group_options.get(str(self.group),{})
+            start=int(options.get('clip',{}).get('trim_start') or 0)
+            end=setting['source_end_frame']
+            details=(f'Aligned join · {outgoing} frames each side · '
+                     f'source [{end-outgoing}, {end}) · destination [{start}, {start+incoming})')
         else:
-            details = (f'{outgoing} outgoing reference frames · {incoming} incoming reference frames'
+            details = (f'Planned join · {outgoing} outgoing reference frames · {incoming} incoming reference frames'
                        f' · {setting["overlap"]:.3f} s blend')
-        self.setToolTip(details)
+        self.setToolTip(details+'\nDrag the strip to adjust overlap using timeline snapping.')
         self.setAccessibleName(details)
         self.update()
 

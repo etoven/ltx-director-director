@@ -29,5 +29,5 @@ def emit(kind, **values):
     _OUTPUT.flush()
 
 
-def progress(message, percent=None, eta=None):
-    emit('progress', message=message, percent=percent, eta_seconds=eta)
+def progress(message, percent=None, eta=None, **metrics):
+    emit('progress', message=message, percent=percent, eta_seconds=eta, **metrics)

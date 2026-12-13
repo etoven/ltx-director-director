@@ -4,6 +4,15 @@ import hashlib
 import json
 from pathlib import Path
 
+REFERENCE_REVIEW_NOTE = ('After the initial render, check this sequence for lost visual context. '
+                         'If subjects or details drift, generate references in Full mode.')
+
+
+def reference_review_applies(owner, group):
+    context = owner.render_group_options.get(str(group), {}).get('context', {})
+    return context.get('workspaceDefinition', {}).get('engine', owner.workspace_engine).startswith('minimax')
+
+
 CONTEXT_KEYS=('projectType','workspaceDefinition','globalPrompt','directorIntent','directionOptions','magicBuild','minimaxH3','output')
 
 def normalize_context(context):
@@ -108,13 +117,18 @@ def queued_timeline_inputs(timeline, group, request, predecessors):
             previous = order[position - 1]
             clip = stored_group_clip(options, previous)
             revision = options.get(str(previous), {}).get('attachmentRevision', 0)
-            finished = [(path, dependency) for key, path, saved_revision, dependency in predecessors
-                        if key == str(previous) and saved_revision == revision and Path(path).is_file()]
-            # An explicit predecessor is this take's source, even while its
-            # finished output is still being copied into the project library.
-            path = next((path for path, dependency in finished if dependency), '')
-            if not path and not clip and finished:
-                path = finished[0][0]
+            # An explicit parent identifies the exact take the queue just rendered.
+            # Its enqueue-time attachment revision can predate a timeline edit.
+            parents = [path for key, path, _, dependency in predecessors
+                       if str(key) == str(previous) and dependency]
+            for path in parents:
+                if not path or not Path(path).is_file():
+                    raise FileNotFoundError('The queued predecessor movie is unavailable.')
+            path = parents[0] if parents else ''
+            if not path and not clip:
+                path = next((path for key, path, saved_revision, _ in predecessors
+                             if str(key) == str(previous) and saved_revision == revision
+                             and path and Path(path).is_file()), '')
             if path:
                 incoming = dict(path=path, duration=None, trim_start=0,
                                 overlap=join['overlap'], side=join['side'])

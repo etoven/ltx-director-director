@@ -8,7 +8,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import OrderedDict
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 from fractions import Fraction
 import hashlib
 import io
@@ -41,7 +41,7 @@ def source_identity(shot):
     if not shot.media_path:return ('placeholder',shot.id,shot.name)
     digest=getattr(shot,'_media_digest','')
     archive=getattr(shot,'_archive_source',None)
-    if digest:return ('digest',digest)
+    if digest:return ('verified-render-digest-v2',digest)
     if archive:return ('archive',*archive)
     path=Path(shot.media_path)
     try:
@@ -68,6 +68,8 @@ class Plan:
     signature: tuple
     starts: tuple
     missing: frozenset
+    audio_frames: tuple=()
+    audio_settings: dict=field(default_factory=dict)
 
     def part_index(self, frame):
         return max(0, bisect_right(self.starts, frame) - 1)
@@ -117,23 +119,27 @@ def make_plan(shots,options):
         key=_hash((source_identity(shot),full_count,width,height))
         source=copy.copy(shot);source.duration=full_count/FPS;source.trim_start=0
         sources[key]=source
-        clips.append({'frames':count,'key':key,'start':start})
+        clips.append({'frames':count,'key':key,'start':start,'shot_id':shot.id})
     join_options=transitions([shot.id for shot in shots],opts)
-    joins,count=overlaps(clips,[join['overlap'] for join in join_options])
-    frames=[]
-    for index,clip in enumerate(clips):
-        destination=[('source',clip['key'],clip['start']+i) for i in range(clip['frames'])]
-        amount=joins[index-1] if index else 0
-        join=join_options[index-1] if index else None
-        if not amount:frames+=destination
-        elif join['blend']=='cut':
-            frames=frames+destination[amount:] if join['side']=='destination' else frames[:-amount]+destination
-        else:
-            start, stop = matched_blend_span(amount, join['side'])
-            tail = frames[-amount:]
-            mixed = [('blend', join['blend'], 'source', i - start + 1, stop - start + 1,
-                      tail[i], destination[i]) for i in range(start, stop)]
-            frames = frames[:-amount] + tail[:start] + mixed + destination[stop:]
+    joins,count=overlaps(clips,join_options)
+    def recipes(audio=False):
+        frames=[]
+        for index,clip in enumerate(clips):
+            destination=[('source',clip['key'],clip['start']+i)+((clip['shot_id'],) if audio else ()) for i in range(clip['frames'])]
+            amount=joins[index-1] if index else 0
+            join=join_options[index-1] if index else None
+            if not amount:frames+=destination
+            elif join['blend']=='cut':
+                frames=frames+destination[amount:] if join['side']=='destination' else frames[:-amount]+destination
+            else:
+                start, stop = (0, amount) if 'playback_frames' in join else matched_blend_span(amount, join['side'])
+                tail = frames[-amount:]
+                mixed = [('blend', join['blend'], 'source', i - start + 1, stop - start + 1,
+                          tail[i], destination[i]) for i in range(start, stop)]
+                frames = frames[:-amount] + tail[:start] + mixed + destination[stop:]
+        return frames
+    frames=recipes()
+    audio_frames=tuple(recipes(True))
     parts=[];start=0
     while start<len(frames):
         first=frames[start];shape=_shape(first)
@@ -143,9 +149,13 @@ def make_plan(shots,options):
             if _shape(frames[i])!=shape:end=i;break
         block=tuple(frames[start:end]);key=_hash((width,height,block))
         parts.append(Part(start,block,key));start=end
-    return Plan(sources, parts, count, width, height, tuple((part.key, len(part.frames)) for part in parts),
+    audio_settings=copy.deepcopy(opts.get('source_audio',{}))
+    if opts.get('source_audio_solo'):audio_settings['__solo__']=True
+    signature=tuple((part.key,len(part.frames)) for part in parts)
+    if audio_settings:signature+=(('source-audio',_hash(audio_settings)),)
+    return Plan(sources, parts, count, width, height, signature,
                 tuple(part.start for part in parts),
-                frozenset(key for key, shot in sources.items() if source_identity(shot)[0] == 'placeholder'))
+                frozenset(key for key, shot in sources.items() if source_identity(shot)[0] == 'placeholder'),audio_frames,audio_settings)
 
 
 def _encode(images,width,height,cancel):
@@ -272,11 +282,37 @@ class PreviewCache:
             for index in range(len(blocks)):
                 old=self._entries.pop(('source-block',key,index),None)
                 if old:self._bytes-=old[1]
+        self.workfiles.write_strip(key, thumbs, peaks)
         self.put(('source',key),result,sum(map(len,blocks))+len(audio)+sum(map(len,thumbs)))
         for index in range(len(blocks)):self.workfiles.remove(('source-block',key,index))
         self.stats['source_builds']+=1
         if notify:notify(key,thumbs,peaks)
         return result
+
+    def preview_frame(self,plan,frame,cancel=None):
+        """Decode only the contributing source frames, before any cache rebuild."""
+        _check(cancel)
+        if not plan.parts:return None
+        frame=max(0,min(plan.count-1,int(frame)))
+        if plan.pending_frame(frame):return None
+        part=plan.parts[plan.part_index(frame)]
+        paths={}
+        def image(entry):
+            _check(cancel)
+            if entry[0]=='source':
+                _,key,offset=entry
+                identity=('playhead-frame',key,offset)
+                pixels=self.memory_get(identity)
+                if pixels is None:
+                    if key not in paths:paths[key]=materialize_source(plan.sources[key])
+                    pixels=next(_frames(dict(path=paths[key],trim_start=offset,frames=1),
+                        plan.width,plan.height,cancel,seek=True))
+                    self._remember(identity,pixels,pixels.nbytes)
+                return pixels
+            _,mode,side,numerator,denominator,left,right=entry
+            return blend_frame(image(left),image(right),numerator/denominator,mode,side)
+        pixels=image(part.frames[frame-part.start])
+        return plan.width,plan.height,pixels.tobytes()
 
     def build(self,plan,cancel=None,progress=None,region_ready=None,thumbnails=None,partial=None,
               priority=None, focused=None):
@@ -392,13 +428,17 @@ class PreviewCache:
         memory=io.BytesIO();audio_arrays=OrderedDict()
         def samples(frame):
             if frame[0]=='source':
-                _,key,index=frame
+                _,key,index,*ident=frame
                 if key not in audio_arrays:
                     item=source(key)
                     audio_arrays[key]=np.frombuffer(zlib.decompress(item['audio']),dtype=np.float32).reshape(2,-1)
                     while len(audio_arrays)>4:audio_arrays.popitem(last=False)
                 audio_arrays.move_to_end(key)
-                return audio_arrays[key][:,index*SAMPLES:(index+1)*SAMPLES]
+                pcm=audio_arrays[key][:,index*SAMPLES:(index+1)*SAMPLES]
+                if ident:
+                    from .source_audio import apply_mix
+                    pcm=apply_mix(pcm,{**plan.audio_settings.get(ident[0],{}),'_solo_active':plan.audio_settings.get('__solo__',False)})
+                return pcm
             _, _, _, numerator, denominator, left, right = frame
             alpha = (np.arange(SAMPLES, dtype=np.float32) + (numerator - 1) * SAMPLES + 1) / (
                 (denominator - 1) * SAMPLES + 1)
@@ -415,7 +455,7 @@ class PreviewCache:
                         packet.stream=video;packet.pts=part.start+index;packet.dts=packet.pts
                         packet.time_base=Fraction(1,FPS);packet.duration=1
                         output.mux(packet)
-                pcm=np.concatenate([samples(f) for f in part.frames],axis=1)
+                pcm=np.concatenate([samples(f) for f in (plan.audio_frames[part.start:part.start+len(part.frames)] if plan.audio_frames else part.frames)],axis=1)
                 cursor=0
                 while cursor<pcm.shape[1]:
                     size=min(960,pcm.shape[1]-cursor)

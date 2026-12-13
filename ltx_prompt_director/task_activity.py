@@ -1,15 +1,17 @@
 """Status-bar activity across Director's background workers."""
 
-from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
+from time import monotonic
+from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRectF, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QFrame, QHeaderView, QHBoxLayout, QLabel, QPushButton, QToolButton,
+from PySide6.QtWidgets import (QFrame, QHeaderView, QLabel, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from .render_queue import ACTIVE_STATES
+from .desktop_notifications import DesktopNotifications
 
 JOB_LABELS = {
     "_write_library_archive": ("Projects", "Save project"),
@@ -50,6 +52,9 @@ class Task:
     state: str = "Queued"
     percent: float | None = None
     detail: str = ""
+    key: str = ""
+    created: float = field(default_factory=monotonic)
+    export_path: str = ""
 
     def progress_text(self):
         if self.percent is not None and self.state in {"Running", "Rendering"}:
@@ -68,9 +73,14 @@ class TaskActivity(QToolButton):
         self.queue = queue
         self.ids = count(1)
         self.tasks = {}
-        self.recent = deque(maxlen=12)
-        self.settings = QSettings()
-        self.swept_render_ids = set(self.settings.value("background_tasks/swept_render_ids", [], type=list))
+        self.export_notices = {}
+        self.render_keys = {}
+        self.tracking = set()
+        self.hidden = set()
+        self.dismissed_exports = set()
+        self.desktop = DesktopNotifications(self)
+        self.desktop.dismissed.connect(self.dismiss)
+        self.desktop.activated.connect(self.open_from_desktop)
         self.phase = 0
         self.animation = QTimer(self, interval=55)
         self.animation.timeout.connect(self.advance_icon)
@@ -80,14 +90,7 @@ class TaskActivity(QToolButton):
         self.popup.setObjectName("backgroundTasksPopup")
         self.popup.setAccessibleName("Background tasks")
         layout = QVBoxLayout(self.popup)
-        header = QHBoxLayout()
-        header.addWidget(QLabel("Background tasks"))
-        header.addStretch()
-        self.sweep_button = QPushButton("Sweep")
-        self.sweep_button.setToolTip("Clear completed, failed and cancelled tasks from this window")
-        self.sweep_button.clicked.connect(self.sweep)
-        header.addWidget(self.sweep_button)
-        layout.addLayout(header)
+        layout.addWidget(QLabel("Background tasks"))
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Task", "Progress", "Stage"])
         self.tree.setRootIsDecorated(False)
@@ -100,12 +103,14 @@ class TaskActivity(QToolButton):
         self.empty = QLabel("No background tasks")
         layout.addWidget(self.empty)
         self.clicked.connect(self.toggle_popup)
-        queue.changed.connect(self.schedule_refresh)
+        queue.changed.connect(self.sync_queue)
+        self.sync_queue()
         self.refresh()
 
-    def begin(self, domain, title):
+    def begin(self, domain, title, *, export_path=""):
         identifier = next(self.ids)
-        self.tasks[identifier] = Task(domain, title)
+        self.tasks[identifier] = Task(domain, title, key=f'task:{identifier}', export_path=export_path)
+        QTimer.singleShot(2000, self, self.schedule_refresh)
         self.schedule_refresh()
         return identifier
 
@@ -125,14 +130,67 @@ class TaskActivity(QToolButton):
         if task:
             task.state = state
             task.detail = ""
-            self.recent.appendleft(task)
+            self.remember_result(task)
+            self.hidden.discard(task.key)
             self.schedule_refresh()
 
-    def sweep(self):
-        self.recent.clear()
-        self.swept_render_ids = {job.id for job in self.queue.jobs if job.state not in ACTIVE_STATES}
-        self.settings.setValue("background_tasks/swept_render_ids", sorted(self.swept_render_ids))
-        self.refresh()
+    def remember_result(self, task):
+        if task.key in self.hidden:
+            return
+        if task.domain in {'Export', 'Backup'} or task.key in self.tracking:
+            self.tracking.discard(task.key)
+            if task.export_path:
+                self.export_notices[task.key] = task.export_path
+            self.desktop.publish(task.key, task.domain, task.title, task.state, task.percent, '', False)
+
+    def dismiss(self, key):
+        self.desktop.discard(key)
+        self.tracking.discard(key)
+        active = next((job for job in self.tasks.values() if job.key == key), None)
+        if key in self.render_keys.values() or active:
+            self.hidden.add(key)
+        path = self.export_notices.pop(key, '')
+        if active and active.export_path:
+            path = active.export_path
+            self.dismissed_exports.add(path)
+        bar = self.parentWidget()
+        if path and hasattr(bar, 'currentMessage'):
+            if bar.currentMessage() in (f'Exported: {path}', f'Exporting {Path(path).name}…'):
+                bar.clearMessage()
+
+    def sync_queue(self):
+        for job in self.queue.jobs:
+            key = self.render_keys.get(job.id)
+            if job.state in ACTIVE_STATES:
+                if key is None:
+                    key = f'render:{job.id}:{next(self.ids)}'
+                    self.render_keys[job.id] = key
+                if key not in self.hidden:
+                    waiting = job.state == 'Waiting'
+                    stage = ('Waiting in queue' if waiting else
+                             job.render_stage[1] if job.state == 'Rendering' and job.render_stage else job.state)
+                    self.desktop.publish(key, 'Render', job.title, job.state,
+                                         None if waiting else job.percent, stage, True)
+            elif key is not None:
+                self.render_keys.pop(job.id)
+                if key not in self.hidden:
+                    self.desktop.publish(key, 'Render', job.title, job.state, job.percent, '', False)
+                self.hidden.discard(key)
+        present = {job.id for job in self.queue.jobs}
+        for job_id in self.render_keys.keys() - present:
+            key = self.render_keys.pop(job_id)
+            self.hidden.discard(key)
+            self.desktop.discard(key)
+        self.schedule_refresh()
+
+    def open_from_desktop(self):
+        window = self.window()
+        if window.isMinimized():
+            window.showNormal()
+        window.raise_()
+        window.activateWindow()
+        if not self.popup.isVisible():
+            self.toggle_popup()
 
     def schedule_refresh(self):
         if not self.refresh_timer.isActive():
@@ -140,14 +198,13 @@ class TaskActivity(QToolButton):
 
     def refresh(self):
         active = list(self.tasks.values())
-        recent = list(self.recent)
-        for job in reversed(self.queue.jobs):
-            task = Task("Render", job.title, job.state, job.percent, job.message if job.state in ACTIVE_STATES else "")
-            if job.state in ACTIVE_STATES:
-                active.append(task)
-            elif len(recent) < 12 and job.id not in self.swept_render_ids:
-                recent.append(task)
-        self.sweep_button.setEnabled(bool(recent))
+        for task in active:
+            if task.key not in self.hidden and task.state == 'Running' and (
+                    task.domain in {'Export', 'Backup'} or monotonic() - task.created >= 1.9):
+                self.tracking.add(task.key)
+                self.desktop.publish(task.key, task.domain, task.title, task.state, task.percent, task.detail, True)
+        active.extend(Task("Render", job.title, job.state, job.percent, job.message, job.id)
+                      for job in reversed(self.queue.jobs) if job.state in ACTIVE_STATES)
         if active:
             current = next((task for task in active if task.domain in {"Export", "Backup"} and task.state == "Running"),
                            next((task for task in active if task.state in {"Running", "Rendering"}), active[0]))
@@ -166,16 +223,21 @@ class TaskActivity(QToolButton):
         if not self.popup.isVisible():
             return
         position = self.tree.verticalScrollBar().value()
+        selected = self.tree.currentItem()
+        selected_key = selected.data(0, Qt.ItemDataRole.UserRole) if selected else None
         self.tree.clear()
-        for task in active + recent:
+        for task in active:
             title = f"{task.domain} · {task.title}"
             item = QTreeWidgetItem([title, task.progress_text(), task.detail])
             item.setToolTip(0, title)
             item.setToolTip(2, task.detail)
+            item.setData(0, Qt.ItemDataRole.UserRole, task.key)
             self.tree.addTopLevelItem(item)
+            if task.key == selected_key:
+                self.tree.setCurrentItem(item)
         self.tree.verticalScrollBar().setValue(position)
-        self.tree.setVisible(bool(active or recent))
-        self.empty.setVisible(not (active or recent))
+        self.tree.setVisible(bool(active))
+        self.empty.setVisible(not active)
 
     def advance_icon(self):
         busy = self.animation.isActive()

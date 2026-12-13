@@ -70,7 +70,10 @@ def test_outgoing_11_frame_blend_uses_output_token_grid(output_frames):
     origin, prefix = outgoing_conditioning_grid({'timeline_time': start / 24})
     assert origin % 17 == 0 and origin + prefix == start
     chosen = blend_token_window(local_starts * scale, prefix, 11, scale)
-    assert (origin + local_starts[chosen]).tolist() == [output_frames - 9, output_frames - 5, output_frames - 4]
+    assert (origin + local_starts[chosen]).tolist() == [output_frames - 13, output_frames - 9, output_frames - 5, output_frames - 4]
+    # Include the token crossing the start: it contains the next clip's
+    # opening frames, despite starting in repeated prefix padding.
+    assert origin + local_starts[chosen][0] <= start
     short = blend_token_window(local_starts * scale, 21, 1, scale)
     assert local_starts[short].tolist() == [18]
 

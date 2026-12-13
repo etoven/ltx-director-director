@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import requests
+from . import gemini_transport
 from PIL import Image, UnidentifiedImageError
 
 
@@ -249,7 +250,7 @@ def _gemini_image(
     for _, data in images:
         parts.append({"inlineData": {"mimeType": "image/png",
                                      "data": base64.b64encode(data).decode("ascii")}})
-    response = requests.post(
+    response = gemini_transport.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{tool.model}:generateContent",
         headers={"x-goog-api-key": tool.api_key,
@@ -285,7 +286,8 @@ def render_artwork(records: list[dict], tool: ArtworkTool) -> dict[str, str]:
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     output = {}
     for entry in records[:4]:
-        from .local_generation import LOCAL_CANCEL
+        from .local_generation import LOCAL_CANCEL, LOCAL_PROGRESS
+        notify = LOCAL_PROGRESS.get()
         cancel=LOCAL_CANCEL.get()
         if cancel is not None and cancel.is_set():raise RuntimeError('Render cancelled')
         if not entry.get("artworkPrompt"):
@@ -301,10 +303,14 @@ def render_artwork(records: list[dict], tool: ArtworkTool) -> dict[str, str]:
             from .local_generation import generate_image
             data = generate_image(prompt, tool.config or {}, source_path, references)
         else:
+            if notify:
+                notify(dict(kind='progress', message='Generating image…'))
             data = (_gemini_image(prompt, tool, source_path, references) if tool.provider == "gemini"
                     else _openai_image(prompt, tool, source_path, references))
         if cancel is not None and cancel.is_set():raise RuntimeError('Render cancelled')
         path = root / (uuid4().hex + ".png")
+        if notify:
+            notify(dict(kind='progress', message='Saving output…'))
         path.write_bytes(data)
         output[entry["id"]] = str(path)
     return output

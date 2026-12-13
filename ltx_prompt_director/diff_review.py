@@ -15,7 +15,7 @@ import re
 from .ai_inline_diff import word_diff
 from .spellcheck import refresh_spellcheck
 
-from PySide6.QtCore import QEvent, QObject, QTimer, Qt, QSignalBlocker
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt, QSignalBlocker, Signal
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor, QTextDocument
 from PySide6.QtWidgets import QCheckBox, QToolButton, QTextEdit
 
@@ -31,6 +31,7 @@ class ParagraphChange:
     old: str
     new: str
     decision: str = "pending"  # equal, pending, approved, rejected
+    section_key: str = ""
 
 
 def paragraph_changes(before: str, after: str) -> list[ParagraphChange]:
@@ -97,6 +98,8 @@ class ParagraphDiffReview(QObject):
     text on the SAME line while keeping the actual editor document untouched.
     The authoritative document is restored before any genuine text change.
     """
+
+    decisionMade = Signal(object,bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -192,24 +195,23 @@ class ParagraphDiffReview(QObject):
             self.resolve_all(False)
 
     def resolve_all(self, approve: bool):
+        editor=self.editor
         for part in self.parts:
-            if part.decision == "pending":
-                part.decision = "approved" if approve else "rejected"
+            if part.decision == 'pending':part.decision='approved' if approve else 'rejected'
         self._apply()
         self.finish(plain=True)
+        self.decisionMade.emit(editor,approve)
 
     def decide(self, index: int, approve: bool):
-        if self.editor is None or index < 0 or index >= len(self.parts):
-            return
-        part = self.parts[index]
-        if part.decision != "pending":
-            return
-        part.decision = "approved" if approve else "rejected"
+        if self.editor is None or index < 0 or index >= len(self.parts):return
+        part=self.parts[index]
+        if part.decision!='pending':return
+        editor=self.editor
+        part.decision='approved' if approve else 'rejected'
         self._apply()
-        if not self.pending_count:
-            self.finish(plain=True)
-        else:
-            self._refresh()
+        if not self.pending_count:self.finish(plain=True)
+        else:self._refresh()
+        self.decisionMade.emit(editor,approve)
 
     def _apply(self):
         """Commit decisions to the actual document, never the colored view."""
@@ -394,3 +396,11 @@ class ParagraphDiffReview(QObject):
         editor.viewport().update()
         self.removed_labels = []
         self.parts = []
+
+
+def approve_corresponding_section(owner,editor,approved):
+    context=getattr(owner,'_segment_review_context',None)
+    if not approved or editor not in (owner.segment_prompt,owner.intent_segment_prompt) or not context:return
+    revision,project,kind,ident=context
+    if (revision,project,kind)!=(owner.workspace_revision,owner.current_project_id,owner.project_type):return
+    owner.prompt_surface.structured.approve_section(ident)

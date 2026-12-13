@@ -174,6 +174,9 @@ class WindowChrome(QObject):
 
     def window_menu(self,point):
         menu=QMenu(self.owner)
+        menu.setToolTipsVisible(True)
+        self.owner.add_project_save_actions(menu)
+        menu.addSeparator()
         restore=menu.addAction(self.icons['restore'],'Restore',self.owner.showNormal)
         restore.setEnabled(self.owner.isMaximized() or self.owner.isMinimized())
         menu.addAction(self.icons['minimize'],'Minimize',self.owner.showMinimized)

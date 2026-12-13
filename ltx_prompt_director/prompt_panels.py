@@ -36,12 +36,12 @@ class DockPromptSurface(PromptSurface):
             quick_menu.aboutToShow.connect(lambda k=scope, m=quick_menu: self.populate_panel_quick(k, m))
             generate = QPushButton('Generate')
             generate.clicked.connect(lambda _, k=scope: self.run_panel(k, False))
-            if scope == 'unified':
+            if scope in ('unified', 'segment'):
                 refine = QToolButton()
                 refine.setText('Refine')
                 refine.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
                 menu = QMenu(refine)
-                menu.addAction('Refine with intent…', self.refine_with_intent)
+                menu.addAction('Refine with intent…', lambda checked=False, k=scope: self.refine_with_intent(k))
                 refine.setMenu(menu)
             else:
                 refine = QPushButton('Refine')
@@ -216,12 +216,12 @@ class DockPromptSurface(PromptSurface):
                 self.owner.unified_prompt.toPlainText() if scope == 'unified' else
                 self.owner.current_segment().prompt if self.owner.current_segment() else '')
 
-    def refine_with_intent(self):
-        dialog = QDialog(self.docks['unified'])
+    def refine_with_intent(self, scope='unified'):
+        dialog = QDialog(self.docks[scope])
         dialog.setWindowTitle('Refine with intent')
         dialog.resize(480, 260)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel('What would you like to change in the unified prompt?'))
+        layout.addWidget(QLabel(f'What would you like to change in the {scope} prompt?'))
         editor = QPlainTextEdit()
         editor.setAccessibleName('Refinement instructions')
         editor.setPlaceholderText('Describe the changes you want the model to make…')
@@ -235,7 +235,7 @@ class DockPromptSurface(PromptSurface):
         layout.addWidget(buttons)
         editor.setFocus()
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.run_panel('unified', True, editor.toPlainText().strip())
+            self.run_panel(scope, True, editor.toPlainText().strip())
 
     def clear_refinement_feedback(self):
         for toast, _, retry, timer in self.refinement_toasts.values():
@@ -263,6 +263,9 @@ class DockPromptSurface(PromptSurface):
 
     def run_panel(self, scope, refine, intent=''):
         self.select(scope)
+        if scope == 'segment' and refine and intent:
+            self.owner.refine_selected_prompt(intent)
+            return
         if scope == 'unified' and refine and self.owner.unified_workspace:
             if intent:
                 self.owner.refine_minimax_prompt(intent)

@@ -6,7 +6,7 @@ Open **Help → Setup wizard** for a guided start, or **Settings → Local model
 
 ## Find settings
 
-Settings uses one searchable sidebar for **Application**, **Local models**, **ChatGPT plan**, **Workspaces**, and **Storage and backups**. Search by a setting name, such as **seed**, **LoRA**, or **backup**, to open its section. Clearing search restores the full sidebar and keeps your edits.
+Settings uses one searchable sidebar for **Application**, **Local models**, **ChatGPT plan**, **Models**, and **Storage and backups**. Search by a setting name, such as **seed**, **LoRA**, or **backup**, to open its section. Clearing search restores the full sidebar and keeps your edits.
 
 Local models expands into **Engine**, **Video · H3**, **Images · Flux**, and **Writing · local**. Hover the readiness icon for details: a green file section means its files are configured; a green Engine icon follows an explicit successful **Check engine** or **Prepare local engine** operation. Opening Settings does not start a generation or engine check. Long pages scroll inside the content card, while **Save** and **Cancel** stay below it. Support & Donate will become available when its link is provided.
 
@@ -107,3 +107,114 @@ Click a render-queue tile to open its project. Drag waiting jobs using the inser
 ### Reconnecting to a remote render
 
 With a176 on both computers, an accepted MiniMax or Flux render keeps running on the host if the client disconnects, closes, or crashes. Reopen the client and let it discover the same host: it automatically reconnects to the existing job and receives its latest preview, progress and result. Work that finishes while the client is offline remains available for retrieval. Other jobs that were never submitted stay paused. Use **Cancel** to stop the host job deliberately. Keep the host program running; restarting the host itself still interrupts inference.
+
+MiniMax chooses the nearest supported frame count for the complete requested clip, including its blend. At an outgoing blend, the following clip’s first frame aligns with the beginning of the final blend window, and its final overlap frame aligns with the end. The frame count follows the blend control.
+
+
+### Frame limits and launch options
+
+The MiniMax maximum group length has linked seconds and frames controls. Both
+snap to the nearest supported `17n + 5` frame count at 24 fps. Dragging a group
+and queuing a local or network render use that aligned maximum; a nominal
+15-second limit therefore permits 362 frames (15.083333 seconds).
+
+Open a project and render its groups directly from a launcher or terminal:
+
+```sh
+ltx-prompt-director --project "/path/to/project.LTXD" --render
+```
+
+Omit `--render` to open the project for editing. Rendering begins after the
+project finishes loading and uses its saved render destination.
+
+
+Keyframe inputs retain their original files and the project-aspect crop. For
+FL2VA conditioning, Director scales the cropped image pixels once with Lanczos
+to the model’s aligned render grid before VAE encoding. The encoded latent is
+never rescaled. Reusing a cached render also checks which keyframe-encoding path
+produced it.
+
+The video VAE uses FP16 and the audio VAE uses FP32 independently of the
+quantized diffusion model. Both use their normal encoder/decoder paths, including
+the video VAE’s normal tiled encoding and decoding. The final video uses the
+requested output canvas after model-grid alignment.
+
+The main toolbar **Quality** slider immediately after the aspect ratio picker changes video sampling steps for new or
+refreshed jobs: **8 · Turbo LoRA**, **20 · Good**, **25 · High**, and
+**30 · Cinematic**. The current steps and megapixel values appear directly on their slider bars. Settings accepts up to 100 steps. The Turbo
+landmark does not enable a LoRA; configure a compatible adapter separately.
+Changing quality leaves jobs already queued or running intact.
+
+Under **Local models → Video → Attention**, choose Automatic, PyTorch SDPA,
+SageAttention, Flash Attention 2/3/4, or xFormers. Turn off **Allow SageAttention**
+to exclude it from automatic selection. Explicit backends must be installed on
+the actual render host; unsupported choices report an error before model loading.
+These choices travel with network jobs and apply to subsequent renders.
+
+CUDA engine preparation installs the pinned SageAttention dependency when
+**Allow SageAttention** is enabled. **Check engine** verifies its import and
+version before marking that engine ready. For an existing engine, use
+**Prepare local engine** to repair missing dependencies. Installing SageAttention
+does not change an already-running worker’s selected backend; restart the
+worker after its current render finishes to use the installed dependency.
+If enabled SageAttention is missing when Automatic or SageAttention mode is used,
+Director reports an actionable engine-repair error instead of silently using
+another backend. CPU engines and explicitly disabled SageAttention do not
+require this CUDA dependency.
+
+The megapixel bar also shows the current pixel dimensions after the MP value.
+Click the dimensions to type `960 × 540` (or `960x540`), press Enter to apply,
+or Escape to cancel. Values use the same 256–4096 pixel range and even-pixel
+alignment as the project canvas. Drag the remaining bar area to change MP.
+
+### AI image upscaling
+
+Under **Local models → Image upscaler**, choose or download the **Real-ESRGAN general-x4v3** checkpoint, then use **Check upscaler** to verify its SRVGG compact loader. The model uses FP32, the Engine device, and configurable tile sizes to bound memory use. No image diffusion checkpoint or VAE is required.
+
+Right-click an image tile and choose **Upscale image with AI → 2× or 4×**. Work runs in the Render Queue using the selected local or network host. The original remains available through **Export image → Original**; **Upscaled** exports the enhanced image. Both versions travel with `.ltxd` archives. A result never replaces a tile whose source changed while it was queued.
+
+The bundled loader follows the [official Real-ESRGAN SRVGG architecture](https://github.com/xinntao/Real-ESRGAN/blob/master/realesrgan/archs/srvgg_arch.py); its license is bundled with the app.
+
+Use **Edit Image…** beneath Generate Artwork to enter a standalone Flux edit instruction for the selected image. The existing image supplies the visual conditioning; segment prompts, templates, neighboring references and automatic LoRA trigger text are excluded from this edit instruction. The result updates only the unchanged image tile, keeping its prompt, role and timing.
+
+Both **Edit Image** and **Upscale image with AI** open a crop preview first. Drag crop edges, move the rectangle, or enter Left/Top/Width/Height in source pixels. **Maintain aspect ratio** locks the source proportions; Reset crop restores the complete image. Upscaling starts only after **Upscale**.
+
+In Edit Image, **Refine** uses the selected writing provider to improve only your proposed edit instruction. Review the standard red/green diff and approve its checkboxes before **Generate**, which queues Flux and closes the dialog. Configure this instruction under **Models → FLUX.2 Klein I2I → Configuration → Refinement instructions**, alongside the other generation/refinement prompts. `${current_prompt}` and `${image_edit_instruction}` insert the text entered in the dialog.
+
+The image edit dialog includes the same MP and steps bars as the main toolbar. Choose the output size and sampling quality before Generate; changing these dialog controls does not change project render settings. The crop selects the source region, including an attached upscaled image.
+
+For a local edit area, choose **Brush** or **Eraser** in Edit Image. Adjust **Size** and GIMP-style **Hardness** for a solid center and feathered edge. Blue marks the area that can change. **Fill image** selects everything; **Clear** removes the painted area. **Use inpaint mask** switches between masked inpainting and an unrestricted image edit. There is no separate mask blur control.
+
+Masked edits use the dedicated Flux Klein Inpaint loader with a selected-resolution latent input and a soft mask. Unpainted pixels are preserved in the final image. The final canvas matches the MP/dimensions selected in the dialog; automatic project-aspect expansion is not applied.
+
+Image-edit **Refine** is text-only: the writing provider receives the entered prompt and its configured refinement instructions, without image, crop or mask attachments. Only Generate sends the selected image and painted mask to Flux.
+
+The default Flux refinement prompt starts with an explicit expert prompt-engineer identity and applies the [official Black Forest Labs FLUX image skill](https://github.com/black-forest-labs/skills/tree/master/skills/flux-image-best-practices), including its Klein prose and controlled-editing guidance. The prompt remains editable in model settings, and image-edit Refine remains text-only.
+
+A single **FLUX.2 Klein I2I** entry in Models stores the official I2I guidance in its standard Generation instructions and Refinement instructions tabs. Model templates edits its output layout, initially one `${edit_prompt}` field. The four video model templates are unchanged; importing/exporting the Flux model retains its instructions and layout.
+
+
+### Image editing workspace
+
+**Edit Image** opens a separate, nonmodal workspace: keep working in Director while it is open. The left rail selects Move, Crop, Inpaint Brush, Eraser, rectangular Mask Selection, Color Picker and Zoom. Move pans the canvas, the wheel zooms, and Fit to Screen restores the fitted view. The color picker copies a sampled hexadecimal color to the clipboard. Undo and Redo restore crop and mask edits.
+
+The right column contains collapsible Crop Settings, Brush & Mask, Reference Image, Prompt & Instructions, and Generation Parameters. Select a crop preset or enter pixel dimensions and position; Maintain aspect ratio locks the current crop shape. Brush hardness controls the solid center and soft edge. Clear removes the painted area; Invert swaps the masked and unmasked areas.
+
+Drop an optional reference image into Reference Image, choose its purpose and influence, then describe the edit. Reference influence is prompt guidance, not a model tensor weight. Reference pixels accompany generation, including masked edits; refinement remains text only. Review and approve Refine Prompt changes before Generate. The standard steps and MP controls choose this edit's output without changing the project settings. Generate queues the edit and closes this workspace.
+
+
+In **Generation Parameters**, adjust **Steps** for the sampling budget and **CFG** for prompt guidance. The current values appear in the sliders. CFG changes how strongly the model follows the instruction; it does not guarantee that the original image is preserved. Distilled Flux models use fixed guidance. These settings are retained when reopening an image-edit job.
+
+In the Render Queue, right-click an image job and choose **Edit Image…** to reopen its available output or source. The editor restores the prior instruction and available output settings. It opens the originating project when needed. Generate creates another queued image edit; the original job and its queue position stay intact. The corresponding segment receives the new image when it completes.
+
+After a successful Flux image render, Director keeps the compatible model and VAE loaded for later image jobs. They are released when a different model is needed or Director closes.
+
+Image edits stream sampling previews and verbose engine output into the Image Generation panel for local and network jobs. The final displayed image includes the crop/output sizing and inpaint compositing. Upscaling reports its progress and final image in the same panel.
+
+
+Reopening an image-edit job restores its original input, pixel crop, saved painted mask, mask toggle, brush size and hardness, active tool, references, output size, sampling steps, and canvas zoom/pan. Painted masks remain saved even when Use Inpaint Mask was switched off. Older jobs restore their saved crop and mask; brush settings that were not recorded use their defaults. Crop handles accept a larger screen-space hit area, including just outside the image boundary, with directional resize cursors.
+
+
+### Image sampling previews
+
+Under **Settings → Local models → Images**, **Decode image previews with VAE (slower)** is off by default. With it off, sampling uses a lightweight latent-to-RGB projection without intermediate VAE decoding. Enable it to periodically decode preview images through the VAE. **Image preview every N steps** controls the interval; latent mode also shows the first sampling step. The final saved image is decoded normally in either mode. The preview choice applies to local and network image rendering.

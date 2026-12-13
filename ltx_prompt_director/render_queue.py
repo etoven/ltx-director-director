@@ -1,12 +1,22 @@
-"""A GUI-thread FIFO for local and cloud renders, with cooperative cancellation."""
+"""A GUI-thread FIFO per render destination, with cooperative cancellation."""
 from dataclasses import dataclass, field
 import threading
 import math
+import re
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 from PySide6.QtCore import QObject, QTimer, Signal
 
 ACTIVE_STATES={'Waiting','Rendering','Cancelling'}
+
+
+def render_destination(source, target):
+    if source != 'network':
+        return source, ''
+    # Discovery IDs and listening ports change when the host restarts.
+    host = urlsplit(target.get('url') or '').hostname
+    return source, host or target.get('id') or target.get('name', '')
 
 
 @dataclass
@@ -45,12 +55,26 @@ class RenderJob:
     cancelled: object = field(default=None,repr=False)
     mode: str = ''
     eta_seconds: float | None = None
+    queue_run_id: str = ''
+    sampling_step: int = 0
+    sampling_steps: int = 0
+    group_badge: str = field(default='', repr=False)
+    network_layer: str = ''
+    eta_updated_at: float | None = None
     expected_seconds: float | None = None
     started_at: float | None = None
     elapsed_seconds: float | None = None
     packing_inputs: bool = field(default=False, repr=False)
     reused: bool = False
     remote_target: dict = field(default_factory=dict,repr=False)
+
+    status_tag: str = ''
+    return_to_pending: bool = False
+    render_stage: tuple = ('prepare', 'Preparing inputs')
+
+    @property
+    def destination(self):
+        return render_destination(self.source, self.remote_target)
 
     @property
     def progress_event(self):
@@ -61,9 +85,32 @@ class RenderJob:
                     message=self.message or 'Preparing…')
 
     @property
+    def display_group(self):
+        if self.render_group is None:
+            return None
+        return self.portable.get('display_group') or int(self.render_group) + 1
+
+    @property
     def model_label(self):
         mode={'fl2va':'FL2VA','ref2va':'Ref2VA'}.get(self.mode,'')
         return f'{mode} · {self.model}' if mode else self.model
+
+
+def estimated_remaining(jobs, now=None):
+    """Estimate wall time using destination availability and producer finish times."""
+    available = {}
+    finish = {}
+    # A Render Now job can be running below waiting tiles in visual order.
+    for job in sorted(jobs, key=lambda entry: entry.state == 'Waiting'):
+        duration = job.eta_seconds if job.eta_seconds is not None else job.expected_seconds
+        if duration is None:
+            return None
+        if now is not None and job.state == 'Rendering' and job.eta_seconds is not None and job.eta_updated_at is not None:
+            duration = max(0, duration - max(0, now - job.eta_updated_at))
+        start = max((finish.get(parent, 0) for parent in job.dependencies), default=0)
+        end = max(start, available.get(job.destination, 0)) + duration
+        available[job.destination] = finish[job.id] = end
+    return max(available.values(), default=0)
 
 
 class RenderQueue(QObject):
@@ -71,7 +118,10 @@ class RenderQueue(QObject):
     _gpu_checked=Signal(str,object)
 
     def __init__(self,executor,parent=None):
-        super().__init__(parent);self.executor=executor;self.jobs=[];self.active=None
+        super().__init__(parent);self.executor=executor;self.jobs=[]
+        self._running = {}
+        self.callback_job = None
+        self._priorities = {}
         self.snapshot_video = None
         self.prepare_video = None
         self.stage_video = None
@@ -88,6 +138,29 @@ class RenderQueue(QObject):
         self._gpu_checked.connect(self._gpu_ready)
         self._gpu_retry=QTimer(self);self._gpu_retry.setSingleShot(True);self._gpu_retry.setInterval(1500)
         self._gpu_retry.timeout.connect(self._advance)
+        self._image_model_warm=False
+
+    @property
+    def running_jobs(self):
+        return tuple(self._running.values())
+
+    @property
+    def active(self):
+        return self.callback_job or next(iter(self._running.values()), None)
+
+    def is_running(self, job):
+        return self._running.get(job.destination) is job
+
+    def destination_busy(self, job):
+        return job.destination in self._running
+
+    def _callback(self, job, callback, *args):
+        previous = self.callback_job
+        self.callback_job = job
+        try:
+            return callback(*args)
+        finally:
+            self.callback_job = previous
 
     @property
     def remaining_video_jobs(self):
@@ -95,18 +168,18 @@ class RenderQueue(QObject):
 
     @property
     def estimated_video_seconds(self):
-        jobs=self.remaining_video_jobs
-        if any(job.expected_seconds is None for job in jobs):return None
-        return sum(job.expected_seconds for job in jobs)
+        return estimated_remaining(self.remaining_video_jobs)
 
     def update_estimates(self):
-        jobs=self.remaining_video_jobs
-        current=self.active if self.active in jobs else None
-        fallback=current.eta_seconds if current is not None else None
+        jobs=[job for job in self.jobs if job.state in {'Waiting','Rendering'}]
         now=time.monotonic()
         for job in jobs:
+            current = self._running.get(job.destination)
+            fallback = current.eta_seconds if current and current.kind == job.kind else None
+            if fallback is not None and current.started_at is not None:
+                fallback += max(0, (current.eta_updated_at or now) - current.started_at)
             completed=[other for other in self.jobs if other.state=='Complete' and other.kind==job.kind
-                       and other.model==job.model and other.source==job.source and not other.reused
+                       and other.model==job.model and other.destination==job.destination and not other.reused
                        and other.elapsed_seconds is not None and other.elapsed_seconds>0]
             batch=[other for other in completed if job.group_id and other.group_id==job.group_id]
             history=batch or completed
@@ -119,7 +192,7 @@ class RenderQueue(QObject):
             else:estimate=fallback
             job.expected_seconds=estimate
 
-    def enqueue(self,operation,args,finished,failed,*,title,project_id='',source='local',model='',kind='Image',details='',progress=None,cancel=None,started=None,cancelled=None,group_id='',group_title='',dependencies=(),intermediate=False,workspace_key=(),generation_number=0,mode='',remote_target=None,render_group=None,replay_factory=None,force_render=False,portable=None,bundle_source=None):
+    def enqueue(self,operation,args,finished,failed,*,title,project_id='',source='local',model='',kind='Image',details='',progress=None,cancel=None,started=None,cancelled=None,group_id='',group_title='',dependencies=(),intermediate=False,workspace_key=(),generation_number=0,mode='',remote_target=None,render_group=None,replay_factory=None,force_render=False,portable=None,bundle_source=None,join_project_group=False):
         if self.closing:raise RuntimeError('Render queue is closing')
         job=RenderJob(title,str(project_id or ''),source,model,kind,details,
                       operation=operation,args=args,finished=finished,failed=failed,
@@ -133,11 +206,35 @@ class RenderQueue(QObject):
         job.recipe=dict(operation=operation,args=args,finished=finished,failed=failed,progress=progress,
             started=started,cancelled=cancelled,factory=replay_factory)
         if cancel is not None:job.cancel=cancel
-        self.jobs.append(job)
+        job.queue_run_id = next((other.queue_run_id for other in self.jobs
+                                 if other.state in ACTIVE_STATES and other.queue_run_id), job.id)
+        position = self._project_group_position(job) if join_project_group else len(self.jobs)
+        self.jobs.insert(position, job)
         if self.snapshot_video and job.portable.get('type') == 'video':
             self.snapshot_video(job, bundle_source)
         self.changed.emit();self._advance()
         return job
+
+    def _project_group_position(self, job):
+        if not job.project_id or job.kind != 'Video' or job.render_group is None or job.group_id:
+            return len(self.jobs)
+        earliest = max((i + 1 for i, entry in enumerate(self.jobs) if entry.id in job.dependencies), default=0)
+        batches = {}
+        for i, entry in enumerate(self.jobs):
+            if entry.group_id and entry.project_id == job.project_id:
+                batches.setdefault(entry.group_id, []).append((i, entry))
+        eligible = [members for members in batches.values() if members[-1][0] + 1 >= earliest]
+        if not eligible:
+            return len(self.jobs)
+        # Prefer the latest batch containing this timeline group, then the latest project batch.
+        members = max(eligible, key=lambda rows: (any(entry.render_group == job.render_group for _, entry in rows),
+                                                  rows[-1][0]))
+        job.group_id, job.group_title = members[-1][1].group_id, members[-1][1].group_title
+        same = [i for i, entry in members if entry.render_group == job.render_group]
+        if same:
+            return max(earliest, same[-1] + 1)
+        return next((i for i, entry in members if i >= earliest and entry.display_group is not None
+                     and entry.display_group > job.display_group), members[-1][0] + 1)
 
     def set_paused(self,paused):
         self.paused=bool(paused);self.changed.emit()
@@ -145,6 +242,11 @@ class RenderQueue(QObject):
 
     def position(self,job):
         waiting=[j for j in self.jobs if j.state=='Waiting']
+        first = self._candidates().get(job.destination)
+        waiting = [entry for entry in waiting if entry.destination == job.destination]
+        if first in waiting:
+            waiting.remove(first)
+            waiting.insert(0, first)
         return waiting.index(job)+1 if job in waiting else 0
 
     def for_project(self,project_id):
@@ -152,26 +254,162 @@ class RenderQueue(QObject):
         jobs=[j for j in self.jobs if j.project_id==str(project_id) and j.state in ACTIVE_STATES]
         return next((j for j in jobs if j.state!='Waiting'),jobs[0] if jobs else None)
 
+    def schedule_next(self, job):
+        self._priorities[job.destination] = (job, False)
+        self.changed.emit()
+        QTimer.singleShot(0, self._advance)
+
+    def _reset_attempt(self, job):
+        # Some local operations close over this event. Reset it only after the
+        # old worker has returned, so both the operation and executor see it.
+        job.cancel.clear()
+        job.detach.clear()
+        job.return_to_pending = False
+        job.render_stage = ('prepare', 'Preparing inputs')
+        job.state = 'Waiting'
+        job.percent = job.started_at = job.elapsed_seconds = job.eta_seconds = job.eta_updated_at = None
+        job.sampling_step = job.sampling_steps = 0
+        job.message = job.error = job.network_layer = job.output_path = ''
+        job.preview_event = {}
+        job.reused = False
+        if job.source == 'network' and job.portable:
+            job.portable['remote_request_id'] = uuid4().hex
+            job.portable.pop('remote_attempted', None)
+            job.portable.pop('remote_resume_only', None)
+        for field in ('operation', 'args', 'finished', 'failed', 'progress', 'started', 'cancelled'):
+            setattr(job, field, job.recipe[field])
+
+    def requeue(self, job):
+        if job not in self.jobs or job.state != 'Cancelled' or not job.recipe or self.is_running(job):
+            return
+        self._reset_attempt(job)
+        previous = job.portable.get('previous_job')
+        if previous:
+            state = next((entry.state for entry in self.jobs if entry.id == previous),
+                         self._removed_states.get(previous))
+            if state in {None, 'Failed', 'Cancelled'}:
+                self._use_timeline_predecessor(job)
+        self.changed.emit()
+        QTimer.singleShot(0, self._advance)
+
+    def _interrupt_to_pending(self, job):
+        active = self._running.get(job.destination)
+        if active is not None and active.state == 'Rendering' and active is not job:
+            # A non-video dependency may require this exact producer's output.
+            parents = set(job.dependencies)
+            by_id = {entry.id: entry for entry in self.jobs}
+            visited = set()
+            while parents:
+                key = parents.pop()
+                if key == active.id:
+                    return
+                if key not in visited and key in by_id:
+                    visited.add(key)
+                    parents.update(by_id[key].dependencies)
+            active.return_to_pending = True
+            active.state = 'Cancelling'
+            active.cancel.set()
+            active.message = 'Stopping to return to Pending'
+            self.changed.emit()
+
+    def render_now(self, job):
+        if job not in self.jobs or self.is_running(job) or job.state == 'Cancelling':
+            return
+        if job.state == 'Complete':
+            if job.recipe:
+                fresh = self.render_again(job.id)
+                if len(fresh) == 1:
+                    self.refresh_completed_video(job, fresh[0], render_now=True)
+            return
+        if job.state in {'Cancelled', 'Failed'} and job.recipe:
+            self._reset_attempt(job)
+        if job.state != 'Waiting':
+            return
+        self._priorities[job.destination] = (job, True)
+        self._prepare_immediate(job)
+        if not job.packing_inputs:
+            self._interrupt_to_pending(job)
+        self.changed.emit()
+        QTimer.singleShot(0, self._advance)
+
+    def _prepare_immediate(self, job):
+        # For a bundled video, dispatch resolves the current upstream timeline
+        # attachment. Do not wait for a future take from the job we interrupt.
+        previous = job.portable.get('previous_job')
+        if job.portable.get('input_bundle') and previous:
+            parent = next((entry for entry in self.jobs if entry.id == previous), None)
+            if parent is not None and parent.state != 'Complete':
+                self._use_timeline_predecessor(job)
+
+    @staticmethod
+    def _use_timeline_predecessor(job):
+        if job.portable.get('input_bundle'):
+            previous = job.portable.get('previous_job')
+            job.dependencies = tuple(key for key in job.dependencies if key != previous)
+            job.portable['previous_job'] = ''
+
+    def _candidates(self):
+        # One head per destination. A packing job reserves only its own slot.
+        candidates = {}
+        waiting = {job.id: job for job in self.jobs if job.state == 'Waiting'}
+        if not self.paused:
+            for job in self.jobs:
+                if job.state == 'Waiting' or (job.state == 'Complete' and job.packing_inputs):
+                    candidates.setdefault(job.destination, job)
+        for destination, (job, immediate) in tuple(self._priorities.items()):
+            if job.state != 'Waiting':
+                del self._priorities[destination]
+                continue
+            if self.paused and not immediate:
+                continue
+            candidates[destination] = job
+            # Required producers take precedence, including on another host.
+            seen = {job.id}
+            parent = job
+            while True:
+                parent = next((waiting[key] for key in parent.dependencies
+                               if key in waiting and key not in seen), None)
+                if parent is None:
+                    break
+                seen.add(parent.id)
+                candidates[parent.destination] = parent
+        return candidates
+
+    def _dependency_states(self, job):
+        states = {entry.id: entry.state for entry in self.jobs}
+        # Completion callbacks attach outputs before dependents can start, even
+        # if one of those callbacks re-enters the queue.
+        states.update((entry.id, 'Rendering') for entry in self._running.values())
+        return [states.get(key, self._removed_states.get(key)) for key in job.dependencies]
+
     def _advance(self):
-        if self.closing or self.paused or self.active is not None:
-            if self.active is None and not self._gpu_check_pending:self._release_gpu()
+        if self.closing:
             return
-        job=next((j for j in self.jobs if j.state=='Waiting'),None)
-        if job is None:
-            if not self._gpu_check_pending:self._release_gpu()
-            return
-        states = {candidate.id: candidate.state for candidate in self.jobs}
-        parents = [states.get(key, self._removed_states.get(key)) for key in job.dependencies]
-        if any(state is None or state in {'Failed','Cancelled'} for state in parents):
-            self.cancel_job(job.id);QTimer.singleShot(0,self._advance);return
-        if any(state!='Complete' for state in parents):return
-        if job.cancel.is_set():self.cancel_job(job.id);QTimer.singleShot(0,self._advance);return
-        if job.packing_inputs:
-            self._release_gpu();return
-        if job.source=='local':self._admit_local(job)
-        else:self._start_job(job)
+        candidates = self._candidates()
+        for destination, job in candidates.items():
+            if self.closing or job not in self.jobs or job.packing_inputs:
+                continue
+            priority, immediate = self._priorities.get(destination, (None, False))
+            if immediate and priority is job:
+                self._interrupt_to_pending(job)
+            if self.destination_busy(job) or job.state != 'Waiting':
+                continue
+            if self._candidates().get(destination) is not job:
+                continue
+            parents = self._dependency_states(job)
+            if job.cancel.is_set() or any(state in {None, 'Failed', 'Cancelled'} for state in parents):
+                self.cancel_job(job.id)
+            elif all(state == 'Complete' for state in parents):
+                if job.source == 'local':
+                    self._admit_local(job)
+                else:
+                    self._start_job(job)
+        local = candidates.get(('local', ''))
+        if (local is None or local.packing_inputs or any(state != 'Complete' for state in self._dependency_states(local))) and not self._image_model_warm:
+            self._release_gpu()
 
     def _admit_local(self,job):
+        self._image_model_warm=False
         if self._gpu_check_pending or self._gpu_retry.isActive():return
         if not self._gpu_lease.acquire():
             self._wait_gpu(job);return
@@ -185,7 +423,8 @@ class RenderQueue(QObject):
         threading.Thread(target=check,daemon=True).start()
 
     def _release_gpu(self):
-        if self._gpu_lease.stream is None:return
+        self._image_model_warm=False
+        if self._gpu_lease.stream is None or self._gpu_check_pending or ('local', '') in self._running:return
         from .local_session import MANAGER
         self._gpu_check_pending=True
         def release():
@@ -205,8 +444,8 @@ class RenderQueue(QObject):
     def _gpu_ready(self,job_id,workers):
         self._gpu_check_pending=False
         job=next((j for j in self.jobs if j.id==job_id),None)
-        first=next((j for j in self.jobs if j.state=='Waiting'),None)
-        if self.closing or self.paused or self.active is not None or job is None or job is not first or job.cancel.is_set():
+        first=self._candidates().get(('local', ''))
+        if self.closing or job is None or job is not first or self.destination_busy(job) or job.cancel.is_set() or job.packing_inputs or any(state != 'Complete' for state in self._dependency_states(job)):
             self._release_gpu();QTimer.singleShot(0,self._advance);return
         if workers is None:
             self._gpu_lease.release();job.message='Waiting for GPU · checking local render processes'
@@ -216,26 +455,53 @@ class RenderQueue(QObject):
         self._start_job(job)
 
     def _start_job(self,job):
+        destination = job.destination
+        if self.closing or destination in self._running or job.state != 'Waiting':
+            return
+        if self._priorities.get(destination, (None,))[0] is job:
+            del self._priorities[destination]
         if job.source=='network' and job.portable:job.portable['remote_attempted']=True
-        self.active=job;job.state='Rendering';job.started_at=time.monotonic();self.changed.emit()
+        self._running[destination]=job;job.state='Rendering';job.started_at=time.monotonic();self.changed.emit()
+        settled = False
         def progress(event):
-            if job is not self.active:return
+            if settled or self._running.get(destination) is not job or job.cancel.is_set():return
+            if event.get('kind') == 'preview':
+                job.preview_event = dict(event)
+            if isinstance(event.get('step'), int):
+                job.sampling_step = event['step']
+                job.sampling_steps = event.get('sampling_steps', job.sampling_steps)
             if event.get('kind')=='progress':
+                message = str(event.get('message') or '')
+                from .render_stages import progress_stage
+                stage = progress_stage(message or str(event.get('stage', '')), event.get('vae_stage'))
+                if stage:
+                    job.render_stage = stage
+                layer = re.search(r'\bnetwork layer\s+(\d+/\d+)', message, re.I)
+                job.network_layer = layer.group(1) if layer else ''
+                if 'step' not in event:
+                    # Older rendering hosts report the sampler step in the progress message.
+                    step = re.search(r'\bstep\s+(\d+)\s*/\s*(\d+)', message, re.I)
+                    if step:
+                        job.sampling_step, job.sampling_steps = map(int, step.groups())
                 value=event.get('percent')
                 if value is not None:
                     try:job.percent=max(0,min(100,float(value)))
                     except (TypeError,ValueError):pass
                 if 'eta_seconds' in event:
+                    job.eta_updated_at = time.monotonic()
                     eta=event.get('eta_seconds')
                     job.eta_seconds=float(eta) if isinstance(eta,(int,float)) and math.isfinite(eta) and eta>0 else None
                 job.message=str(event.get('message') or event.get('stage') or '')[:500]
-                self._notify.start()
-            if job.progress and not job.cancel.is_set():job.progress(event)
+                if not self._notify.isActive():self._notify.start()
+            if job.progress and not job.cancel.is_set():self._callback(job, job.progress, event)
         def finish(result=None,error=None):
-            if self.active is not job:return
+            nonlocal settled
+            if settled or self._running.get(destination) is not job:return
+            settled = True
+            retry = job.return_to_pending and not self.closing and job.id not in self.dismissed_ids
             callback=None;value=None;job.eta_seconds=None
             if job.cancel.is_set():
-                job.state='Cancelled';callback=job.cancelled
+                job.state='Cancelled';callback=None if retry else job.cancelled
             elif error is not None:
                 job.state='Failed';job.error=str(error);callback=job.failed;value=error
             else:
@@ -250,17 +516,24 @@ class RenderQueue(QObject):
                         job.portable['attachment_revision'] = result['_timeline_attachment_revision']
             try:
                 if callback:
-                    if job.state=='Cancelled':callback()
-                    else:callback(value)
+                    if job.state=='Cancelled':self._callback(job, callback)
+                    else:self._callback(job, callback, value)
             finally:
-                self.active=None
-                next_job=next((j for j in self.jobs if j.state=='Waiting'),None)
+                self._running.pop(destination)
+                if retry:
+                    self._reset_attempt(job)
+                next_job=self._candidates().get(destination)
                 if job.source=='local' and (self.paused or next_job is None or next_job.source!='local' or self.closing):
-                    # Keep warm models between adjacent jobs, but relinquish VRAM
-                    # before allowing another instance to acquire the lease.
-                    self._release_gpu()
+                    # Retain the model and GPU lease until another job needs
+                    # the worker, or the application closes.
+                    if (not self.closing and job.state == 'Complete'
+                            and job.kind == 'Image' and 'flux' in job.model.lower()):
+                        self._image_model_warm=True
+                    else:
+                        self._release_gpu()
                 # Release request snapshots and credentials after the worker has ended.
-                job.operation=job.finished=job.failed=job.progress=job.started=job.cancelled=None;job.args=()
+                if not retry:
+                    job.operation=job.finished=job.failed=job.progress=job.started=job.cancelled=None;job.args=()
                 if job.id in self._remove_when_finished:
                     self._remove_entries({job.id})
                 terminal=[j for j in self.jobs if j.state not in ACTIVE_STATES]
@@ -270,7 +543,18 @@ class RenderQueue(QObject):
                     self._remove_entries(stale)
                 self.changed.emit();QTimer.singleShot(0,self._advance)
         try:
-            if job.started:job.started()
+            if job.started:self._callback(job, job.started)
+            # A restored job may resolve an old network address during startup.
+            if job.destination != destination:
+                self._running.pop(destination)
+                destination = job.destination
+                if destination in self._running:
+                    job.state = 'Waiting'
+                    job.started_at = None
+                    self.changed.emit()
+                    QTimer.singleShot(0, self._advance)
+                    return
+                self._running[destination] = job
             if self.prepare_video and job.kind == 'Video' and job.portable.get('type') == 'video' and not job.portable.get('remote_resume_only'):
                 job.operation = self.prepare_video(job)
                 job.args = ()
@@ -287,6 +571,10 @@ class RenderQueue(QObject):
                     result = job.operation(*args)
                     if (self.stage_video and job.kind == 'Video' and job.portable.get('type') == 'video'
                             and not job.cancel.is_set()):
+                        from .local_generation import LOCAL_PROGRESS
+                        notify = LOCAL_PROGRESS.get()
+                        if notify:
+                            notify(dict(kind='progress', message='Saving output…'))
                         result = self.stage_video(job, result)
                     return result
                 finally:LOCAL_KEEP_LOADED.reset(token);REMOTE_TARGET.reset(destination);FORCE_RENDER.reset(forced);REMOTE_JOB_RECORD.reset(remote_record);REMOTE_DETACH.reset(detach)
@@ -296,15 +584,17 @@ class RenderQueue(QObject):
     def cancel_job(self,job_id):
         job=next((j for j in self.jobs if j.id==job_id),None)
         if job is None or job.state not in ACTIVE_STATES:return
+        job.return_to_pending = False
         job.cancel.set()
-        if job is self.active:job.state='Cancelling'
+        if self.is_running(job):job.state='Cancelling'
         else:
             job.state='Cancelled'
             try:
-                if job.cancelled:job.cancelled()
+                if job.cancelled:self._callback(job, job.cancelled)
             finally:
                 job.operation=job.finished=job.failed=job.progress=job.started=job.cancelled=None;job.args=()
         self.changed.emit()
+        QTimer.singleShot(0, self._advance)
 
     def _remove_entries(self, ids):
         self.dismissed_ids.update(ids)
@@ -335,23 +625,30 @@ class RenderQueue(QObject):
         for job in tuple(self.jobs):
             if job.id in ids:
                 self.cancel_job(job.id)
-        self._remove_entries({job.id for job in self.jobs if job.id in ids and job is not self.active})
+        self._remove_entries({job.id for job in self.jobs if job.id in ids and not self.is_running(job)})
         self.changed.emit()
         QTimer.singleShot(0, self._advance)
 
-    def move_job(self, job_id, before_id=None, *, dry_run=False):
+    def move_job(self, job_id, before_id=None, *, destination_group=None, dry_run=False):
         moving = [job for job in self.jobs if job.id == job_id or job.group_id == job_id]
-        if not moving or any(job.state != 'Waiting' for job in moving):
+        if not moving:
+            return False
+        batch = moving[0].group_id == job_id
+        target = next((job for job in self.jobs if job.group_id == destination_group), None) if destination_group else None
+        if destination_group and (batch or not target or not moving[0].project_id or target.project_id != moving[0].project_id):
             return False
         ids = {job.id for job in moving}
         if before_id in ids:
-            return False
+            if batch or destination_group is None or destination_group == moving[0].group_id:
+                return False
+            index = self.jobs.index(moving[0]) + 1
+            before_id = self.jobs[index].id if index < len(self.jobs) else None
         remaining = [job for job in self.jobs if job.id not in ids]
         position = next((index for index, job in enumerate(remaining)
                          if job.id == before_id or job.group_id == before_id), len(remaining))
         candidate = remaining[:position] + moving + remaining[position:]
         positions = {job.id: index for index, job in enumerate(candidate)}
-        if self.active and positions[self.active.id] != self.jobs.index(self.active):
+        if destination_group is None and any(positions[entry.id] != self.jobs.index(entry) for entry in self.running_jobs):
             return False
         for job in candidate:
             if job.state == 'Waiting' and any(positions.get(key, -1) >= positions[job.id]
@@ -360,14 +657,100 @@ class RenderQueue(QObject):
         # Generation cards stay contiguous when moving their individual blocks.
         groups = {}
         for index, job in enumerate(candidate):
-            if job.group_id:
-                groups.setdefault(job.group_id, []).append(index)
+            group = destination_group if job.id in ids and not batch and destination_group is not None else job.group_id
+            if group:
+                groups.setdefault(group, []).append(index)
         if any(indices != list(range(indices[0], indices[-1] + 1)) for indices in groups.values()):
             return False
         if dry_run:return True
+        if not batch and destination_group is not None:
+            moving[0].group_id = destination_group
+            moving[0].group_title = target.group_title if target else ''
         self.jobs[:] = candidate
         self.changed.emit()
         QTimer.singleShot(0, self._advance)
+        return True
+
+    def can_refresh_active_video(self, job):
+        return (self.is_running(job) and job.state == 'Rendering' and job.kind == 'Video'
+                and job.portable.get('type') == 'video' and job.render_group is not None)
+
+    def refresh_completed_video(self, original, fresh, render_now, *, render_next=False):
+        # Pack outside the visible queue. The completed tile remains usable if
+        # saving edited inputs fails or the user removes it before the swap.
+        self.jobs.remove(fresh)
+        if fresh.state != 'Waiting':
+            self.changed.emit()
+            return
+        if render_now or render_next:
+            self._priorities[fresh.destination] = (fresh, render_now)
+
+        original_state = original.state
+
+        def commit():
+            if fresh.packing_inputs or (render_next and self.is_running(original)):
+                return
+            if original.packing_inputs:
+                self.changed.disconnect(commit)
+                original.packing_inputs = False
+            priority = self._priorities.get(fresh.destination, (None,))[0] is fresh
+            cancelled = original_state in {'Waiting', 'Rendering'} and original.state == 'Cancelled'
+            if original in self.jobs and original.id not in self.dismissed_ids and fresh.state == 'Waiting' and not (cancelled or self.closing):
+                self.jobs.append(fresh)
+                self.replace_waiting(original, fresh, rebuilt=render_next or original.state == 'Complete')
+                if priority and render_now:
+                    self._prepare_immediate(fresh)
+                    self._interrupt_to_pending(fresh)
+            elif priority:
+                self._priorities.pop(fresh.destination, None)
+            self.changed.emit()
+            QTimer.singleShot(0, self._advance)
+
+        if fresh.packing_inputs or (render_next and self.is_running(original)):
+            original.packing_inputs = True
+            self.changed.connect(commit)
+            self.changed.emit()
+        else:
+            commit()
+
+    def replace_waiting(self, original, fresh, *, rebuilt=False):
+        """Keep the queue slot, group and dependency edges when replacing inputs."""
+        active = self.can_refresh_active_video(original)
+        completed = original.state == 'Complete' and original.kind == 'Video'
+        if (not rebuilt and not active and not completed and original.state != 'Waiting') or fresh.state != 'Waiting':
+            return False
+        position = self.jobs.index(original)
+        self.jobs.remove(fresh)
+        if active:
+            # Keep ownership of the worker until it acknowledges cancellation.
+            # The replacement holds the next slot even while its inputs are saved.
+            self.jobs.insert(position + 1, fresh)
+            self._remove_when_finished.add(original.id)
+        else:
+            self.jobs[position] = fresh
+            if original.state == 'Waiting':
+                original.cancel.set()
+                original.state = 'Cancelled'
+        if self._priorities.get(original.destination, (None,))[0] is original:
+            _, immediate = self._priorities.pop(original.destination)
+            self._priorities[fresh.destination] = (fresh, immediate)
+        self.dismissed_ids.add(original.id)
+        fresh.title, fresh.group_id, fresh.group_title = original.title, original.group_id, original.group_title
+        fresh.status_tag = original.status_tag
+        fresh.queue_run_id = original.queue_run_id
+        fresh.intermediate = original.intermediate
+        if not completed and not rebuilt:
+            fresh.dependencies = original.dependencies
+            if original.portable.get('previous_job'):
+                fresh.portable['previous_job'] = original.portable['previous_job']
+        for entry in self.jobs:
+            entry.dependencies = tuple(fresh.id if parent == original.id else parent for parent in entry.dependencies)
+            if entry.portable.get('previous_job') == original.id:
+                entry.portable['previous_job'] = fresh.id
+        if active:
+            self.cancel_job(original.id)
+        else:
+            self.changed.emit()
         return True
 
     def render_again(self,ident):
@@ -381,17 +764,28 @@ class RenderQueue(QObject):
                 if not recipe:continue
                 cancel=threading.Event()
                 portable=dict(original.portable);portable.pop("remote_request_id",None);portable.pop("remote_resume_only",None);portable.pop("remote_attempted",None)
+                dependencies = list(original.dependencies)
+                if portable.get('type') == 'video':
+                    previous = portable.get('previous_job')
+                    if previous in mapping:
+                        portable['previous_job'] = mapping[previous].id
+                    elif previous and not any(j.id == previous and j.state in ACTIVE_STATES for j in self.jobs):
+                        # A single-group replay resolves the current upstream attachment.
+                        # Only a live dependency or a parent in this replay owns the take.
+                        portable['previous_job'] = ''
+                        dependencies = [key for key in dependencies if key != previous]
                 operation=(recipe['factory'](cancel,mapping) if recipe.get('factory') else recipe['operation'])
                 group=groups.setdefault(original.group_id,uuid4().hex) if original.group_id else ''
                 job=self.enqueue(operation,recipe['args'],recipe['finished'],recipe['failed'],
                     title=original.title,project_id=original.project_id,source=original.source,model=original.model,
                     kind=original.kind,details=original.details,progress=recipe['progress'],cancel=cancel,
                     started=recipe['started'],cancelled=recipe['cancelled'],group_id=group,group_title=original.group_title,
-                    dependencies=tuple(mapping[key].id if key in mapping else key for key in original.dependencies),
+                    dependencies=tuple(mapping[key].id if key in mapping else key for key in dependencies),
                     intermediate=original.intermediate,workspace_key=original.workspace_key,generation_number=original.generation_number,
                     mode=original.mode,remote_target=original.remote_target,render_group=original.render_group,
                     replay_factory=recipe.get('factory'),force_render=True,portable=portable,
                     bundle_source=original if original.portable.get('input_bundle') else None)
+                job.status_tag = original.status_tag
                 if recipe.get("rebind"):recipe["rebind"](job)
                 root=recipe.get("origin_id",original.id)
                 job.recipe["origin_id"]=root
@@ -401,9 +795,9 @@ class RenderQueue(QObject):
 
     def shutdown(self):
         self.closing=True;self._gpu_retry.stop()
-        if self.active is None and not self._gpu_check_pending:self._release_gpu()
+        self._release_gpu()
         for job in tuple(self.jobs):
-            if job is self.active and job.source=="network" and not job.cancel.is_set():job.detach.set()
+            if self.is_running(job) and job.source=="network" and not job.cancel.is_set():job.detach.set()
             self.cancel_job(job.id)
         from .local_session import MANAGER
         MANAGER.release_async()

@@ -88,7 +88,7 @@ def _save_keyframes(root):
             fl2va = request['profile']['video_variant'] == 'fl2va'
             with archive.open(row[field]) as source, Image.open(source) as image:
                 frame = _fit_timeline_image(image.convert('RGB'), size, size if fl2va else None)
-                frame.resize(size, Image.Resampling.LANCZOS).save(path, compress_level=1)
+                frame.save(path, compress_level=1)
             row['keyframe_file'] = path.relative_to(root).as_posix()
     write_json(records_path, records)
     write_json(spec_path, spec)
@@ -291,17 +291,25 @@ def _archive_predecessor(archive_path, predecessor):
 
 
 @contextmanager
-def render_inputs(directory, profile, predecessor, cancel):
+def render_inputs(directory, profile, predecessor, cancel, resolve_incoming=None):
     from .blend_conditioning import append_incoming, append_outgoing
     from .local_conditioning import video_references
 
     spec = load_inputs(directory)
     archive_path = directory / 'inputs/project.ltxd'
     continuation = spec.get('continuation')
+    live = resolve_incoming(spec) if resolve_incoming else NotImplemented
+    if live is not NotImplemented:
+        spec['continuation'] = None
+        continuation = live
     if continuation and not continuation.get('path'):
         if cancel.is_set():
             raise InterruptedError('Video render cancelled.')
         dependency = _archive_predecessor(archive_path, predecessor)
+    elif live is not NotImplemented and live:
+        if not Path(live['path']).is_file():
+            raise FileNotFoundError('The current blend source is unavailable.')
+        dependency = _archive_predecessor(archive_path, live['path'])
     else:
         dependency = ''
     with tempfile.TemporaryDirectory(prefix='director-render-media-') as work, ZipFile(archive_path) as archive:
@@ -334,23 +342,29 @@ def render_inputs(directory, profile, predecessor, cancel):
             if label in keyframes:
                 row[field] = keyframes[label]
         request = spec['request']
-        from .local_generation import queued_video_profile
+        from .local_generation import queued_video_profile,video_request_frames
         request['profile'] = queued_video_profile(profile, request.get('profile', {}))
         records = [Segment.from_dict(row) for row in spec['segments']]
+        request['frame_count']=video_request_frames(request)
         duration = request['duration']
         variant = request['profile']['video_variant']
         conditioning = video_references(records, [], duration)
-        continuation = spec.get('continuation')
+        continuation = spec.get('continuation') if live is NotImplemented else live
         if continuation:
             path = continuation.get('path')
             length = continuation['duration']
             trim = continuation['trim_start']
             if dependency:
-                path, length, trim = extract(dependency), None, 0
+                path = extract(dependency)
+                if live is NotImplemented:
+                    length, trim = None, 0
             if not path:
                 raise FileNotFoundError('The queued blend source is missing.')
             append_incoming(conditioning, path, length, continuation['overlap'], variant, trim, continuation['side'])
         append_outgoing(conditioning, spec.get('outgoing'), duration, variant)
+        if variant == 'ref2va':
+            from .local_blend_clip import prepare_blend_clips
+            conditioning = prepare_blend_clips(conditioning, directory / 'inputs', cancel)
         request.update(conditioning=conditioning, references=spec.get('references', []), job_dir=str(directory))
         manifest = {key: value for key, value in request.items() if key not in {'prompt', 'job_dir'}}
         manifest.update(prompt_file='inputs/prompt.txt', segments_file='inputs/segments.json',

@@ -26,6 +26,40 @@ class Workfiles:
     def contains_known(self,key):
         with self.lock:return key in self.known
 
+    def read_strip(self, key):
+        for kind in ('filmstrip', 'source'):
+            path = self.path((kind, key))
+            if path is None:
+                return None
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    meta = json.loads(archive.read('manifest.json'))
+                    strip = ([archive.read(f'thumbnails/{i}.jpg') for i in range(meta['blocks'])],
+                             meta.get('peaks', []))
+                if kind == 'source':
+                    self.write_strip(key, *strip)
+                return strip
+            except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+                continue
+        return None
+
+    def write_strip(self, key, thumbs, peaks):
+        path = self.path(('filmstrip', key))
+        if path is None:
+            return
+        temp = path.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(temp, 'w') as archive:
+                archive.writestr('manifest.json', json.dumps(dict(blocks=len(thumbs), peaks=peaks)))
+                for index, data in enumerate(thumbs):
+                    archive.writestr(f'thumbnails/{index}.jpg', data)
+            os.replace(temp, path)
+        except OSError:
+            pass
+        finally:
+            temp.unlink(missing_ok=True)
+
     def read(self,key):
         path=self.path(key)
         if path is None:return None

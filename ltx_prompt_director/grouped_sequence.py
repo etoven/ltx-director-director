@@ -2,7 +2,7 @@
 import copy
 from pathlib import Path
 from uuid import uuid4
-from PySide6.QtCore import QObject, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QWidget
 from .models import Segment
@@ -10,14 +10,44 @@ from .blend_timing import DEFAULT_SECONDS, blend_seconds
 
 
 class CacheCoverage(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent);self.ranges=[];self.setFixedHeight(5)
+    def __init__(self, owner, parent=None):
+        super().__init__(parent)
+        self.owner = owner
+        self.ranges = []
+        self.setFixedHeight(5)
         self.setToolTip('Green: cached video · Red: missing or rebuilding')
-    def set_coverage(self,ranges):self.ranges=list(ranges);self.update()
-    def paintEvent(self,event):
-        painter=QPainter(self);total=max((b for _,b,_ in self.ranges),default=1) or 1
-        for start,end,ready in self.ranges:
-            painter.fillRect(round(start/total*self.width()),0,max(1,round((end-start)/total*self.width())),self.height(),QColor('#45c894' if ready else '#db6569'))
+
+    def set_coverage(self, ranges):
+        spans = []
+        for start, end, ready in ranges:
+            if spans and spans[-1][1] == start and spans[-1][2] == ready:
+                spans[-1] = (spans[-1][0], end, ready)
+            else:
+                spans.append((start, end, ready))
+        if spans != self.ranges:
+            self.ranges = spans
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        if self.owner.workspace_engine == 'shot_sequence':
+            shots = self.owner.shot_sequence_panel.shots
+            viewport = shots.viewport()
+            origin = self.mapFromGlobal(viewport.mapToGlobal(QPoint())).x() + shots.LEFT
+            def x_at(seconds):
+                return origin + seconds * shots.scale - shots.horizontalScrollBar().value()
+        else:
+            ruler = self.owner.ruler
+            viewport = self.owner.timeline.viewport()
+            origin = self.mapFromGlobal(ruler.mapToGlobal(QPoint())).x()
+            def x_at(seconds):
+                return origin + ruler.x_at(seconds)
+        left = self.mapFromGlobal(viewport.mapToGlobal(QPoint())).x()
+        painter.setClipRect(left, 0, viewport.width(), self.height())
+        for start, end, ready in self.ranges:
+            x, right = round(x_at(start)), round(x_at(end))
+            if right > x:
+                painter.fillRect(x, 0, right-x, self.height(), QColor('#45c894' if ready else '#db6569'))
 
 
 class GroupedSequence(QObject):
@@ -37,7 +67,8 @@ class GroupedSequence(QObject):
     def enabled(self):
         return self.owner.workspace_engine.startswith('minimax') or bool(self.data.get('authoring'))
     def select_sequence_group(self,row):
-        if self.owner.workspace_engine=='shot_sequence' and 0<=row<len(self.owner.segments):
+        if (self.owner.workspace_engine=='shot_sequence' and not self.owner.shot_sequence_panel._populating
+                and 0<=row<len(self.owner.segments)):
             self.owner._active_render_group=self.owner.segments[row].render_group
 
     def record(self):
@@ -60,20 +91,44 @@ class GroupedSequence(QObject):
             self.warning()
             o.update_timeline_layout()
         finally:self.busy=False
+    def aligned_clip_length(self, group, length):
+        groups = list(self.owner.render_groups())
+        index = groups.index(group)
+        if index + 1 < len(groups):
+            join = self.owner.extension_transition(groups[index+1])
+            if 'source_end_frame' in join:
+                start = self.owner.render_group_options.get(str(group), {}).get('clip', {}).get('trim_start', 0)
+                return min(length, max(1, join['source_end_frame'] - start) / 24)
+        return length
+
     def project_shots(self):
         o=self.owner;shots=[];ids=[]
         for group,segments in o.render_groups().items():
             options=o.render_group_options.setdefault(str(group),{})
             ident=options.setdefault('sequenceId',str(uuid4()));ids.append(ident)
             clip = copy.deepcopy(options.get('clip', o.video_render_cache.get(str(group), {}).get('result', {})) or {})
+            uploaded=None
+            if not clip.get('path') and ('clip' not in options or options.get('attachedVideoOnly')):
+                # Older imported groups retain the movie on their authored
+                # sequence, without a generated-render attachment record.
+                if len(segments)==1 and segments[0].kind=='video' and segments[0].media_path:
+                    uploaded=segments[0]
+                    clip=dict(path=uploaded.media_path,preview_path=uploaded.preview_path,
+                        duration=uploaded.duration,trim_start=int(uploaded.trim_start or 0),
+                        media_duration_frames=uploaded.media_duration_frames)
             path=clip.get('path','')
-            if clip and 'clip' not in options:options['clip']=clip
+            if clip and 'clip' not in options and uploaded is None:options['clip']=clip
             authored = sum(segment.duration for segment in segments)
             duration = authored if options.get('timelineLengthEdited') else float(clip.get('duration') or o.render_group_duration(group))
+            duration = self.aligned_clip_length(group, duration)
             shot=Segment(f'Group {list(o.render_groups()).index(group)+1}',path,clip.get('preview_path',''),
                 'video' if path else 'text','start','',duration,
                 media_duration_frames=clip.get('media_duration_frames') or max(1,round((clip.get('source_duration') or duration)*24)),
                 trim_start=int(clip.get('trim_start',0)),id=ident,render_group=group,shot_trimmed=True)
+            shot._media_digest = clip.get('mediaDigest', '')
+            if uploaded is not None:
+                if getattr(uploaded,'_archive_source',None):shot._archive_source=uploaded._archive_source
+                shot._media_digest=getattr(uploaded,'_media_digest',shot._media_digest)
             shots.append(shot)
         transitions={}
         groups=list(o.render_groups())
@@ -134,11 +189,23 @@ class GroupedSequence(QObject):
                 by_group[group]=template
                 o.render_group_options[str(group)]=options
             seen.add(group);options['sequenceId']=shot.id
-            options['clip']=dict(path=shot.media_path,duration=shot.duration,trim_start=int(shot.trim_start or 0),media_duration_frames=shot.media_duration_frames,preview_path=shot.preview_path)
+            old_clip=options.get('clip',{})
+            options['clip']={**old_clip,**dict(path=shot.media_path,mediaDigest=getattr(shot,'_media_digest',old_clip.get('mediaDigest','')),duration=shot.duration,trim_start=int(shot.trim_start or 0),media_duration_frames=shot.media_duration_frames,preview_path=shot.preview_path)}
             o.render_group_options[str(group)]=options
             if previous is not None:
                 join=o.shot_sequence_settings.get('shot_transitions',{}).get(previous.id,{})
                 options.update(blend=join.get('blend','perceptual_crossfade'),blendLength=join.get('overlap',DEFAULT_SECONDS),blendSide=join.get('side','source'))
+                if 'playback_frames' in join and join.get('blend')!='cut':
+                    from .timeline_alignment import media_stamp
+                    source=o.render_group_options[str(previous.render_group)]['clip']
+                    options['playbackAlignment']=dict(frames=int(join['playback_frames']),
+                        source_end_frame=int(previous.trim_start or 0)+round(previous.duration*24),
+                        sourceGroup=previous.render_group,sourceStamp=media_stamp(previous.media_path),
+                        destinationStamp=media_stamp(shot.media_path),sourceTrim=int(previous.trim_start or 0),
+                        destinationOriginalTrim=options.get('playbackAlignment',{}).get('destinationOriginalTrim',int(shot.trim_start or 0)),
+                        destinationTrim=int(shot.trim_start or 0),sourceDigest=source.get('mediaDigest'),
+                        destinationDigest=options['clip'].get('mediaDigest'),blendLength=options['blendLength'],
+                        blendSide=options['blendSide'])
             rows=by_group.get(group) or [Segment(shot.name,'','','text','text','',shot.duration,render_group=group).to_dict()]
             rows=copy.deepcopy(rows)
             total=sum(float(raw.get('duration',0)) for raw in rows)
@@ -156,17 +223,28 @@ class GroupedSequence(QObject):
     def display_durations(self):
         o=self.owner
         if o.workspace_engine=='shot_sequence' or not self.enabled:return [s.duration for s in o.segments]
-        groups=list(o.render_groups());values=[s.duration for s in o.segments]
-        for index,group in enumerate(groups):
-            positions=[i for i,s in enumerate(o.segments) if s.render_group==group]
-            total=sum(values[i] for i in positions)
+        from .shot_sequence import FPS, overlaps
+        groups = o.render_groups()
+        keys = list(groups)
+        lengths = []
+        for group in keys:
             options = o.render_group_options.get(str(group), {})
-            length = total if options.get('timelineLengthEdited') else float(options.get('clip', {}).get('duration') or total)
-            if total:
-                for i in positions:values[i]*=length/total
-            amount=o.extension_transition(groups[index+1])['overlap'] if index+1<len(groups) else 0
-            for i in reversed(positions):
-                take=min(amount,max(0,values[i]-1/24));values[i]-=take;amount-=take
+            clip = options.get('clip', o.video_render_cache.get(str(group), {}).get('result', {})) or {}
+            length = (sum(s.duration for s in groups[group]) if options.get('timelineLengthEdited')
+                      else clip.get('duration') or o.render_group_duration(group))
+            length = self.aligned_clip_length(group, length)
+            lengths.append(max(1, round(length * FPS)))
+        joins, _ = overlaps([{'frames': n} for n in lengths],
+                            [o.extension_transition(group) for group in keys[1:]])
+        values = []
+        for segments, frames, overlap in zip(groups.values(), lengths, [*joins, 0]):
+            authored = sum(s.duration for s in segments)
+            end = (frames-overlap)/FPS
+            cursor = 0.
+            for segment in segments:
+                following = cursor + frames/FPS * segment.duration/authored
+                values.append(min(end, following)-min(end, cursor))
+                cursor = following
         return values
 
     def selected_clip(self):
@@ -185,8 +263,7 @@ class GroupedSequence(QObject):
         o=self.owner
 
         if o.project_preview_panel._rendering:
-            if not o.segments or o.prompt_only_workspace:
-                return
+            o.activate_editing_preview()
             o.audio_panel.seek(o.audio_panel.transport.position)
         cast = getattr(o, 'cast_preview', None)
         if cast and cast.command('toggle'):
@@ -203,11 +280,13 @@ class GroupedSequence(QObject):
         panel=o.shot_sequence_panel
         self.timeline_active=True
         panel._active=True;panel._pending_position=round(seconds*1000);panel._desired_playing=playing
-        if panel._plan is None:self.refresh()
+        if panel._plan is None or self.timer.isActive():
+            self.timer.stop()
+            self.refresh()
         if panel._plan is None:
-            o.audio_panel.transport.seek(panel._pending_position)
+            o.audio_panel.transport.seek(round(seconds*1000))
             return
-        panel.seek_cached_position(panel._pending_position)
+        panel.seek_cached_position(round(seconds*1000))
         if panel._available_frames and o.project_preview_panel._memory_preview:
             if playing and not panel._waiting_position and not panel._installing:
                 o.project_preview_panel.player.play()

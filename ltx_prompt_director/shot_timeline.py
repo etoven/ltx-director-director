@@ -3,12 +3,134 @@ from pathlib import Path
 from collections import OrderedDict
 import copy
 import math
-from PySide6.QtCore import Qt, Signal, QRectF, QItemSelectionModel
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPainterPath, QIcon, QActionGroup
+from PySide6.QtCore import QObject, QEvent, Qt, Signal, QRectF, QPoint, QItemSelectionModel
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPainterPath, QIcon, QActionGroup, QKeySequence
 from PySide6.QtWidgets import QScrollArea, QWidget, QListWidget, QAbstractItemView, QMenu
 from .media import TIMELINE_VIDEO_SUFFIXES
-from .studio_ui import paint_track_grip
-from .shot_sequence import shot_layout, settings, transitions, FPS, MODES
+from .studio_ui import paint_track_grip, paint_trim_labels, paint_frame_positions, timeline_frames, snap
+from .shot_sequence import shot_layout, settings, transitions, FPS, MODES, bake_frame_range
+
+
+def paint_blend_count(painter,fade,frames):
+    """Label the actual overlap window without covering the strip's time labels."""
+    painter.save()
+    font=painter.font();font.setPixelSize(11);font.setBold(True);painter.setFont(font)
+    text=f'{frames}f';metrics=painter.fontMetrics()
+    width=metrics.horizontalAdvance(text)+10
+    badge=QRectF(fade.left()+max(3,(fade.width()-width)/2),fade.top()+21,width,metrics.height()+4)
+    painter.fillRect(badge,QColor(12,21,31,235));painter.setPen(QColor('#f5cd89'))
+    painter.drawText(badge,Qt.AlignmentFlag.AlignCenter,text)
+    painter.restore()
+
+
+def bake_marker_menu(parent, options, frame, count, apply):
+    menu = QMenu(parent)
+    frame = max(0, min(count - 1, frame))
+    keys = ('bake_start_frame', 'bake_end_frame')
+    saved = {key: options[key] for key in keys if key in options}
+    start, end = bake_frame_range(saved, count)
+    for label, key, enabled in [('start', keys[0], frame <= end), ('end', keys[1], frame >= start)]:
+        action = menu.addAction(f'Set bake {label} at frame {frame + 1}')
+        action.setEnabled(enabled)
+        action.triggered.connect(lambda checked=False, key=key: apply({**saved, key: frame}))
+    menu.addSeparator()
+    menu.addAction('Reset to full project', lambda: apply({})).setEnabled(bool(saved))
+    return menu
+
+
+class BakeMarkerDrag(QObject):
+    """Drag either inclusive bake boundary on a ruler's own time scale."""
+    moved = Signal(str, int)
+
+    def __init__(self, widget, options, count, x_at, time_at, height):
+        super().__init__(widget)
+        self.options = options
+        self.count = count
+        self.x_at = x_at
+        self.time_at = time_at
+        self.height = height
+        self.key = None
+        self.offset = 0.
+        self.frame = 0
+        widget.setMouseTracking(True)
+        widget.installEventFilter(self)
+
+    def preview(self, options):
+        return {**options, self.key: self.frame} if self.key else options
+
+    def handle(self, point):
+        options = self.options()
+        count = self.count()
+        if options is None or count <= 0 or not 0 <= point.y() < self.height():
+            return None
+        start, end = bake_frame_range(options, count)
+        hits = []
+        for key, frame, edge, direction in (('bake_start_frame', start, start, 1),
+                                           ('bake_end_frame', end, end + 1, -1)):
+            offset = point.x() - self.x_at(edge / FPS)
+            if abs(offset) <= 4 or (point.y() <= 10 and 0 <= offset * direction <= 10):
+                hits.append((abs(offset), key, frame, offset))
+        return min(hits)[1:] if hits else None
+
+    def eventFilter(self, widget, event):
+        kind = event.type()
+        if kind in (QEvent.Type.Hide, QEvent.Type.UngrabMouse):
+            self.key = None
+            return False
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            hit = self.handle(event.position())
+            if hit:
+                self.key, self.frame, self.offset = hit
+                widget.setCursor(Qt.CursorShape.SizeHorCursor)
+                return True
+        if kind == QEvent.Type.MouseMove and not self.key and not event.buttons():
+            if self.handle(event.position()):
+                widget.setCursor(Qt.CursorShape.SizeHorCursor)
+                return True
+            if widget.cursor().shape() == Qt.CursorShape.SizeHorCursor:
+                widget.unsetCursor()
+        releasing = kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton
+        if not self.key or not (kind == QEvent.Type.MouseMove or releasing):
+            return False
+        count = self.count()
+        options = self.options()
+        if count > 0 and options is not None:
+            start, end = bake_frame_range(options, count)
+            seconds = self.time_at(event.position().x() - self.offset)
+            owner = widget.window()
+            if hasattr(owner, 'studio_snap'):
+                seconds = snap(owner, seconds)
+            edge = round(seconds * FPS)
+            if self.key == 'bake_start_frame':
+                self.frame = max(0, min(end, edge))
+                original = start
+            else:
+                self.frame = max(start, min(count - 1, edge - 1))
+                original = end
+            if releasing and self.frame != original:
+                self.moved.emit(self.key, self.frame)
+        if releasing:
+            self.key = None
+            widget.unsetCursor()
+        widget.update()
+        return True
+
+
+def paint_bake_markers(painter, options, count, x_at, height):
+    if count <= 0:
+        return
+    first, last = bake_frame_range(options, count)
+    painter.save()
+    for frame, direction, color in [(first, 1, '#68d6ab'), (last + 1, -1, '#eb9979')]:
+        x = round(x_at(frame / FPS))
+        painter.setPen(QPen(QColor(color), 2))
+        painter.drawLine(x, 1, x, height - 1)
+        painter.drawLine(x, 2, x + direction * 8, 2)
+        label = f'In {frame}f' if direction == 1 else f'Out {count-frame}f'
+        width = painter.fontMetrics().horizontalAdvance(label) + 4
+        painter.drawText(QRectF(x+4 if direction == 1 else x-width-4, 3, width, 15),
+                         Qt.AlignmentFlag.AlignVCenter, label)
+    painter.restore()
 
 
 class ShotTimeline(QScrollArea):
@@ -26,8 +148,11 @@ class ShotTimeline(QScrollArea):
     scrub_started = Signal()
     scrub_finished = Signal()
     export_requested = Signal(str)
+    bake_marker_requested = Signal(QPoint, float, int)
     trim_started = Signal()
     trim_requested = Signal(str,int,int)
+    overlap_requested = Signal(str,float)
+    overlap_preview_requested = Signal(object,object)
     split_requested = Signal(str,int)
     LEFT = 94
     TOP = 43
@@ -74,12 +199,18 @@ class ShotTimeline(QScrollArea):
     def set_shots(self, shots, overlap):
         options=settings(overlap if isinstance(overlap,dict) else {'overlap':overlap})
         self._shots=[copy.copy(shot) for shot in shots];self._options=options
-        ids={shot.id for shot in shots}
+        from .shot_preview_cache import source_identity
+        spans = {shot.id: (source_identity(shot), shot.trim_start, shot.duration) for shot in shots}
+        previous = getattr(self, '_source_spans', {})
+        ids = {ident for ident, span in spans.items() if previous.get(ident) == span}
+        self._source_spans = spans
+        self._full_waveforms={key:value for key,value in getattr(self,'_full_waveforms',{}).items() if key in ids}
         self._waveforms={key:value for key,value in self._waveforms.items() if key in ids}
         self._thumbnails=OrderedDict((key,value) for key,value in self._thumbnails.items() if key in ids)
         joins,count=shot_layout(shots,options)
         outgoing=transitions([shot.id for shot in shots],options)
         self.total = count/FPS
+        posters = {(clip['id'],clip.get('preview_path')):clip['preview'] for clip in self.clips if clip['id'] in ids}
         self.clips=[]
         end=0.0
         for index,shot in enumerate(shots):
@@ -88,11 +219,32 @@ class ShotTimeline(QScrollArea):
             self.clips.append(dict(start=start,end=start+shot.duration,overlap=amount,
                                    source_start=int(shot.trim_start or 0),source_end=int(shot.trim_start or 0)+max(1,round(shot.duration*FPS)),
                                    source_frames=shot.media_duration_frames or int(shot.trim_start or 0)+max(1,round(shot.duration*FPS)),
-                                   name=shot.name,preview=QPixmap(shot.preview_path),id=shot.id,thumbs=self._thumbnails.get(shot.id,[]),peaks=self._waveforms.get(shot.id,[]),
+                                   name=shot.name,preview=posters.get((shot.id,shot.preview_path),QPixmap()),preview_path=shot.preview_path,id=shot.id,thumbs=self._thumbnails.get(shot.id,[]),peaks=self._waveforms.get(shot.id,[]),source_peaks=self._full_waveforms.get(shot.id,[]),
                                    transition=outgoing[index] if index<len(outgoing) else None,
                                    custom_transition=shot.id in options.get('shot_transitions',{})))
             end=start+shot.duration
+        owner = self.window()
+        paths = {clip['preview_path'] for clip in self.clips if clip['preview_path'] and clip['preview'].isNull()}
+        if paths and hasattr(owner, 'start_disk_job'):
+            from .ui import read_tile_image
+            def install(images):
+                if self._source_spans is not spans:
+                    return
+                for clip in self.clips:
+                    if clip['preview_path'] in images:
+                        clip['preview'] = QPixmap.fromImage(images[clip['preview_path']])
+                self.canvas.update()
+            owner.start_disk_job(lambda: {path:read_tile_image(path) for path in paths}, (),
+                                 install, lambda _:None, activity=False)
+        self.sync_source_audio()
         self.resize_canvas()
+
+    def sync_source_audio(self):
+        owner=getattr(self,'source_owner',None) or self.window()
+        panel=self.conditioning_audio or getattr(owner,'audio_panel',None)
+        if panel is not None and (getattr(owner,'workspace_engine','')=='shot_sequence' or bool(getattr(owner,'grouped_sequence',None) and owner.grouped_sequence.enabled)):
+            from .source_audio import sync_source_strips
+            sync_source_strips(panel,self)
 
     def set_thumbnails(self,shot_id,images):
         if len(images)>64:images=[images[round(i*(len(images)-1)/63)] for i in range(64)]
@@ -119,9 +271,15 @@ class ShotTimeline(QScrollArea):
         self.canvas.update()
 
     def status_menu(self,index):
-        if not self.item(index).isSelected():self.setCurrentRow(index)
+        self.setCurrentRow(index)
+        owner = self.window()
+        if hasattr(owner, 'select_render_group'):
+            if owner.workspace_engine == 'shot_sequence':
+                owner._active_render_group = self._shots[index].render_group
+            else:
+                owner.select_render_group(self._shots[index].render_group)
         ids=[item.data(Qt.ItemDataRole.UserRole) for item in self.selectedItems()]
-        menu=QMenu(self);menu.addSection('Side')
+        menu=QMenu(self);menu.setToolTipsVisible(True);menu.addSection('Side')
         sides={self._options.get('shot_transitions',{}).get(ident,{}).get('side',self._options['side']) for ident in ids}
         group=QActionGroup(menu);group.setExclusive(True)
         for side,label in (('source','Source side'),('destination','Destination side')):
@@ -155,21 +313,38 @@ class ShotTimeline(QScrollArea):
         split.setEnabled(0<frame<clip['source_end']-clip['source_start'])
         export=menu.addAction('Export segment video',lambda:self.export_requested.emit(ident))
         export.setToolTip('Export the trimmed source with original video/audio codecs. Stream-copy cuts depend on source keyframes.')
+        owner = self.window()
+        if hasattr(owner, 'timeline_groups'):
+            project_group = self._shots[index].render_group
+            menu.addAction('Export…', lambda: owner.timeline_groups.export_group(project_group))
+            menu.addAction('Replace…', lambda: owner.timeline_groups.replace_group(project_group))
         menu.addSeparator()
-        menu.addAction('Delete',self.remove_requested.emit)
+        delete = menu.addAction('Delete', self.remove_requested.emit)
+        delete.setShortcut(QKeySequence(Qt.Key.Key_Delete))
+        delete.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        delete.setShortcutVisibleInContextMenu(True)
+        delete.setToolTip('Delete shot (' + delete.shortcut().toString() + ')')
         return menu
 
-    def set_waveform(self,shot_id,peaks):
+    def set_waveform(self,shot_id,peaks,source_peaks=None):
         self._waveforms[shot_id]=list(peaks)
+        if source_peaks is not None:self._full_waveforms[shot_id]=list(source_peaks)
         for clip in self.clips:
-            if clip['id']==shot_id:clip['peaks']=self._waveforms[shot_id]
+            if clip['id']==shot_id:
+                clip['peaks']=self._waveforms[shot_id]
+                clip['source_peaks']=self._full_waveforms.get(shot_id,[])
+        self.sync_source_audio()
         self.canvas.update()
 
     def set_coverage(self,ranges):
         self.coverage=list(ranges);self.canvas.update()
 
     def scrub(self,x):
-        position=round(max(0,min(self.total,(x-self.LEFT)/self.scale))*1000)
+        value = max(0,min(self.total,(x-self.LEFT)/self.scale))
+        owner = self.window()
+        if hasattr(owner, 'studio_snap'):
+            value = snap(owner, value, self.scale)
+        position=round(min(self.total,value)*1000)
         self.set_playhead(position);self.seek_requested.emit(position)
 
     def lane_y(self,lane):
@@ -188,7 +363,7 @@ class ShotTimeline(QScrollArea):
 
     @property
     def source_lanes_height(self):
-        return self.lane_y(4)
+        return self.lane_y(2)
 
     def attach_audio(self, panel):
         if self.conditioning_audio is panel:
@@ -198,6 +373,8 @@ class ShotTimeline(QScrollArea):
         panel.canvas.setParent(self.canvas)
         panel.canvas.show()
         panel.timeline_scroll = self
+        self.sync_source_audio()
+        self.horizontalScrollBar().valueChanged.connect(panel.canvas.scroll_changed)
         self.resize_canvas()
 
     def detach_audio(self):
@@ -205,7 +382,9 @@ class ShotTimeline(QScrollArea):
         if panel is None:
             return
         self.conditioning_audio = None
+        self.horizontalScrollBar().valueChanged.disconnect(panel.canvas.scroll_changed)
         panel.timeline_scroll = panel.scroll
+        self.sync_source_audio()
         panel.scroll.setWidget(panel.canvas)
         self.resize_canvas()
 
@@ -237,14 +416,13 @@ class ShotTimeline(QScrollArea):
             for seconds in (previous, self.playhead):
                 x = round(self.LEFT + min(self.total, seconds)*self.scale)
                 self.canvas.update(x-6, 0, 13, self.canvas.height())
-        if follow and not self.canvas.scrubbing:
-            bar=self.horizontalScrollBar();x=self.LEFT+self.playhead*self.scale
-            margin=min(80,self.viewport().width()/4)
-            if milliseconds<=0:bar.setValue(0)
-            elif x>bar.value()+self.viewport().width()-margin:
-                bar.setValue(round(x-self.viewport().width()+margin))
-            elif x<bar.value()+margin:
-                bar.setValue(round(max(0,x-margin)))
+        audio_scrub = self.conditioning_audio and self.conditioning_audio.canvas.scrubbing
+        if follow and not self.canvas.scrubbing and not audio_scrub:
+            bar = self.horizontalScrollBar()
+            x = self.LEFT + self.playhead * self.scale - bar.value()
+            width = self.viewport().width()
+            if width > self.LEFT and not self.LEFT <= x < width:
+                bar.setValue(round(bar.value() + x - self.LEFT - (width - self.LEFT) / 4))
 
     def reorder(self, indices, target):
         indices=sorted(set(indices))
@@ -322,8 +500,12 @@ class TimelineCanvas(QWidget):
     def __init__(self,timeline):
         super().__init__();self.timeline=timeline;self.press=None;self.dragging=False;self.target=None
         self.setMouseTracking(True)
-        self.setToolTip('Drag strip edges to trim linked video/audio · drag strips to reorder · right-click to split at the playhead · Left/Right steps one frame · Ctrl-click selects multiple · drag scrubhead/ruler to seek · green is cached, red is rebuilding · Ctrl-drop replaces a shot')
-        self.scrubbing=False;self.trimming=None
+        self.setToolTip('Drag a strip body left/right to set overlap · drag its title header to reorder · drag edges to trim linked video/audio · right-click to split at the playhead · Left/Right steps one frame · Ctrl-click selects multiple · drag ruler to seek · Ctrl-drop replaces a shot')
+        self.interaction_tip = self.toolTip()
+        self.scrubbing=False;self.trimming=None;self.sliding=None;self.header_drag=False
+        self.bake_drag = BakeMarkerDrag(self, lambda: getattr(timeline, '_options', {}),
+            lambda: round(timeline.total * FPS), lambda seconds: timeline.LEFT + seconds * timeline.scale,
+            lambda x: (x - timeline.LEFT) / timeline.scale, lambda: timeline.TOP)
 
     def trim_handle(self,point):
         index=self.hit(point)
@@ -343,7 +525,7 @@ class TimelineCanvas(QWidget):
 
     def hit(self,point):
         for i in range(len(self.timeline.clips)-1,-1,-1):
-            if any(self.timeline.clip_rect(i,audio).contains(point) for audio in (False,True)):return i
+            if any(self.timeline.clip_rect(i,audio).contains(point) for audio in (False,)):return i
         return None
 
     def insertion(self,x):
@@ -355,7 +537,7 @@ class TimelineCanvas(QWidget):
         t=self.timeline;p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(),QColor('#161c23'))
         scroll = t.horizontalScrollBar().value()
-        for lane,label in enumerate(('Video A','Video B','Audio A','Audio B')):
+        for lane,label in enumerate(('Video A','Video B')):
             y=t.lane_y(lane);height=t.lane_height(lane)
             p.fillRect(0,y,self.width(),height,QColor('#202933' if lane%2==0 else '#1a232d'))
         p.setPen(QColor('#8492a6'))
@@ -366,14 +548,14 @@ class TimelineCanvas(QWidget):
             x=t.LEFT+at*t.scale
             p.setPen(QColor('#354251'));p.drawLine(int(x),t.TOP,int(x),self.height())
             p.setPen(QColor('#b1c1d3'));p.drawLine(int(x),t.TOP-7,int(x),t.TOP)
-            label=f'{int(at)//60:02d}:{at%60:05.2f}'
+            label=f'{round(at*FPS)}f' if timeline_frames(t.window()) else f'{int(at)//60:02d}:{at%60:05.2f}'
             p.drawText(QRectF(x+4,8,100,24),label);at+=step
         # Coverage follows the actual cached timeline regions, above the strips.
         for start,end,ready in t.coverage:
             p.fillRect(QRectF(t.LEFT+start*t.scale,t.TOP-8,max(1,(end-start)*t.scale),5),QColor("#54d88d" if ready else "#e65c64"))
         for index,clip in enumerate(t.clips):
             selected=t.item(index) is not None and t.item(index).isSelected()
-            for audio in (False,True):
+            for audio in (False,):
                 rect=t.clip_rect(index,audio)
                 if not rect.intersects(QRectF(event.rect())):continue
                 status_color=QColor(clip.get('status_color',''))
@@ -385,6 +567,8 @@ class TimelineCanvas(QWidget):
                 p.drawRoundedRect(rect,4,4)
                 p.save();p.setClipRect(rect.adjusted(3,2,-3,-2))
                 label=(f'{index+1:02d} · Audio · {clip["end"]-clip["start"]:.2f}s' if audio else f'{index+1:02d} · {clip["name"]}')
+                if not audio and clip.get('reference_review'):
+                    label = '⚑ ' + label
                 if not audio:
                     # Filmstrip tiles represent different moments from the source.
                     images=clip['thumbs'] or [clip['preview']]
@@ -418,16 +602,20 @@ class TimelineCanvas(QWidget):
                     p.setPen(QColor('#edf3fa'));p.drawText(QRectF(rect.x()+7,rect.y()+1,max(1,rect.width()-12),18),label)
                     join=clip['transition']
                     if join and clip['custom_transition'] and rect.width()>120:
-                        text=f'→ {join["blend"]} · {join["overlap"]:.2f}s'
+                        from .blend_timing import playback_overlap
+                        text=f'→ {join["blend"]} · {playback_overlap(join):.2f}s'
                         badge=QRectF(rect.x()+3,rect.bottom()-17,rect.width()-6,15)
                         p.fillRect(badge,QColor(15,25,38,220));p.drawText(badge,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,text)
                 if clip['overlap']:
                     fade=QRectF(rect.x(),rect.y(),clip['overlap']*t.scale,rect.height())
                     p.fillRect(fade,QColor(234,185,101,40));p.setPen(QPen(QColor('#e7b46c'),1))
                     p.drawLine(fade.bottomLeft(),fade.topRight())
+                    if rect.height()>=44:paint_blend_count(p,fade,round(clip['overlap']*FPS))
                 p.restore()
                 if clip.get('linked'):
                     p.fillRect(rect, QColor(105, 105, 105, 100))
+                paint_frame_positions(p, rect, round(clip['start']*FPS), round(clip['end']*FPS), clip['name'])
+                paint_trim_labels(p, rect, clip['source_start'], clip['source_end'], clip['source_frames'])
                 # Video and audio edges edit one linked source interval.
                 grip=min(6,max(2,rect.width()/4))
                 for edge in (rect.left(),rect.right()-grip):
@@ -441,15 +629,21 @@ class TimelineCanvas(QWidget):
         if target is not None:
             x=t.LEFT+(t.clips[target]['start'] if target<len(t.clips) else t.total)*t.scale
             p.setPen(QPen(QColor('#68b9ee'),4));p.drawLine(int(x),4,int(x),self.height()-4)
-        for lane,label in enumerate(('Video A','Video B','Audio A','Audio B')):
+        for lane,label in enumerate(('Video A','Video B')):
             y=t.lane_y(lane);height=t.lane_height(lane)
             p.fillRect(scroll,y,t.LEFT,height,QColor('#172129' if lane%2==0 else '#141e24'))
             p.setPen(QColor('#8293a7'))
             p.drawText(QRectF(scroll+9,y,t.LEFT-16,height),Qt.AlignmentFlag.AlignVCenter,label)
             paint_track_grip(p, scroll + t.LEFT - 13, y + height)
+        paint_bake_markers(p, self.bake_drag.preview(getattr(t, '_options', {})), round(t.total * FPS),
+                           lambda seconds: t.LEFT + seconds * t.scale, t.TOP)
         p.end()
 
     def contextMenuEvent(self,event):
+        t = self.timeline
+        if event.pos().y() < t.TOP:
+            t.bake_marker_requested.emit(event.globalPos(), (event.pos().x() - t.LEFT) / t.scale, round(t.total * FPS))
+            return
         index=self.hit(event.pos())
         if index is None:return
         menu=self.timeline.status_menu(index)
@@ -482,12 +676,55 @@ class TimelineCanvas(QWidget):
             item.setSelected(not selected)
         elif not item.isSelected():t.setCurrentRow(index)
         else:t.items.setCurrentItem(item,QItemSelectionModel.SelectionFlag.NoUpdate)
+        if not event.modifiers():
+            shot=t._shots[index];owner=t.window()
+            if hasattr(owner,'select_render_group') and shot.render_group in owner.render_groups():
+                if owner.workspace_engine == 'shot_sequence':
+                    owner._active_render_group = shot.render_group
+                else:
+                    owner.select_render_group(shot.render_group)
+            if shot.kind=='video' and hasattr(owner,'open_clip_preview'):
+                owner.open_clip_preview(shot.media_path,shot.name)
         self.press=point;self.dragging=False;self.update()
+        rect=t.clip_rect(index,False)
+        header=rect.top()<=point.y()<rect.top()+18
+        self.header_drag=header
+        if index>0 and not header and not event.modifiers():
+            self.sliding=dict(index=index,x=point.x(),scale=t.scale,fit=t._fit,
+                start=t.clips[index]['start'],previous_end=t.clips[index-1]['end'],
+                shots=[copy.copy(s) for s in t._shots],options=copy.deepcopy(t._options),value=None)
 
     def mouseMoveEvent(self,event):
+        if self.sliding is not None:
+            edit=self.sliding;t=self.timeline
+            if abs(event.position().x()-edit['x'])<=6 and edit['value'] is None:return
+            if edit['value'] is None:t.trim_started.emit()
+            t._fit=False
+            desired=edit['start']+(event.position().x()-edit['x'])/edit['scale']
+            owner=t.window()
+            if hasattr(owner,'studio_snap'):desired=snap(owner,desired,edit['scale'])
+            index=edit['index'];maximum=min(edit['shots'][index-1].duration,edit['shots'][index].duration)
+            frames=max(0,min(round(maximum*FPS),round((edit['previous_end']-desired)*FPS)))
+            if edit['value']==frames/FPS:event.accept();return
+            opts=copy.deepcopy(edit['options']);ident=edit['shots'][index-1].id
+            join=dict(opts.get('shot_transitions',{}).get(ident,{}))
+            join.pop('playback_frames',None)
+            join.update(overlap=frames/FPS)
+            if join.get('blend',opts['blend'])=='cut' and frames:join['blend']='perceptual_crossfade'
+            opts.setdefault('shot_transitions',{})[ident]=join
+            edit['value']=frames/FPS
+            t.set_shots(edit['shots'],opts);t.set_statuses(t.statuses,t.status_tags)
+            t.overlap_preview_requested.emit(edit['shots'],opts)
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            self.setToolTip(f'Overlap {frames} frames · {frames/FPS:.6f} s')
+            event.accept();return
         if self.trimming is not None:
             edit=self.trimming;t=self.timeline
             delta=round((event.position().x()-edit['x'])/edit['scale']*FPS)
+            owner = t.window()
+            if hasattr(owner, 'studio_snap'):
+                anchor = edit['start'] if edit['edge'] == 'start' else edit['end']
+                delta = round(snap(owner, (anchor+delta)/FPS, edit['scale'])*FPS)-anchor
             start,end=edit['start'],edit['end']
             if edit['edge']=='start':start=max(0,min(end-1,start+delta))
             else:end=max(start+1,min(edit['limit'],end+delta))
@@ -498,18 +735,31 @@ class TimelineCanvas(QWidget):
             self.setToolTip(f'Source in {start/FPS:.3f}s · out {end/FPS:.3f}s · {(end-start)/FPS:.3f}s')
             return
         if self.scrubbing:self.timeline.scrub(event.position().x());return
-        if self.press is not None and (event.position()-self.press).manhattanLength()>6:
+        if self.press is not None and self.header_drag and (event.position()-self.press).manhattanLength()>6:
             self.dragging=True;self.timeline.set_drop_active(True);self.target=self.insertion(event.position().x());self.update()
         elif self.press is None:
+            from .render_groups import REFERENCE_REVIEW_NOTE
+            index = self.hit(event.position())
+            flagged = index is not None and self.timeline.clips[index].get('reference_review')
+            self.setToolTip(REFERENCE_REVIEW_NOTE if flagged else self.interaction_tip)
             self.setCursor(Qt.CursorShape.SizeHorCursor if self.trim_handle(event.position()) else Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self,event):
         t=self.timeline
+        if self.sliding is not None:
+            edit=self.sliding;self.sliding=None;self.press=None;self.dragging=False
+            t._fit=edit['fit'];self.unsetCursor()
+            if edit['value'] is not None:
+                t.overlap_requested.emit(edit['shots'][edit['index']].id,edit['value'])
+            else:t.scrub(event.position().x())
+            event.accept();return
         if self.trimming is not None:
             values=self.trimming['values'];self.cancel_trim()
             if values:t.trim_requested.emit(*values)
             self.unsetCursor();return
         if self.scrubbing:t.scrub_finished.emit()
+        if self.press is not None and not self.dragging and event.button() == Qt.MouseButton.LeftButton and not event.modifiers():
+            t.scrub(event.position().x())
         if self.dragging and self.target is not None:
             indices=[i for i in range(t.count()) if t.item(i).isSelected()]
             t.reorder(indices,self.target)

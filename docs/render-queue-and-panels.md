@@ -43,3 +43,15 @@ The default layout has left, middle and right columns, with Timeline in the midd
 The integrated header keeps file commands and window controls beside the centered project title, with workspace, preview, output-size and provider tools on the next row. Drag empty header space to move the window; double-click to maximize or restore. The timing overview stays beneath the timeline.
 
 **Continue:** [Local generation](local-generation-and-setup.md) · [Project browser](performance-and-properties.md) · [Complete feature guide](../usage.md)
+
+### Render hosts across routers
+
+In **Settings → Render hosts**, add a friendly name, IP address and TCP port for each machine. The default render port is **48765**; restart Director after changing the listening port. Both machines must run this version, and the entered port must be reachable across your private routed network or VPN.
+
+Saved hosts are checked in the background every 15 seconds. Only reachable hosts appear in the destination picker; offline addresses remain saved in Settings. Friendly names are used in the picker and new render jobs. Each job retains its own endpoint, so resume reconnects to that IP and port and refreshes the session even if discovery is unavailable or you later edit the saved host list.
+
+Scan the QR code in the upper-right of Video Preview, its fullscreen window, or the live cast page to open the current session on a phone. The phone must be able to reach the computer on the network. The session link follows the live preview across queued jobs and lasts until the app closes.
+
+Right-click a Media Catalog image and choose **Edit Image…** to open the Flux editor with crop, mask and reference controls. The queued result is added to the same folder while the original remains available.
+
+Select an image job in Render Queue to open its image or sampling preview in **Image Generation**. Video jobs open **Video Preview**.

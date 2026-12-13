@@ -5,14 +5,14 @@ import copy
 import math
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, QObject, QTimer, QElapsedTimer, QPointF, QRectF, QSize, QUrl
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import Qt, Signal, QObject, QTimer, QElapsedTimer, QPoint, QPointF, QRectF, QSize, QUrl
+from PySide6.QtGui import QColor, QPainter, QPen, QMouseEvent
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QWidget, QFrame, QScrollArea, QVBoxLayout, QHBoxLayout,
                               QLabel, QPushButton, QCheckBox, QDoubleSpinBox, QSpinBox,
-                              QSizePolicy)
+                              QSizePolicy, QMenu, QToolButton)
 
-from .audio_tracks import AudioClip, AUDIO_SUFFIXES, FPS, prepare_audio
+from .audio_tracks import AudioClip, AUDIO_SUFFIXES, FPS, SPEAKERS, prepare_audio
 from .file_dialogs import choose_files
 from .responsive_layout import ControlRow
 
@@ -58,7 +58,6 @@ class AudioTransport(QObject):
         for clip in clips:
             if clip.id not in self.players:
                 output = self.output_factory(self)
-                output.setVolume(self.volume)
                 player = self.player_factory(self)
                 player.setAudioOutput(output)
                 self.players[clip.id] = player, output
@@ -73,6 +72,7 @@ class AudioTransport(QObject):
                 source = QUrl.fromLocalFile(clip.media_path)
                 if player.source() != source:
                     player.setSource(source)
+        self.set_volume(self.volume)
         self.seek(self.position)
 
     def media_ready(self, player, status):
@@ -115,8 +115,9 @@ class AudioTransport(QObject):
 
     def set_volume(self, value):
         self.volume = max(0., min(1., value))
-        for player, output in self.players.values():
-            output.setVolume(self.volume)
+        for clip in self.clips:
+            if clip.id in self.players:
+                self.players[clip.id][1].setVolume(min(1., self.volume * 10 ** (clip.gain_db / 20) * (.1 if clip.dimmed else 1)))
 
     def seek(self, position, audible=False):
         self.position = max(0, min(int(position), self.duration))
@@ -205,6 +206,7 @@ class AudioCanvas(QWidget):
     def __init__(self, panel):
         super().__init__()
         self.panel = panel
+        self.properties_buttons = []
         self.drag = None
         self.scrubbing = False
         self.setAcceptDrops(True)
@@ -213,8 +215,43 @@ class AudioCanvas(QWidget):
         self.setAccessibleName('Audio waveform timeline')
         self.setToolTip('Drop audio anywhere. Drag a strip to move; drag its edges to trim. Drag the ruler to scrub.')
 
+    def project_ruler(self):
+        if self.panel.timeline_scroll is self.panel.scroll:
+            return getattr(self.panel.owner, 'ruler', None)
+        return None
+
+    def x_at(self, seconds):
+        ruler = self.project_ruler()
+        if ruler is not None:
+            origin = self.ruler_origin(ruler)
+            return origin + ruler.x_at(seconds)
+        return self.panel.left + seconds * self.panel.scale
+
+    def time_at(self, x):
+        ruler = self.project_ruler()
+        if ruler is not None:
+            origin = self.ruler_origin(ruler)
+            return ruler.time_at(x - origin)
+        return max(0., (x - self.panel.left) / self.panel.scale)
+
+    def ruler_origin(self,ruler):
+        viewport=self.panel.scroll.viewport()
+        return viewport.mapFromGlobal(ruler.mapToGlobal(QPoint())).x()+self.panel.scroll.horizontalScrollBar().value()
+
+    def scroll_changed(self,*_):
+        self.position_properties_buttons()
+        self.update()
+
     def frame_at(self, x):
-        return max(0, round((x - self.panel.left) / self.panel.scale * FPS))
+        return max(0, round(self.time_at(x) * FPS))
+
+    def playhead_seconds(self):
+        ruler = self.project_ruler()
+        if ruler is not None and ruler.playhead is not None:
+            return ruler.playhead
+        if self.panel.timeline_scroll is not self.panel.scroll:
+            return self.panel.timeline_scroll.playhead
+        return self.panel.transport.position / 1000
 
     def snap_frame(self, frame, exclude=None):
         if hasattr(self.panel.owner, 'studio'):
@@ -239,26 +276,75 @@ class AudioCanvas(QWidget):
         scale = self.ROW / 32
         size = round(17 * scale)
         gap = max(3, round(4 * scale))
-        left = self.panel.left - 2 * size - 2 * gap
+        left = self.panel.left - 3 * (size + gap)
         y = self.lane_y(lane) + (self.lane_height(lane) - size) // 2
         return tuple(QRectF(left + index * (size + gap), y, size, size)
-                     for index in range(2))
+                     for index in range(3))
+
+    def position_properties_buttons(self):
+        offset = self.panel.timeline_scroll.horizontalScrollBar().value()
+        for lane, button in enumerate(self.properties_buttons):
+            area = self.header_buttons(lane)[2].translated(offset, 0).toRect()
+            button.setGeometry(area)
+            button.setIconSize(QSize(area.width()-2, area.height()-2))
+
+    def sync_properties_buttons(self):
+        from .studio_ui import icon
+        count = self.panel.lane_count
+        while len(self.properties_buttons) > count:
+            button = self.properties_buttons.pop()
+            button.hide()
+            button.deleteLater()
+        while len(self.properties_buttons) < count:
+            lane = len(self.properties_buttons)
+            button = QToolButton(self)
+            button.setIcon(icon('settings', 'toolbar'))
+            button.setAccessibleName(f'Track A{lane+1} audio strip properties')
+            button.setToolTip(f'Audio strip properties · Track A{lane+1}')
+            button.setStyleSheet('QToolButton {padding:0; min-width:0; min-height:0; border:0;'
+                                 'border-radius:3px; background:#2b303c} QToolButton:hover {background:#405767}')
+            button.clicked.connect(lambda checked=False, index=lane: self.panel.open_track_properties(index))
+            self.properties_buttons.append(button)
+            button.show()
+        editable = {clip.lane for clip in self.panel.display_clips if not self.panel.linked_clip(clip)}
+        for lane, button in enumerate(self.properties_buttons):
+            button.setEnabled(lane in editable)
+        self.position_properties_buttons()
 
     def clip_rect(self, clip):
-        return QRectF(self.panel.left + clip.start_frame / FPS * self.panel.scale,
-                      self.lane_y(clip.lane) + 4,
-                      max(2, clip.duration_frames / FPS * self.panel.scale), self.lane_height(clip.lane) - 8)
+        start = self.x_at(clip.start_frame / FPS)
+        lane=clip.lane
+        if getattr(self,'_source_drag',None) and getattr(clip,'_source_shot_id',None)==self._source_drag[1] and self._source_lane_target is not None:lane=self._source_lane_target
+        return QRectF(start,
+                      self.lane_y(lane) + 4,
+                      max(2, self.x_at(clip.end_frame / FPS) - start), self.lane_height(clip.lane) - 8)
 
     def hit(self, point):
         selected_filter = getattr(self.panel, 'studio_filter', None)
-        return next((c for c in reversed(self.panel.clips) if (selected_filter is None or c.lane % 3 == selected_filter) and self.clip_rect(c).contains(point)), None)
+        return next((c for c in reversed(self.panel.display_clips) if (selected_filter is None or c.lane % 3 == selected_filter) and self.clip_rect(c).contains(point)), None)
 
     def paintEvent(self, event):
         from .studio_ui import paint_audio
         paint_audio(self, event)
 
     def scrub(self, event):
-        self.panel.seek(round(self.snap_frame(self.frame_at(event.position().x())) / FPS * 1000), audible=True)
+        seconds = self.time_at(event.position().x())
+        ruler = self.project_ruler()
+        if ruler is not None:
+            ruler.scrub_requested.emit(ruler.snapper(seconds))
+        elif self.panel.timeline_scroll is not self.panel.scroll:
+            self.panel.timeline_scroll.scrub(event.position().x())
+        else:
+            self.panel.seek(round(seconds * 1000), audible=True)
+
+    def forward_source_event(self,event):
+        timeline,ident=self._source_drag
+        index=next((i for i,clip in enumerate(timeline.clips) if clip['id']==ident),None)
+        if index is None:return
+        point=QPointF(timeline.LEFT+self.time_at(event.position().x())*timeline.scale,timeline.clip_rect(index).center().y())
+        forwarded=QMouseEvent(event.type(),point,event.globalPosition(),event.button(),event.buttons(),event.modifiers())
+        method={event.Type.MouseButtonPress:'mousePressEvent',event.Type.MouseMove:'mouseMoveEvent',event.Type.MouseButtonRelease:'mouseReleaseEvent'}[event.type()]
+        getattr(timeline.canvas,method)(forwarded)
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
@@ -270,29 +356,48 @@ class AudioCanvas(QWidget):
                 local = QPointF(header_x, event.position().y())
                 for rect, key in zip(self.header_buttons(lane), ('muted', 'solo')):
                     if rect.contains(local):
-                        clips = [clip for clip in self.panel.clips if clip.lane == lane and not self.panel.linked_clip(clip)]
+                        clips = [clip for clip in self.panel.display_clips if clip.lane == lane and not self.panel.linked_clip(clip)]
                         value = not any(getattr(clip, key) for clip in clips)
                         for clip in clips:
                             setattr(clip, key, value)
                         self.panel.transport.sync(self.panel.transport.playing, force=True)
-                        self.panel.update_fields();self.panel.changed.emit();self.update()
+                        self.panel.update_fields();self.panel.edited();self.update()
                         break
             return
         self.setFocus()
         clip = self.hit(event.position()) if event.position().y() >= self.TOP else None
+        if clip and abs(self.x_at(self.playhead_seconds()) - event.position().x()) <= 3:
+            rect = self.clip_rect(clip)
+            if rect.left() + 7 < event.position().x() < rect.right() - 7:
+                clip = None
         if clip:
             self.panel.transport.pause()
             self.panel.select(clip.id)
-            if self.panel.linked_clip(clip):
+            if self.panel.linked_clip(clip):return
+            if hasattr(clip,'_source_shot_id'):
+                timeline=self.panel.owner.shot_sequence_panel.shots
+                self._source_drag=(timeline,clip._source_shot_id);self._source_origin=event.position();self._source_lane_target=None
+                if self.panel.timeline_scroll is timeline:self.forward_source_event(event)
+                self.grabMouse()
                 return
             rect = self.clip_rect(clip)
             edge = 'left' if event.position().x() - rect.left() < 7 else 'right' if rect.right() - event.position().x() < 7 else 'move'
             self.drag = (clip, copy.deepcopy(clip), self.frame_at(event.position().x()), edge)
         else:
-            self.scrubbing = True; self.scrub(event)
+            self.scrubbing = True
+            clock = self.project_ruler() or self.panel.timeline_scroll
+            if hasattr(clock, 'scrub_started'):
+                clock.scrub_started.emit()
+            self.scrub(event)
         self.grabMouse()
 
     def mouseMoveEvent(self, event):
+        if getattr(self,'_source_drag',None):
+            delta=event.position()-self._source_origin
+            if self._source_lane_target is not None or (abs(delta.y())>8 and abs(delta.y())>abs(delta.x())):
+                self._source_lane_target=self.lane_at(event.position().y());self.update();return
+            if self.panel.timeline_scroll is self._source_drag[0]:self.forward_source_event(event)
+            return
         if self.scrubbing:
             self.scrub(event)
         elif self.drag:
@@ -316,10 +421,23 @@ class AudioCanvas(QWidget):
             self.setCursor(Qt.CursorShape.SizeHorCursor if edge else Qt.CursorShape.OpenHandCursor if clip else Qt.CursorShape.CrossCursor)
 
     def mouseReleaseEvent(self, event):
+        if getattr(self,'_source_drag',None):
+            if self._source_lane_target is not None:
+                timeline,ident=self._source_drag
+                timeline.canvas.cancel_trim();timeline.canvas.sliding=None;timeline.canvas.press=None;timeline.canvas.dragging=False
+                clip=next((c for c in self.panel.source_clips if c._source_shot_id==ident),None)
+                if clip is not None:clip.lane=self._source_lane_target;self.panel.edited()
+            elif self.panel.timeline_scroll is self._source_drag[0]:self.forward_source_event(event)
+            self._source_drag=None;self.releaseMouse();return
         if self.drag:
             clip, before, _, _ = self.drag
             if clip != before:
                 self.panel.edited()
+        if self.scrubbing:
+            self.scrub(event)
+            clock = self.project_ruler() or self.panel.timeline_scroll
+            if hasattr(clock, 'scrub_finished'):
+                clock.scrub_finished.emit()
         self.drag = None; self.scrubbing = False; self.releaseMouse()
 
     def keyPressEvent(self, event):
@@ -362,7 +480,7 @@ class AudioTimelinePanel(QFrame):
         self.owner = owner
         self.setObjectName('audioTimelinePanel')
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.clips = []; self.selected = None; self.scale = 65.; self.left = 38
+        self.clips = []; self.source_clips=[]; self.selected = None; self.scale = 65.; self.left = 38
         self.sequence_duration = 0
         self._generation = 0
         self.transport = AudioTransport(self)
@@ -404,6 +522,7 @@ class AudioTimelinePanel(QFrame):
         self.scroll.setMinimumHeight(0); self.scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.canvas = AudioCanvas(self); self.scroll.setWidget(self.canvas); column.addWidget(self.scroll, 1)
         self.timeline_scroll = self.scroll
+        self.scroll.horizontalScrollBar().valueChanged.connect(self.canvas.scroll_changed)
         column.addWidget(self.edit_controls)
         layout.addWidget(self.body)
         height = max(0, min(360, owner.settings.value('audio_panel_height', 0, int)))
@@ -459,7 +578,8 @@ class AudioTimelinePanel(QFrame):
         self.enabled.blockSignals(True); self.enabled.setChecked(enabled); self.enabled.blockSignals(False)
         self.transport.enabled = enabled
         self.transport.position = 0
-        self.update_extent(); self.transport.set_clips(self.clips); self.update_fields()
+        self.source_clips=[]
+        self.update_extent(); self.transport.set_clips(self.monitoring_clips()); self.update_fields()
 
     def import_ltx(self, records, fps, input_directory):
         self.set_project([])
@@ -487,13 +607,28 @@ class AudioTimelinePanel(QFrame):
 
     def enabled_changed(self, enabled):
         self.transport.enabled = enabled; self.transport.sync(self.transport.playing)
+        if self.solo_active!=self.owner.shot_sequence_settings.get('source_audio_solo',False):self.owner.shot_sequence_panel.refresh()
         self.canvas.update(); self.changed.emit()
 
     def select(self, ident):
         self.selected = ident; self.update_fields(); self.canvas.update()
 
     def current(self):
-        return next((c for c in self.clips if c.id == self.selected), None)
+        return next((c for c in self.display_clips if c.id == self.selected), None)
+
+    @property
+    def display_clips(self):return self.clips+self.source_clips
+
+    @property
+    def solo_active(self):
+        return any(c.solo for c in self.source_clips) or (self.enabled.isChecked() and any(c.solo for c in self.clips))
+
+    def monitoring_clips(self):
+        if not any(c.solo for c in self.source_clips):return self.clips
+        clips=copy.deepcopy(self.clips)
+        for clip in clips:
+            if not clip.solo:clip.muted=True
+        return clips
 
     def linked_clip(self, clip):
         return clip and any(clip.id in opt.get('projectLink', {}).get('audioIds', ())
@@ -506,6 +641,8 @@ class AudioTimelinePanel(QFrame):
             properties.setEnabled(clip is not None and not self.linked_clip(clip))
         for field in (self.start, self.end, self.source_in, self.lane, self.mute, self.remove):
             field.setEnabled(clip is not None and not self.linked_clip(clip))
+        if clip and hasattr(clip,'_source_shot_id'):
+            for field in (self.start,self.end,self.source_in,self.remove):field.setEnabled(False)
         if clip:
             for field, value in ((self.start, clip.start_frame / FPS), (self.end, clip.end_frame / FPS),
                                  (self.source_in, clip.trim_start / FPS), (self.lane, clip.lane + 1), (self.mute, clip.muted)):
@@ -513,31 +650,55 @@ class AudioTimelinePanel(QFrame):
                 field.setChecked(value) if field is self.mute else field.setValue(value)
                 field.blockSignals(False)
 
+    def open_track_properties(self, lane):
+        clips = [c for c in self.display_clips if c.lane == lane and not self.linked_clip(c)]
+        if not clips:
+            return
+        target = self.selected
+        if all(c.id != target for c in clips):
+            target = clips[0].id
+            if len(clips) > 1:
+                button = self.canvas.properties_buttons[lane]
+                menu = QMenu(button)
+                for clip in sorted(clips, key=lambda c: c.start_frame):
+                    action = menu.addAction(f'{clip.start_frame / FPS:.2f} s · {clip.name}')
+                    action.setData(clip.id)
+                picked = menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+                target = picked.data() if picked else None
+                menu.deleteLater()
+                if target is None:
+                    return
+        self.select(target)
+        self.show_clip_properties()
+
     def show_clip_properties(self):
         clip = self.current()
-        if clip is None:
+        if clip is None or self.linked_clip(clip):
             return
-        from PySide6.QtWidgets import QDialog, QDialogButtonBox
-        dialog = QDialog(self.owner)
-        dialog.setWindowTitle('Conditioning audio · ' + clip.name)
-        dialog.setMinimumWidth(470)
-        layout = QVBoxLayout(dialog)
-        controls = self.edit_controls
-        original_layout = self.body.layout()
-        layout.addWidget(controls)
-        controls.show()
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        dialog.exec()
-        controls.hide()
-        original_layout.addWidget(controls)
+        from .audio_properties import AudioStripProperties
+        project=self.owner.current_project_id
+        dialog=AudioStripProperties(self,clip)
+        if dialog.exec()==dialog.DialogCode.Accepted and self.owner.current_project_id==project:
+            if hasattr(clip,'_source_shot_id'):
+                # Linked strips are rebuilt as waveforms/media arrive. Apply
+                # mix edits to their current identity, preserving current trims.
+                target=next((c for c in self.source_clips if c.id==clip.id),None)
+                if target is not None:
+                    from .source_audio import MIX_FIELDS
+                    for key in MIX_FIELDS:setattr(target,key,getattr(dialog.draft,key))
+                    self.update_fields();self.edited()
+            elif self.current() is clip and not self.linked_clip(clip):
+                before=clip.to_dict()
+                for key,value in dialog.draft.to_dict().items():setattr(clip,key,value)
+                if clip.to_dict()!=before:self.update_fields();self.edited()
         dialog.deleteLater()
 
     def fields_edited(self):
         clip = self.current()
         if not clip or self.linked_clip(clip):
             return
+        if hasattr(clip,"_source_shot_id"):
+            clip.lane=self.lane.value()-1;self.edited();return
         before = clip.to_dict()
         start, end = round(self.start.value() * FPS), round(self.end.value() * FPS)
         source = round(self.source_in.value() * FPS)
@@ -562,29 +723,34 @@ class AudioTimelinePanel(QFrame):
 
     def remove_selected(self):
         clip = self.current()
-        if clip and not self.linked_clip(clip):
+        if clip and not self.linked_clip(clip) and not hasattr(clip,"_source_shot_id"):
             self.clips.remove(clip); self.select(None); self.edited()
 
     def edited(self):
+        from .source_audio import persist_source_strips
+        persisted=persist_source_strips(self)
+        if not persisted and self.solo_active!=self.owner.shot_sequence_settings.get('source_audio_solo',False):
+            self.owner.shot_sequence_panel.refresh()
         self.update_extent()
         if self.timeline_scroll is not self.scroll:
             self.timeline_scroll.resize_canvas()
-        self.transport.set_clips(self.clips)
+        self.transport.set_clips(self.monitoring_clips())
         self.changed.emit()
 
     @property
     def audio_extent(self):
-        return max((clip.end_frame / FPS for clip in self.clips), default=0)
+        return max((clip.end_frame / FPS for clip in self.display_clips), default=0)
 
     @property
     def lane_count(self):
-        return max(3, max((clip.lane + 1 for clip in self.clips), default=0))
+        return max(5, max((clip.lane + 1 for clip in self.display_clips), default=0))
 
     def update_extent(self):
+        self.canvas.sync_properties_buttons()
         total = max(self.sequence_duration, self.audio_extent, 1)
         self.transport.duration = round(total * 1000)
         if self.timeline_scroll is self.scroll:
-            width = max(self.scroll.viewport().width(), round(self.left + total * self.scale + 48))
+            width = max(self.scroll.viewport().width(), round(self.left + self.canvas.x_at(total) - self.canvas.x_at(0) + 48))
             self.canvas.resize(width, max(self.scroll.viewport().height(), self.canvas.lane_y(self.lane_count)))
         self.canvas.update()
         sections = getattr(self.owner, 'timeline_sections', None)
@@ -639,7 +805,7 @@ class AudioTimelinePanel(QFrame):
         old = getattr(self, '_painted_position', position)
         self._painted_position = position
         for milliseconds in (old, position):
-            x = round(self.left + milliseconds/1000 * self.scale)
+            x = round(self.canvas.x_at(milliseconds/1000))
             self.canvas.update(x-2, 0, 5, self.canvas.height())
 
 

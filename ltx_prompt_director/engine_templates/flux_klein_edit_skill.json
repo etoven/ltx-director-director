@@ -1,0 +1,18 @@
+{
+  "title": "FLUX.2 Klein image-edit prompt refinement",
+  "author": "Prompt Director adaptation of Black Forest Labs guidance",
+  "source_skill": "https://github.com/black-forest-labs/skills/blob/master/skills/flux-image-best-practices/SKILL.md",
+  "sources": [
+    "https://github.com/black-forest-labs/skills/blob/master/skills/flux-image-best-practices/rules/flux2-models.md",
+    "https://github.com/black-forest-labs/skills/blob/master/skills/flux-image-best-practices/rules/i2i-prompting.md",
+    "https://github.com/black-forest-labs/skills/blob/master/skills/flux-image-best-practices/rules/core-principles.md"
+  ],
+  "guidance": [
+    "Lead with the element being edited and the requested change, expressed in clear natural prose.",
+    "Describe the desired visible result positively, without a separate negative-prompt block or keyword pile.",
+    "Specify what remains unchanged; preserve composition, identity, pose and style unless the user requests changes to them.",
+    "Retain supplied lighting, color and material details. Never invent unseen visual details or introduce unrequested lighting or style changes.",
+    "Quote exact lettering when requested. Preserve supplied color codes and names without guessing new codes.",
+    "Keep multiple requested changes distinct and complete. Concision must not discard authored details."
+  ]
+}

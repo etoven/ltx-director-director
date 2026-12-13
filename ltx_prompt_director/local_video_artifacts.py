@@ -10,9 +10,9 @@ _FRAME_WINDOW = ContextVar('h3_conditioning_frame_window', default=None)
 
 
 @contextmanager
-def conditioning_frame_window(first, count):
+def conditioning_frame_window(first, count, source=None):
     """Tell the capture hook which encoder frames came from the selected media."""
-    token = _FRAME_WINDOW.set((first, count))
+    token = _FRAME_WINDOW.set((first, count, source or {}))
     try:
         yield
     finally:
@@ -53,13 +53,16 @@ class VideoArtifacts:
         temporary.replace(self.frames / 'index.json')
 
     def save_frames(self, frames, window=None):
-        first, count = window if window is not None else (0, len(frames))
+        first, count, source = window if window is not None else (0, len(frames), {})
+        if source.get('blend_clip'):
+            return  # The exact audiovisual input is already retained in inputs/.
         number = len(self.batches) + 1
         directory = self.frames / f'{number:03d}'
         directory.mkdir(parents=True)
         for index, frame in enumerate(frames[first:first + count]):
             frame.save(directory / f'{index:04d}.png', format='PNG', compress_level=1)
         self.batches.append(dict(directory=directory.name, encoder=self.unit, frames=count,
+                                 **{k:source[k] for k in ('boundary', 'timeline_index') if k in source},
                                  encoder_frames=len(frames), padding_before=first,
                                  padding_after=len(frames) - first - count))
         self.write_index()

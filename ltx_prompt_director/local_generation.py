@@ -6,6 +6,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from pathlib import Path
 import json
+import math
 import os
 import queue
 import re
@@ -36,19 +37,21 @@ def engine_python():
 def default_profile():
     return dict(python=engine_python(), models_root=str(Path.home() / 'Programs/ComfyUI/models'),
                 video_model='', video_encoder='', video_vae='', audio_vae='', video_assets='', video_variant='ref2va', video_seed=-1,
-                video_width=960, video_height=544, video_duration=15, video_steps=20, video_sampler='res_multistep', video_preview_mode='noisy', video_preview_every=5,
-                image_model='', image_encoder='', image_vae='', image_assets='', image_variant='4b',
+                video_width=960, video_height=544, video_duration=15, video_steps=20, video_sampler='res_multistep', video_attention_mode='auto', video_sage_attention=True, video_preview_mode='noisy', video_preview_every=5,
+                upscale_model=(str(data_root()/'models'/'upscale'/'realesr-general-x4v3.pth') if (data_root()/'models'/'upscale'/'realesr-general-x4v3.pth').is_file() else ''), upscale_tile=256, image_model='', image_encoder='', image_vae='', image_assets='', image_variant='4b',
                 llm_model='', writer_repo='Qwen/Qwen3-4B-Instruct-2507', device='cuda', offload=True,
-                steps=30, preview_every=5, vram_gb=0, video_loras=[], image_loras=[])
+                steps=30, preview_every=5, image_preview_vae=False, vram_gb=0, video_loras=[], image_loras=[])
 
 
 def normalize_profile(profile):
     from .local_lora import normalize_loras
     value = dict(profile)
+    value['video_max_frames']=video_limit_frames(value)
+    value['video_duration']=value['video_max_frames']/24
     for kind in ('image', 'video'):
         if kind + '_loras' in value: value[kind + '_loras'] = normalize_loras(value[kind + '_loras'])
     for key in ('python', 'models_root', 'video_model', 'video_encoder', 'video_vae', 'audio_vae',
-                'video_assets', 'image_model', 'image_encoder', 'image_vae', 'image_assets', 'llm_model'):
+                'video_assets', 'image_model', 'image_encoder', 'image_vae', 'image_assets', 'llm_model', 'upscale_model'):
         if value.get(key): value[key] = str(Path(value[key]).expanduser().absolute())
     return value
 
@@ -141,11 +144,11 @@ def validate_profile(profile, kind):
             value = int(profile.get(key, fallback))
             if not 256 <= value <= 2048 or value % 32:
                 raise ValueError('Set the maximum video resolution to multiples of 32 between 256 and 2048 in Local models.')
-        align_h3_frames(profile.get('video_duration', 15))
+        video_limit_frames(profile)
 
 
 
-VIDEO_LIMIT_FIELDS = {'video_width', 'video_height', 'video_duration'}
+VIDEO_LIMIT_FIELDS = {'video_width', 'video_height', 'video_duration', 'video_max_frames'}
 
 
 def queued_video_profile(current, saved):
@@ -153,24 +156,45 @@ def queued_video_profile(current, saved):
     return {**current, **{key: value for key, value in saved.items() if key not in VIDEO_LIMIT_FIELDS}}
 
 
-def validate_video_limits(profile, width, height, duration):
+def validate_video_limits(profile, width, height, duration, *, frame_count=None):
     max_width = int(profile.get('video_width', 960))
     max_height = int(profile.get('video_height', 544))
-    max_seconds = float(profile.get('video_duration', 15))
+    maximum=video_limit_frames(profile)
+    requested=align_h3_count(frame_count) if frame_count is not None else align_h3_frames(duration)
     if not (0 < width <= max_width and 0 < height <= max_height):
         raise ValueError(f'The project is {width} × {height}. The MiniMax model limit is {max_width} × {max_height}.')
-    if not 0 < duration <= max_seconds + 1e-6:
-        raise ValueError(f'The group is {duration:g} seconds. The MiniMax model limit is {max_seconds:g} seconds per group.')
-    align_h3_frames(duration)
+    if requested > maximum:
+        raise ValueError(f'The group is {duration:g} seconds. The MiniMax model limit is {maximum} frames ({maximum/24:g} seconds) per group.')
+    if frame_count is None:align_h3_frames(duration)
 
 
 def align_h3_frames(duration, fps=24):
     # A frame count is already a count: adding one expands an aligned clip
     # by a complete 17-frame block on every round trip.
-    requested = round(float(duration) * fps)
-    if not 0 < float(duration) <= 362/24+1e-6: raise ValueError('H3 local generation requires a positive duration up to the aligned 15-second output.')
-    frames = requested + (5 - requested) % 17
-    return frames
+    duration = float(duration)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError('H3 local generation requires a positive finite duration.')
+    requested = round(duration * fps)
+    # Duration already includes the blend. Choose the nearest 17n+5 grid
+    # point, without adding conditioning frames or always extending the clip.
+    return align_h3_count(requested)
+
+
+def align_h3_count(frames):
+    """Snap an integer frame count without a seconds round trip."""
+    frames=int(frames)
+    if frames<=0:raise ValueError('H3 requires a positive frame count.')
+    return 17*max(0,(frames-5+8)//17)+5
+
+
+def video_limit_frames(profile):
+    frames=profile.get('video_max_frames')
+    return align_h3_count(frames) if frames is not None else align_h3_frames(profile.get('video_duration',15))
+
+
+def video_request_frames(request):
+    frames=request.get('frame_count')
+    return align_h3_count(frames) if frames is not None else align_h3_frames(request.get('duration',5))
 
 
 def resolve_video_seed(value):
@@ -185,10 +209,18 @@ def resolve_video_seed(value):
 def run_request(request, on_event=None, cancel=None, timeout=None):
     from .local_session import MANAGER, WorkerError
     request={**request,'profile':dict(request.get('profile',{}))}
+    if request.get('kind')=='video':request['frame_count']=video_request_frames(request)
     if request.get('kind')=='video':request['seed']=resolve_video_seed(request.get('seed',request['profile'].get('video_seed',-1)))
     from .network_render import REMOTE_TARGET,run_remote_request
     if cancel is None:cancel=LOCAL_CANCEL.get()
-    if REMOTE_TARGET.get() and request.get('kind') in {'image','video'}:
+    if request.get('kind') == 'video' and request['profile'].get('video_variant') == 'ref2va' and any(
+            ref.get('boundary') and ref.get('kind') == 'video' and not ref.get('blend_clip')
+            for ref in request.get('conditioning', [])):
+        from .local_blend_clip import prepare_blend_clips
+        job = Path(request['job_dir']) if request.get('job_dir') else data_root() / 'jobs' / uuid4().hex
+        request['conditioning'] = prepare_blend_clips(request['conditioning'], job / 'inputs', cancel)
+        request['job_dir'] = str(job)
+    if REMOTE_TARGET.get() and request.get('kind') in {'image','video','audio'}:
         return run_remote_request(request,REMOTE_TARGET.get(),on_event or LOCAL_PROGRESS.get(),cancel,timeout or 86400)
     timeout=timeout if timeout is not None else 86400 if request.get('kind')=='video' else 7200
     inference=request.get('kind') in ('image','video','text','audio')
@@ -246,7 +278,9 @@ def _run_request(request, on_event=None, cancel=None, timeout=None, manager=None
     package = runtime / 'ltx_prompt_director'; package.mkdir(parents=True,exist_ok=True)
     source = Path(__file__).parent
     if session is None:
-        for module in (source / '__init__.py', source / 'blend_timing.py', *source.glob('local_*.py')):
+        for module in (source / '__init__.py', source / 'blend_timing.py',
+                       source / 'flux_image_edit.py', source / 'image_upscale.py',
+                       *source.glob('local_*.py')):
             shutil.copy2(module, package / module.name)
     env['PYTHONPATH'] = str(runtime)
     events = queue.Queue()
@@ -373,14 +407,24 @@ def generate_image(prompt, profile, source='', references=None):
 
 
 def generate_text(images, rules, profile, schema, timeout):
-    validate_profile(profile, 'text')
+    target = profile.get('remote_writer')
+    if not target:
+        validate_profile(profile, 'text')
     from .ai_stream import send_stream
     def progress(event):
         if event.get('kind') == 'text': send_stream('output', event.get('text', ''))
         elif event.get('kind') == 'progress': send_stream('status', event.get('message', 'Local model…'))
     contexts = [{k: item[k] for k in ('name', 'prompt', 'duration', 'role', 'kind') if k in item} for item in images]
-    result = run_request({'kind': 'text', 'profile': profile, 'prompt': rules,
-                          'images': contexts, 'schema': schema}, on_event=progress, timeout=max(timeout, 120))
+    request = dict(kind='text', prompt=rules, images=contexts, schema=schema)
+    if target:
+        from .network_render import REMOTE_JOB_RECORD, run_remote_request
+        token = REMOTE_JOB_RECORD.set(None)
+        try:
+            result = run_remote_request(request, target, progress, LOCAL_CANCEL.get(), max(timeout, 120))
+        finally:
+            REMOTE_JOB_RECORD.reset(token)
+    else:
+        result = run_request(dict(request, profile=profile), on_event=progress, timeout=max(timeout, 120))
     return result['text']
 
 

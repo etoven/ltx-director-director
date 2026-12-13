@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from uuid import uuid4
 import wave
 from pathlib import Path
 from urllib.parse import quote
@@ -47,7 +48,7 @@ def thumbnail_for_image(path: str) -> str:
             image.thumbnail((THUMBNAIL_EDGE, THUMBNAIL_EDGE), Image.Resampling.LANCZOS)
             if image.mode != "RGB":
                 image = image.convert("RGB")
-            temporary = destination.with_name(destination.name + f".{os.getpid()}.tmp")
+            temporary = destination.with_name(destination.name + f".{uuid4().hex}.tmp")
             try:
                 image.save(temporary, "JPEG", quality=76, optimize=False)
                 os.replace(temporary, destination)

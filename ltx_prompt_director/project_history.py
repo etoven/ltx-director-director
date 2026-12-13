@@ -16,11 +16,15 @@ class ProjectHistory(QObject):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.record)
+        self.edit_actions = []
         for label, key, redo in [('Undo', 'Ctrl+Z', False), ('Redo', 'Ctrl+Y', True)]:
             action = QAction(label, window)
             action.setShortcut(QKeySequence(key))
             action.triggered.connect(lambda checked=False, forward=redo: self.step(forward))
+            action.setShortcutVisibleInContextMenu(True)
+            action.setToolTip(f'{label} ({action.shortcut().toString()})')
             window.addAction(action)
+            self.edit_actions.append(action)
         for editor in (window.intent, window.intent_segment_prompt, window.segment_prompt,
                        window.global_prompt, window.unified_prompt, window.prompt_surface.structured.editor,
                        window.requested_length.lineEdit(), window.output_width.lineEdit(),

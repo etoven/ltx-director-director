@@ -27,9 +27,9 @@ def workload(request):
 
 
 def allowance(request):
-    from .local_generation import align_h3_frames
+    from .local_generation import video_request_frames
     from .local_conditioning import reference_token_budget,render_conditioning_inputs
-    frames=align_h3_frames(request.get('duration',5));width=request['width'];height=request['height']
+    frames=video_request_frames(request);width=request['width'];height=request['height']
     refs=render_conditioning_inputs(request.get('conditioning',[]),request.get('references',[]),request['profile'].get('video_variant','fl2va'))
     tokens=(((frames-5)//17)*5+2)*(height//32)*(width//32)
     estimate=max(3,(tokens+reference_token_budget(refs,width,height,frames)+2048)*21504*2*2.5/_GIB)+1

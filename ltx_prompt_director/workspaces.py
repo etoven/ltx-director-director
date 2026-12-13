@@ -13,7 +13,7 @@ from PySide6.QtCore import QStandardPaths
 from .timing_limits import sequence_limit, shot_limit
 
 SCHEMA_VERSION = 1
-FACTORY_IDS = frozenset({'ltx', 'minimax_official_skill_base', 'minimax_official_skill_reference', 'minimax_prompt_refinement', 'shot_sequence'})
+FACTORY_IDS = frozenset({'shot_sequence', 'minimax_official_skill_base', 'ltx', 'minimax_base_guide', 'flux_klein_i2i'})
 PREVIOUS_REFINEMENT_DIGEST = 'b2c4c7c9c53dd41c5cf3440742c9effcb7de352b63d945b8d73171807fe09977'
 KINDS = {"image", "video", "start", "end", "identity", "style", "scene", "object", "composition", "wardrobe", "voice", "sound", "motion"}
 
@@ -44,13 +44,13 @@ def validate_definition(value: dict) -> dict:
         raise ValueError("A workspace name is required.")
     if value.get("prompt_mode") not in {"unified", "segmented", "prompt_only", "sequence"}:
         raise ValueError("Prompt mode must be unified, segmented or prompt_only or sequence.")
-    if value.get("engine") not in {"ltx", "minimax_frames", "minimax_references", "minimax_prompt", "generic", "shot_sequence"}:
+    if value.get("engine") not in {"ltx", "minimax_frames", "minimax_references", "minimax_prompt", "generic", "shot_sequence", "flux_klein_i2i"}:
         raise ValueError("Choose LTX, MiniMax Frames, MiniMax References, MiniMax Prompt Refinement or Generic.")
     if (value["engine"] == "shot_sequence") != (value["prompt_mode"] == "sequence"):
         raise ValueError("Shot Sequence requires sequence mode.")
-    if (value["engine"] == "minimax_prompt") != (value["prompt_mode"] == "prompt_only"):
-        raise ValueError("MiniMax Prompt Refinement requires prompt_only mode.")
-    if value["engine"] not in {"generic", "minimax_prompt", "shot_sequence"} and (value["engine"] == "ltx") != (value["prompt_mode"] == "segmented"):
+    if (value["engine"] in {"minimax_prompt","flux_klein_i2i"}) != (value["prompt_mode"] == "prompt_only"):
+        raise ValueError("Prompt refinement models require prompt_only mode.")
+    if value["engine"] not in {"generic", "minimax_prompt", "shot_sequence", "flux_klein_i2i"} and (value["engine"] == "ltx") != (value["prompt_mode"] == "segmented"):
         raise ValueError("The LTX engine requires segmented prompts; MiniMax engines require unified prompts.")
     for key in ("global_prompt", "audio_generation"):
         if not isinstance(value.get(key), bool):
@@ -128,6 +128,11 @@ class WorkspaceStore:
         if not (self.root / ".initialized").exists():
             self.restore_stock(overwrite=False)
             (self.root / ".initialized").touch()
+        flux_marker=self.root/'.stock-flux-klein-i2i'
+        if not flux_marker.exists():
+            if not (self.root/'flux_klein_i2i.json').exists():
+                self.save(json.loads(files('ltx_prompt_director').joinpath('workspace_templates/flux_klein_i2i.json').read_text(encoding='utf-8')))
+            flux_marker.touch()
         marker = self.root / ".stock-single-minimax"
         if not marker.exists():
             import hashlib
@@ -166,13 +171,14 @@ class WorkspaceStore:
         skill_marker = self.root / ".stock-minimax-official-skills"
         if not skill_marker.exists():
             for workspace_id in ('minimax_official_skill_base', 'minimax_official_skill_reference'):
+                if workspace_id not in FACTORY_IDS:continue
                 if not (self.root / f"{workspace_id}.json").exists():
                     source = files("ltx_prompt_director").joinpath(f"workspace_templates/{workspace_id}.json")
                     self.save(json.loads(source.read_text(encoding="utf-8")))
             skill_marker.touch()
         prompt_marker = self.root / ".stock-minimax-prompt-only"
         if not prompt_marker.exists():
-            if not (self.root / "minimax_prompt_refinement.json").exists():
+            if "minimax_prompt_refinement" in FACTORY_IDS and not (self.root / "minimax_prompt_refinement.json").exists():
                 source = files("ltx_prompt_director").joinpath("workspace_templates/minimax_prompt_refinement.json")
                 self.save(json.loads(source.read_text(encoding="utf-8")))
             prompt_marker.touch()
@@ -224,6 +230,9 @@ class WorkspaceStore:
             if not (self.root/'shot_sequence.json').exists():
                 self.save(json.loads(files('ltx_prompt_director').joinpath('workspace_templates/shot_sequence.json').read_text()))
             shared_marker.touch()
+        curated=self.root/'.curated-defaults-a338'
+        if not curated.exists():
+            self.restore_stock(overwrite=False);curated.touch()
         self.errors: list[str] = []
 
     def load(self) -> dict[str, dict]:
@@ -271,6 +280,7 @@ class WorkspaceStore:
         """Remove only unchanged retired defaults; authored variants remain usable."""
         from .output_templates import default_layout
         for key in ('minimax_base_guide', 'minimax_full_reference_guide', 'shot_sequence'):
+            if key in FACTORY_IDS:continue
             path = self.root / (key + '.json')
             if not path.is_file():
                 continue

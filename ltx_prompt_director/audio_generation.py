@@ -130,7 +130,11 @@ def refine_audio_prompt(kind, prompt, lyrics, credentials, timeout):
 
 def generate_audio(request, credentials=None):
     request = copy.deepcopy(request)
-    config = request['audio_config']; validate_audio(config, request['audio_kind'])
+    from .network_render import REMOTE_TARGET
+    config = request.pop('audio_config')
+    if not REMOTE_TARGET.get():
+        validate_audio(config, request['audio_kind'])
+        request['audio_config'] = config
     if request.pop('refine', False):
         if not credentials:
             raise ValueError('Choose a writing model before enabling AI refinement.')
@@ -141,7 +145,8 @@ def generate_audio(request, credentials=None):
                                                  credentials, request.get('timeout', 400))
     request['kind'] = 'audio'
     request['seed'] = resolve_video_seed(request.get('seed', -1))
-    request['profile'] = dict(python=config['python'], device=config.get('device', 'cuda'))
+    if not REMOTE_TARGET.get():
+        request['profile'] = dict(python=config['python'], device=config.get('device', 'cuda'))
     result = run_request(request)
     result['sampling'] = {key: request.get(key) for key in ('prompt', 'lyrics', 'duration', 'seed')}
     return result

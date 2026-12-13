@@ -20,18 +20,74 @@ def submit(queue,name,source='local',**callbacks):
     return queue.enqueue(lambda:name,(),callbacks.pop('finished',lambda _:None),callbacks.pop('failed',lambda _:None),title=name,source=source,model=name,**callbacks)
 
 
-def test_local_and_cloud_share_fifo_and_release_snapshots():
-    queue,runs=setup();results=[]
-    first=submit(queue,'H3',kind='Video',project_id='one',finished=results.append)
-    second=submit(queue,'Gemini',source='cloud',project_id='two')
-    third=submit(queue,'Flux',project_id='one')
-    assert queue.position(second)==1
-    tick();assert first.state=='Rendering' and second.state=='Waiting' and len(runs)==1
-    assert queue.for_project('one') is first and queue.position(second)==1
-    runs[0][2]('video.mp4');tick();assert results==['video.mp4'] and second.state=='Rendering'
-    assert first.operation is None and first.args==()
-    runs[1][2]('cloud.png');tick();assert third.state=='Rendering' and len(runs)==3
-    runs[2][2]('flux.png');tick();assert queue.active is None
+def test_four_destinations_overlap_in_real_workers_and_hold_dependencies():
+    import threading
+    from PySide6.QtCore import QObject, QThreadPool
+    from PySide6.QtTest import QTest
+    from ltx_prompt_director.ui import MainWindow
+    from ltx_prompt_director.network_render import REMOTE_TARGET
+
+    class Owner(QObject):
+        start_disk_job = MainWindow.start_disk_job
+        start_render_worker = MainWindow.start_render_worker
+        def update_closing_progress(self):
+            pass
+
+    owner = Owner()
+    owner._reserved_exports = set()
+    owner._pending_disk_jobs = 0
+    owner._close_after_jobs = False
+    owner.render_pool = QThreadPool(owner)
+    owner.render_pool.setMaxThreadCount(2)
+    queue = owner.render_queue = RenderQueue(owner.start_render_worker, owner)
+    gates, entered, applied = {}, {}, {}
+    def add(name, source, kind, host='', dependencies=(), finished=None):
+        gate = gates[name] = threading.Event()
+        signal = entered[name] = threading.Event()
+        def work():
+            signal.set()
+            assert gate.wait(5)
+            return (REMOTE_TARGET.get() or {}).get('url', source)
+        def ready(result):
+            assert queue.callback_job.title == name
+            applied[name] = result
+            if finished:
+                finished()
+        return queue.enqueue(work, (), ready, lambda error: None, title=name, source=source, kind=kind,
+                             remote_target={'url': host} if host else None, dependencies=dependencies)
+
+    def wait_for(condition):
+        for _ in range(200):
+            if condition():
+                return
+            QTest.qWait(10)
+        assert condition()
+
+    try:
+        local = add('local', 'local', 'Video', finished=queue._advance)
+        cloud = add('cloud', 'cloud', 'Image')
+        host_a = add('host A', 'network', 'Audio', 'ws://machine-a:2010')
+        host_b = add('host B', 'network', 'Video', 'ws://machine-b:2010')
+        consumer = add('consumer', 'network', 'Video', 'ws://machine-a:2020', (local.id,))
+        later = add('later', 'local', 'Audio')
+        wait_for(lambda: all(entered[j.title].is_set() for j in (local, cloud, host_a, host_b)))
+        assert len(queue.running_jobs) == 4
+        assert consumer.state == later.state == 'Waiting'
+        gates['host A'].set()
+        wait_for(lambda: host_a.state == 'Complete')
+        assert consumer.state == 'Waiting'
+        gates['local'].set()
+        wait_for(lambda: entered['consumer'].is_set() and entered['later'].is_set())
+        assert applied['local'] == 'local' and applied['host A'] == 'ws://machine-a:2010'
+        queue.cancel_job(host_b.id)
+        assert host_b.state == 'Cancelling' and cloud.state == 'Rendering'
+    finally:
+        for gate in gates.values():
+            gate.set()
+        wait_for(lambda: not owner._pending_disk_jobs)
+        queue.shutdown()
+    assert set(applied) == {'host A', 'local', 'later', 'consumer', 'cloud'}
+    assert not queue.running_jobs and consumer.operation is None
 
 
 def test_pause_waiting_cancel_and_active_cancel_wait_for_worker_ack():

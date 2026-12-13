@@ -112,6 +112,10 @@ class TimelinePreviewController(QObject):
     def begin(self):
         if self.owner.workspace_engine=='shot_sequence':return
         self.dragging=True
+        if self.owner.grouped_sequence.enabled:
+            # The assembled sequence seeks its own decoder during this gesture.
+            self.scrubber.cancel()
+            return
         if not self.panel._rendering and not self.owner.audio_panel.transport.playing:
             self.scrubber.begin()
 
@@ -198,12 +202,12 @@ class TimelinePreviewController(QObject):
 
     def seek(self,seconds,from_audio=False, *, clock_tick=False):
         if self.owner.workspace_engine == 'shot_sequence':return
-        if not from_audio:
-            span = self.owner.completed_preview_timeline_span()
-            position = round(seconds * 1000)
-            if span is not None and span[0] <= position <= span[1]:
-                self.seek_player(position - span[0])
-                return
+        grouped = getattr(self.owner, 'grouped_sequence', None)
+        if grouped and grouped.enabled:
+            self.owner.activate_editing_preview()
+            self.from_audio = from_audio
+            grouped.activate_timeline(seconds, self.owner.audio_panel.transport.playing)
+            return
         self.owner.activate_editing_preview()
         cast = getattr(self.owner, 'cast_preview', None)
         if cast and not clock_tick and getattr(self, 'media_offset', None) is not None:
@@ -211,20 +215,13 @@ class TimelinePreviewController(QObject):
             if 0 <= target <= self.panel.player.duration() / 1000 and cast.command('seek', target):
                 return
         self.from_audio=from_audio
-        grouped=getattr(self.owner,'grouped_sequence',None)
-        if grouped and grouped.enabled:
-            grouped.activate_timeline(seconds,self.owner.audio_panel.transport.playing)
-            self.owner.ruler.playhead=seconds;self.owner.ruler.update()
-            self.owner.studio.update_playhead()
-            return
         self.latest=max(0.,min(float(seconds),self.owner.total_duration()))
         if not from_audio:
             self.audio_seek_audible=True
             self.syncing_audio=True
             try:self.owner.audio_panel.transport.seek(round(self.latest*1000),audible=True)
             finally:self.syncing_audio=False
-        self.owner.ruler.playhead = self.latest
-        self.owner.ruler.update()
+        self.owner.ruler.set_playhead(self.latest)
         if clock_tick:
             segment = segment_at(self.owner.segments, self.latest)[0]
             key = (self.scope(), segment.id) if segment else None

@@ -11,7 +11,7 @@ def payload_from_state(state):
     s=copy.deepcopy(state)
     direct=('projectType','workspaceDefinition','shotSequence','downloadDirectory','promptTemplateStates',
             'globalPrompt','directorIntent','videoRenderCache','combinedSources','videoExtensions',
-            'renderGroupOptions','activeRenderGroup','groupedSequence','conditioningAudio')
+            'renderGroupOptions','activeRenderGroup','renderDestination','projectNarrative','groupedSequence','conditioningAudio')
     value={key:s[key] for key in direct if key in s}
     value.update(app='ltx-director-director',projectVersion=11,promptTemplateVersion=1,
         directionOptions={key:s.get(key) for key in ('requestedLength','speakerLanguage','speakerAccent')},

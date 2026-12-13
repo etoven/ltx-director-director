@@ -26,6 +26,13 @@ class AudioClip:
     peaks: list[float] = field(default_factory=list)
     muted: bool = False
     solo: bool = False
+    gain_db: float = 0.
+    routing: str = 'source'
+    pan: float = 0.
+    depth: float = 0.
+    height: float = 0.
+    spread: float = 0.
+    dimmed: bool = False
 
     def __post_init__(self):
         if not math.isfinite(self.source_duration) or self.source_duration < 1 / FPS:
@@ -67,6 +74,60 @@ class AudioClip:
     def trim_right(self, frame):
         self.duration_frames = max(1, min(int(frame) - self.start_frame,
                                           self.source_frames - self.trim_start))
+
+
+SPEAKERS = {'FL': 'Front left', 'FR': 'Front right', 'FC': 'Center', 'LFE': 'LFE',
+            'BL': 'Back left', 'BR': 'Back right', 'SL': 'Side left', 'SR': 'Side right'}
+LAYOUTS = {'mono': ('FC',), 'stereo': ('FL', 'FR'),
+           '5.1': ('FL', 'FR', 'FC', 'LFE', 'BL', 'BR'), '7.1': tuple(SPEAKERS),
+           '7.1.4': tuple(SPEAKERS)+('TFL','TFR','TBL','TBR')}
+
+
+def speaker_gains(clip, layout):
+    """Constant-power placement for a positioned strip, in FFmpeg channel order."""
+    speakers = LAYOUTS[layout]
+    if layout == 'mono':
+        return [1.]
+    if clip.routing in SPEAKERS:
+        target = clip.routing
+        if target not in speakers and target in ('SL', 'SR') and 'BL' in speakers:
+            target = 'B' + target[1]
+        if target not in speakers and target[-1] in 'LR':
+            target = 'F' + target[-1]
+        if target in speakers:
+            return [float(name == target) for name in speakers]
+        # Center and LFE fold into the front pair on a stereo export.
+        factor = .5 if clip.routing == 'LFE' else math.sqrt(.5)
+        return [factor if name in ('FL', 'FR') else 0. for name in speakers]
+    angle = (max(-1., min(1., clip.pan)) + 1) * math.pi / 4
+    sides = (math.cos(angle), math.sin(angle))
+    pairs = [('FL', 'FR')]
+    if layout in ('7.1','7.1.4'):
+        pairs.append(('SL', 'SR'))
+    if layout != 'stereo':
+        pairs.append(('BL', 'BR'))
+    distance = max(0., min(1., clip.depth)) * (len(pairs) - 1)
+    levels = [0.] * len(speakers)
+    for i, pair in enumerate(pairs):
+        weight = math.cos(min(1., abs(i-distance)) * math.pi / 2)
+        for name, side in zip(pair, sides):
+            levels[speakers.index(name)] = weight * side
+    if layout=='7.1.4':
+        height=max(0.,min(1.,clip.height))
+        for i in range(8):levels[i]*=math.cos(height*math.pi/2)
+        front=math.cos(max(0.,min(1.,clip.depth))*math.pi/2)
+        back=math.sin(max(0.,min(1.,clip.depth))*math.pi/2)
+        for speaker,weight in zip(('TFL','TFR','TBL','TBR'),
+                (front*sides[0],front*sides[1],back*sides[0],back*sides[1])):
+            levels[speakers.index(speaker)]=weight*math.sin(height*math.pi/2)
+    spread=max(0.,min(1.,clip.spread))
+    if spread:
+        diffuse=1/math.sqrt(len(speakers)-int('LFE' in speakers))
+        levels=[0 if name=='LFE' else (1-spread)*level+spread*diffuse
+                for name,level in zip(speakers,levels)]
+        power=math.sqrt(sum(level*level for level in levels))
+        if power:levels=[level/power for level in levels]
+    return levels
 
 
 def prepare_audio(paths):

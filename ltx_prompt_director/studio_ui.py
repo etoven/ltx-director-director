@@ -1,6 +1,7 @@
 """V3 studio presentation over Aurora's existing timeline and audio controllers."""
 from __future__ import annotations
 import math
+from bisect import bisect_left
 import re
 from importlib.resources import files
 from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QObject, QTimer, QEvent, QLocale
@@ -14,6 +15,8 @@ def icon(name, family='studio'):
 
 
 def dialogue_span(prompt):
+    tagged=re.search(r'<d\b[^>]*>(.*?)</d\s*>',prompt,re.I|re.S)
+    if tagged:return tagged
     start = re.search(r'(?:Spoken Dialog(?:ue)?|Dialogue|Speaker[^:]*):', prompt, re.I)
     if not start and not prompt.lstrip().startswith(('"', '“')):
         return None
@@ -29,18 +32,71 @@ def snap(owner, value, scale=None, exclude_audio=None):
     value = max(0., value)
     if not hasattr(owner, 'studio_snap') or not owner.studio_snap.isChecked():
         return value
-    cursor = 0.
-    targets = [0., owner.audio_panel.transport.position / 1000]
-    durations=owner.grouped_sequence.display_durations() if hasattr(owner,'grouped_sequence') else [s.duration for s in owner.segments]
-    for duration in durations:
-        cursor += duration
-        targets.append(cursor)
-    for clip in owner.audio_panel.clips:
-        if clip.id != exclude_audio:
-            targets.extend((clip.start_frame / 24, clip.end_frame / 24))
-    targets.extend(float(n) for n in range(max(0, math.floor(value)-1), math.floor(value)+3))
+    interval = max(1, owner.settings.value('timeline_snap_frames', 1, int))
+    grid = round(value * 24 / interval) * interval / 24
+    targets = [grid]
+    if owner.settings.value('timeline_snap_edges', False, bool):
+        cursor = 0.
+        durations = owner.grouped_sequence.display_durations()
+        for duration in durations:
+            cursor += duration
+            targets.append(cursor)
+        for clip in owner.audio_panel.clips:
+            if clip.id != exclude_audio:
+                targets.extend((clip.start_frame / 24, clip.end_frame / 24))
+    if owner.settings.value('timeline_snap_playhead', False, bool):
+        targets.append(owner.audio_panel.transport.position / 1000)
     closest = min(targets, key=lambda target: abs(value-target))
-    return closest if abs(closest-value)*max(.001, scale or owner.pixels_per_second) <= 8 else value
+    return closest if abs(closest-value)*max(.001, scale or owner.pixels_per_second) <= 8 else grid
+
+
+def trim_labels(first, end, total):
+    return f'In {max(0, first)}f', f'Out {max(0, total-end)}f'
+
+
+def paint_trim_labels(painter, rect, first, end, total):
+    left, right = trim_labels(first, end, total)
+    painter.save()
+    height = min(14, max(8, (rect.height()-2)/2))
+    footer = QRectF(rect.left()+7, rect.bottom()-height, max(0, rect.width()-14), height)
+    font = painter.font()
+    font.setPixelSize(min(11, max(8, round(height-2))))
+    painter.setFont(font)
+    painter.setClipRect(rect)
+    painter.fillRect(footer, QColor(15,25,38,215))
+    painter.setPen(QColor('#cbdce7'))
+    painter.drawText(footer, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, left)
+    painter.drawText(footer, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, right)
+    painter.restore()
+
+
+def paint_frame_positions(painter, rect, start, end, name=''):
+    painter.save()
+    height = min(15, max(8, (rect.height()-2)/2))
+    area = QRectF(rect.left()+7, rect.top()+1, max(0, rect.width()-14), height)
+    font = painter.font()
+    font.setPixelSize(min(11, max(8, round(height-2))))
+    painter.setFont(font)
+    painter.setClipRect(rect)
+    painter.fillRect(area, QColor(15,25,38,225))
+    painter.setPen(QColor('#d0e3ee'))
+    left, right = f'Start {start}f', f'End {max(start, end-1)}f'
+    metrics = painter.fontMetrics()
+    half = max(0, int(area.width()/2))
+    painter.drawText(area, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                     metrics.elidedText(left, Qt.TextElideMode.ElideRight, half))
+    painter.drawText(area, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                     metrics.elidedText(right, Qt.TextElideMode.ElideLeft, half))
+    center = area.adjusted(metrics.horizontalAdvance(left)+6, 0,
+                           -metrics.horizontalAdvance(right)-6, 0)
+    if name and center.width() > 30:
+        painter.drawText(center, Qt.AlignmentFlag.AlignCenter,
+                         metrics.elidedText(name, Qt.TextElideMode.ElideRight, int(center.width())))
+    painter.restore()
+
+
+def timeline_frames(owner):
+    return hasattr(owner, 'settings') and owner.settings.value('timeline_units', 'seconds') == 'frames'
 
 
 STUDIO_STYLE = """
@@ -130,7 +186,6 @@ class DialoguePanel(QFrame):
         self.setMouseTracking(True)
         self.update_metrics(owner.settings.value('ui_text_scale', 100, int) / 100)
         self.setToolTip('Double-click a dialogue or subtitle lane to edit its cue')
-        self.owner.audio_panel.transport.position_changed.connect(lambda _: self.update())
 
     def update_metrics(self, scale):
         self.row_height = round(32 * max(.75, min(2, scale)))
@@ -151,25 +206,32 @@ class DialoguePanel(QFrame):
         origin = self.owner.timeline.viewport().mapTo(root, QPoint()).x()
         return max(0, origin - self.mapTo(root, QPoint()).x())
 
-    def spans(self):
+    def spans(self, left=None, right=None):
         timeline = self.owner.timeline
         origin = self.label_width()
-        for row, segment in enumerate(self.owner.segments):
+        count = min(timeline.count(), len(self.owner.segments))
+        first = 0 if left is None else bisect_left(range(count), left-origin,
+            key=lambda i: timeline.visualItemRect(timeline.item(i)).right())
+        for row in range(first, count):
+            segment = self.owner.segments[row]
             item = timeline.item(row)
             if item is not None:
                 rect = timeline.visualItemRect(item)
+                if right is not None and origin + rect.left() > right:
+                    break
                 yield segment, origin + rect.left(), rect.width()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         label_width = self.label_width()
+        spans = list(self.spans(max(label_width, event.rect().left()), event.rect().right()))
         for index, title, color in ((0, 'Dialogue', '#c1a4f2'), (1, 'Subtitles', '#7ad8c7')):
             y, height = self.lane_y(index), self.lane_height(index)
             painter.fillRect(0, y, self.width(), height - 1, QColor('#19262d'))
             painter.save()
             painter.setClipRect(label_width, y, max(0, self.width()-label_width), height)
-            for segment, x, width in self.spans():
+            for segment, x, width in spans:
                 text = segment.subtitle if index else dialogue(segment.prompt)
                 if not text or x + width <= label_width or x >= self.width():
                     continue
@@ -179,14 +241,19 @@ class DialoguePanel(QFrame):
                 painter.setBrush(fill)
                 painter.setPen(QColor(color))
                 painter.drawRoundedRect(rect, 5, 5)
-                label = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(0, int(rect.width()-12)))
-                painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignVCenter, label)
+                duration = segment.duration
+                label = painter.fontMetrics().elidedText(text,
+                    Qt.TextElideMode.ElideRight, max(0, int(rect.width()-12)))
+                painter.drawText(rect.adjusted(6, 0, -6, -12), Qt.AlignmentFlag.AlignVCenter, label)
+                start = round(self.owner.ruler.time_at(x - self.label_width() + self.owner.ruler._origin())*24)
+                paint_frame_positions(painter, rect, start, start+round(duration*24), text)
+                paint_trim_labels(painter, rect, 0, round(duration*24), round(duration*24))
             painter.restore()
             painter.setPen(QColor(color))
             painter.drawText(QRectF(7, y, label_width-7, height), Qt.AlignmentFlag.AlignVCenter, title)
             paint_track_grip(painter, label_width - 13, y + height)
         ruler = self.owner.ruler
-        x = round(label_width + (ruler.playhead or 0) * self.owner.pixels_per_second - self.owner.timeline.horizontalScrollBar().value())
+        x = self.mapFromGlobal(ruler.mapToGlobal(QPoint(round(ruler.x_at(ruler.playhead or 0)), 0))).x()
         if label_width <= x < self.width():
             painter.setPen(QColor('#f2c96b'))
             painter.drawLine(x, 0, x, self.height())
@@ -215,7 +282,7 @@ class DialoguePanel(QFrame):
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);form.addRow(buttons)
         if dialog.exec()==QDialog.DialogCode.Accepted:
             original=segment.prompt;start=re.search(r'(?:Spoken Dialog(?:ue)?|Dialogue|Speaker[^:]*):',original,re.I)
-            offset=start.end() if start else 0;match=dialogue_span(original)
+            match=dialogue_span(original);offset=0 if match and match.re.pattern.startswith('<d') else start.end() if start else 0
             words=text.toPlainText().strip()
             if subtitle:
                 segment.subtitle = words
@@ -255,20 +322,63 @@ class StudioController(QObject):
         owner.audio_panel.transport.position_changed.connect(self.update_editing_time)
         self.preview.transport_position_changed.connect(self.update_preview_time)
         self.preview.fullscreen_seek_requested.connect(self.seek_fullscreen)
-        self.preview.sampling_changed.connect(self.set_sampling)
         shortcut = QShortcut(QKeySequence('Space'), root)
         shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(self.preview.play.click)
         bar.addStretch()
+        self.align_button=QToolButton()
+        self.align_button.setIcon(icon('rewrite-timeline','toolbar'))
+        self.align_button.setAccessibleName('Align matching clip frames')
+        self.align_button.setToolTip('Align selected neighboring clips using matching tail and leading frames · tolerates compression differences')
+        from .timeline_alignment import start_alignment
+        self.align_button.clicked.connect(lambda: start_alignment(self))
+        bar.addWidget(self.align_button)
         owner.studio_snap=QToolButton();owner.studio_snap.setObjectName('studioSnap');owner.studio_snap.setIcon(icon('snap'));owner.studio_snap.setCheckable(True)
         owner.studio_snap.setAccessibleName('Timeline snapping')
         owner.studio_snap.setChecked(owner.settings.value('timeline_snap',True,bool));owner.studio_snap.toggled.connect(self.set_snap);self.set_snap(owner.studio_snap.isChecked());bar.addWidget(owner.studio_snap)
+        units = QComboBox()
+        units.setAccessibleName('Timeline display units')
+        units.addItem('Seconds', 'seconds')
+        units.addItem('Frames', 'frames')
+        units.setCurrentIndex(max(0, units.findData(owner.settings.value('timeline_units', 'seconds'))))
+        def change_units():
+            owner.settings.setValue('timeline_units', units.currentData())
+            owner.ruler.update()
+            owner.extension_brackets.update()
+            for blend in owner._extension_boxes.values():
+                blend.update_duration_label()
+            owner.shot_sequence_panel.shots.canvas.update()
+            owner.audio_panel.canvas.update()
+        units.currentIndexChanged.connect(change_units)
+        bar.addWidget(units)
+        owner.timeline_units = units
+        menu = QMenu(owner.studio_snap)
+        from PySide6.QtWidgets import QSpinBox, QCheckBox
+        settings = QWidget()
+        form = QFormLayout(settings)
+        interval = QSpinBox()
+        interval.setRange(1, 2400)
+        interval.setSuffix(' frames')
+        interval.setValue(owner.settings.value('timeline_snap_frames', 1, int))
+        interval.setAccessibleName('Snapping interval in frames')
+        interval.valueChanged.connect(lambda value: owner.settings.setValue('timeline_snap_frames', value))
+        form.addRow('Snap interval', interval)
+        for label, key in [('Clip edges', 'timeline_snap_edges'), ('Playhead', 'timeline_snap_playhead')]:
+            box = QCheckBox(label)
+            box.setChecked(owner.settings.value(key, False, bool))
+            box.toggled.connect(lambda value, key=key: owner.settings.setValue(key, value))
+            form.addRow(box)
+        action = QWidgetAction(menu)
+        action.setDefaultWidget(settings)
+        menu.addAction(action)
+        owner.studio_snap.setMenu(menu)
+        owner.studio_snap.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         owner.ruler.snapper=lambda value:snap(owner,value)
         # Move the existing, tested zoom and fit controls into the transport row.
         ruler_row.removeWidget(owner.timeline_navigation);bar.addWidget(owner.timeline_navigation);owner.timeline_navigation.show()
         owner.timeline_navigation.setFixedWidth(220)
         timeline_layout.removeItem(ruler_row);outer.insertWidget(0,self.transport);outer.insertLayout(1,ruler_row)
-        owner.ruler_spacer.setFixedWidth(20);ruler_row.setSpacing(0);ruler_row.addSpacing(56)
+        owner.ruler_spacer.setFixedWidth(20);ruler_row.setSpacing(0)
         owner.main_track_label.show();track_row.setContentsMargins(0,1,0,1)
         header=QFrame();header.setObjectName('studioTrackHeader');header_row=QHBoxLayout(header);header_row.setContentsMargins(12,7,12,7)
         title=QLabel('▦  TRACK V1: VISUAL & PROMPTS');title.setObjectName('studioTrackTitle');header_row.addWidget(title);header_row.addStretch();self.range=QLabel('0.00s – 0.00s');self.range.setObjectName('studioTrackRange');header_row.addWidget(self.range)
@@ -306,11 +416,14 @@ class StudioController(QObject):
         owner.keyframes_audio_warning = warning
         warning.hide()
         # One bottom scrollbar owns horizontal navigation for all lanes.
-        owner.timeline_cache_coverage=CacheCoverage(root);outer.addWidget(owner.timeline_cache_coverage)
+        owner.project_preview_panel.timeline_owner=owner
+        owner.timeline_cache_coverage=CacheCoverage(owner,root);outer.addWidget(owner.timeline_cache_coverage)
         owner.timeline_bottom_scroll=QScrollBar(Qt.Orientation.Horizontal,root);outer.addWidget(owner.timeline_bottom_scroll)
         self.sync_scrollbar=lambda: self._sync_scrollbar()
         for scroll_bar in (owner.timeline.horizontalScrollBar(),owner.shot_sequence_panel.shots.horizontalScrollBar()):
+            scroll_bar.rangeChanged.connect(lambda *_: owner.timeline_cache_coverage.update())
             scroll_bar.rangeChanged.connect(lambda *args:self._sync_scrollbar())
+            scroll_bar.valueChanged.connect(lambda _: owner.timeline_cache_coverage.update())
             scroll_bar.valueChanged.connect(lambda value:self._sync_scrollbar())
         def scroll(value):
             bar=owner.shot_sequence_panel.shots.horizontalScrollBar() if owner.workspace_engine=='shot_sequence' else owner.timeline.horizontalScrollBar()
@@ -378,7 +491,7 @@ class StudioController(QObject):
         self.playhead.setStyleSheet('background:#f2c96b;border:0')
         self.playhead.hide()
         owner.timeline.horizontalScrollBar().valueChanged.connect(lambda _: self.update_playhead())
-        owner.audio_panel.transport.position_changed.connect(lambda _: self.update_playhead())
+        owner.audio_panel.transport.position_changed.connect(lambda _: self.update_playhead(clock_tick=True))
         from .timeline_sections import TimelineSections
         owner.timeline_sections=TimelineSections(owner,outer,workspace,stack,stack_layout)
         self.transport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -430,11 +543,13 @@ class StudioController(QObject):
         shots.navigation.setFixedHeight(size)
         shots.navigation.layout().setSpacing(round(4 * scale))
         for button in (*self.frame_buttons, self.preview.play, self.preview.stop, self.add, self.tools,
-                       self.audio_options, self.shot_options,
+                       self.audio_options, self.shot_options, self.align_button,
                        self.owner.studio_snap, self.owner.timeline_fit_button, *shots.navigation_buttons):
             button.setAttribute(Qt.WidgetAttribute.WA_LayoutUsesWidgetRect)
             button.setFixedSize(size, size)
             button.setIconSize(QSize(round(17 * scale), round(17 * scale)))
+        self.owner.studio_snap.setFixedWidth(round(42*scale))
+        self.owner.studio_snap.setStyleSheet('QToolButton#studioSnap{padding:0 13px 0 2px;} QToolButton#studioSnap::menu-button{width:12px;}')
         self.owner.keyframes_audio_warning.layout().setContentsMargins(round(7 * scale), 1, round(7 * scale), 1)
         dismiss = self.owner.keyframes_audio_warning.findChild(QPushButton)
         dismiss.setFixedSize(size, size)
@@ -562,6 +677,34 @@ class StudioController(QObject):
         updated_scale = timeline.scale if sequence else o.pixels_per_second
         bar.setValue(round(time * updated_scale - x))
 
+    def capture_timeline_view(self):
+        owner=self.owner
+        if owner.workspace_engine=='shot_sequence':
+            timeline=owner.shot_sequence_panel.shots
+            return dict(scale=timeline.scale,left=timeline.horizontalScrollBar().value()/max(.001,timeline.scale))
+        viewport=owner.timeline.viewport()
+        x=owner.ruler.mapFromGlobal(viewport.mapToGlobal(QPoint())).x()
+        return dict(scale=owner.pixels_per_second,left=owner.ruler.time_at(x))
+
+    def restore_timeline_view(self,state):
+        owner=self.owner;scale=float(state['scale'])
+        # Freeze the visible zoom during a mode change; the user can request
+        # Auto fit again explicitly after choosing the new representation.
+        if owner.workspace_engine=='shot_sequence':
+            timeline=owner.shot_sequence_panel.shots
+            timeline._fit=False;timeline.scale=scale;timeline.resize_canvas()
+            timeline.horizontalScrollBar().setValue(round(state['left']*scale))
+        else:
+            owner.timeline_fit_mode=False;owner.pixels_per_second=scale
+            previous=owner.timeline_scale.blockSignals(True)
+            owner.timeline_scale.setMaximum(max(owner.timeline_scale.maximum(),math.ceil(scale)))
+            owner.timeline_scale.setValue(round(scale));owner.timeline_scale.blockSignals(previous)
+            owner.ruler.set_scale(scale);owner.update_timeline_layout(geometry_only=True)
+            timeline=owner.timeline
+            x=timeline.viewport().mapFromGlobal(owner.ruler.mapToGlobal(QPoint(round(owner.ruler.x_at(state['left'])),0))).x()
+            timeline.horizontalScrollBar().setValue(timeline.horizontalScrollBar().value()+x)
+        owner.sync_audio_timeline()
+
     def fit_toolbar(self):
         compact = self.transport.width() < round(550 * self.scale)
         owner = self.owner
@@ -575,19 +718,14 @@ class StudioController(QObject):
         for button, action in owner.shot_sequence_panel.zoom_menu_actions:
             button.setVisible(not narrow)
             action.setVisible(narrow)
-        owner.studio_snap.setToolTip('Timeline snapping · ' + ('On' if owner.studio_snap.isChecked() else 'Off'))
+        owner.studio_snap.setToolTip('Timeline snapping · ' + ('On' if owner.studio_snap.isChecked() else 'Off') + ' · arrow opens snap settings')
         owner.timeline_scale.setVisible(not compact)
         for label in owner.timeline_navigation.findChildren(QLabel):
             label.setVisible(not compact)
         owner.timeline_navigation.setFixedWidth(round((28 if compact else 178) * self.scale))
-        self.set_sampling(self.preview._rendering)
-
-    def set_sampling(self, sampling):
-        if sampling:
-            self.set_time(self.owner.audio_panel.transport.position)
 
     def in_editing_preview(self):
-        return self.preview._rendering or getattr(self.owner, '_editing_preview', False) or self.owner.shot_sequence_panel.owns_preview
+        return getattr(self.owner, '_editing_preview', False) or self.owner.shot_sequence_panel.owns_preview
 
     def update_editing_time(self, position):
         if self.in_editing_preview():
@@ -597,6 +735,13 @@ class StudioController(QObject):
             self.update_fullscreen_sequence(position)
 
     def update_preview_time(self, position, duration):
+        if self.preview._rendering:return
+        if getattr(self.owner, '_queue_preview', False) or getattr(self.owner,'_clip_preview',False):
+            self.set_time(position)
+            self.preview.update_embedded_position(position, duration)
+            if self.preview.fullscreen_window.isVisible():
+                self.preview.fullscreen_window.update_position(position, duration)
+            return
         if not self.in_editing_preview():
             span = self.owner.completed_preview_timeline_span()
             if span is not None:
@@ -649,7 +794,9 @@ class StudioController(QObject):
     def seek_transport(self, position):
         owner = self.owner
         if self.preview._rendering:
-            owner.audio_panel.seek(position)
+            owner.activate_editing_preview();owner.audio_panel.seek(position);return
+        if getattr(owner, '_queue_preview', False) or getattr(owner,'_clip_preview',False):
+            owner.timeline_preview.seek_player(position)
             return
         span = owner.completed_preview_timeline_span()
         if span is not None and not self.in_editing_preview():
@@ -683,6 +830,7 @@ class StudioController(QObject):
         bottom.blockSignals(True)
         bottom.setRange(bar.minimum(),bar.maximum());bottom.setPageStep(bar.pageStep());bottom.setValue(bar.value())
         bottom.blockSignals(False)
+        bottom.setVisible(bar.maximum()>bar.minimum())
 
     def set_snap(self, enabled):
         self.owner.settings.setValue('timeline_snap', enabled)
@@ -696,17 +844,32 @@ class StudioController(QObject):
         value=(max(candidates) if previous else min(candidates)) if candidates else (0 if previous else boundaries[-1])
         owner.audio_panel.seek(round(value*1000))
 
-    def update_playhead(self):
+    def update_playhead(self, *, clock_tick=False):
         o = self.owner
         if not hasattr(self, 'playhead'):
             return
-        x = round((o.ruler.playhead or 0) * o.pixels_per_second - o.timeline.horizontalScrollBar().value())
-        self.playhead.setVisible(o.ruler.playhead is not None and 0 <= x < o.timeline.viewport().width())
-        self.playhead.setGeometry(x, 0, 1, o.timeline.viewport().height())
-        self.playhead.raise_()
-        self.dialogue.update()
+        point = o.ruler.mapToGlobal(QPoint(round(o.ruler.x_at(o.ruler.playhead or 0)), 0))
+        viewport = o.timeline.viewport()
+        x = viewport.mapFromGlobal(point).x()
+        visible = o.ruler.playhead is not None and 0 <= x < viewport.width()
+        self.playhead.setGeometry(x, 0, 1, viewport.height())
+        self.playhead.setVisible(visible)
+        if not clock_tick:
+            self.playhead.raise_()
+        lanes = [self.dialogue]
         if hasattr(o, 'timeline_sections'):
-            o.timeline_sections.empty_lane_space.update()
+            lanes.append(o.timeline_sections.empty_lane_space)
+        for lane in lanes:
+            if not lane.isVisible():
+                continue
+            position = lane.mapFromGlobal(point).x()
+            previous = getattr(lane, '_painted_head_x', None)
+            lane._painted_head_x = position
+            if not clock_tick or previous is None:
+                lane.update()
+            elif previous != position:
+                lane.update(previous-1, 0, 3, lane.height())
+                lane.update(position-1, 0, 3, lane.height())
 
     def populate_add_menu(self):
         o = self.owner
@@ -731,7 +894,7 @@ class StudioController(QObject):
                 menu.addAction('Add video extension', o.add_video_extension)
             menu.addAction('Add dialogue cue…', lambda: self.dialogue.add_cue())
             menu.addAction('Add subtitle cue…', lambda: self.dialogue.add_cue(True))
-        if self.supports_conditioning_audio():
+        if not o.prompt_only_workspace:
             menu.addAction('Add audio…', o.audio_panel.choose)
 
     def populate_tools_menu(self):
@@ -772,7 +935,8 @@ class StudioController(QObject):
         self.owner.ruler.setVisible(not sequence)
         self.owner.ruler_spacer.setVisible(not sequence)
         self.owner.timeline_navigation.setVisible(not sequence)
-        self.owner.studio_snap.setVisible(not sequence)
+        self.owner.studio_snap.setVisible(not self.owner.prompt_only_workspace)
+        self.align_button.setVisible(not self.owner.prompt_only_workspace)
         self.tools.setVisible(not sequence)
         self.audio_options.setVisible(self.supports_conditioning_audio())
         self.shot_options.setVisible(sequence)
@@ -823,44 +987,65 @@ def paint_audio(canvas, event):
     for lane in range(lanes):
         p.fillRect(QRectF(visible,canvas.lane_y(lane),right-visible,canvas.lane_height(lane)),QColor('#19262d' if lane%2==0 else '#142027'))
     paint_timeline_grid(p, QRectF(visible + left, canvas.TOP, right - visible - left,
-                                  canvas.height() - canvas.TOP), left, scale)
+                                  canvas.height() - canvas.TOP), canvas.x_at(0), scale)
 
-    solo=any(getattr(c,'solo',False) for c in panel.clips)
+    solo=panel.solo_active
     p.save()
     p.setClipRect(QRectF(visible + left, 0, max(0, right - visible - left), canvas.height()))
-    for clip in panel.clips:
+    for clip in panel.display_clips:
         if getattr(panel,'studio_filter',None) is not None and clip.lane%3!=panel.studio_filter:continue
         rect=canvas.clip_rect(clip)
         if not rect.intersects(QRectF(event.rect())) or rect.right()<visible or rect.left()>right:continue
-        color=QColor(colors[clip.lane%3]);muted=clip.muted or (solo and not clip.solo) or not panel.enabled.isChecked()
+        color=QColor(colors[clip.lane%3]);muted=clip.muted or (solo and not clip.solo) or (not panel.enabled.isChecked() and not hasattr(clip,'_source_shot_id'))
         if muted:color=QColor('#64748b')
         fill=QColor(color);fill.setAlpha(24)
         p.setPen(QPen(color,2 if clip.id==panel.selected else 1.5));p.setBrush(fill);p.drawRoundedRect(rect.adjusted(1,1,-1,-1),5,5)
         p.save()
-        p.setClipRect(rect.adjusted(6, 2, -6, -2))
+        p.setClipRect(rect.adjusted(6, 2, -6, -2),Qt.ClipOperation.IntersectClip)
         show_name = rect.width() >= 68
         if show_name:
             label = p.fontMetrics().elidedText(clip.name, Qt.TextElideMode.ElideRight, int(rect.width()) - 16)
             p.setPen(color.lighter(145))
-            p.drawText(QRectF(rect.x()+8, rect.y()+1, rect.width()-16, rect.height()/2+1),
+            p.drawText(QRectF(rect.x()+8, rect.y()+13, rect.width()-16, 16),
                        Qt.AlignmentFlag.AlignVCenter, label)
-        middle = round(rect.y() + rect.height() * (.76 if show_name else .5))
+        middle = round(rect.center().y())
         p.setPen(QPen(QColor(color.red(),color.green(),color.blue(),110),1));p.drawLine(round(rect.left()),middle,round(rect.right()),middle)
         p.setPen(QPen(color,1.5));normalizer=max(.001,max(clip.peaks,default=1))
         first = int(rect.left()) + 12
         start = first + 4 * max(0, (max(visible, event.rect().left()) - first) // 4)
         end = min(int(rect.right()) - 8, right, event.rect().right() + 2)
-        for x in range(start, end, 4):
-            local=(x-rect.left())/scale;index=int((clip.trim_start/24+local)/clip.source_duration*len(clip.peaks))
+        pixels = range(start, end, 4)
+        ruler = canvas.project_ruler()
+        if ruler is not None:
+            origin = canvas.ruler_origin(ruler)
+            sample_times = ruler.times_at(x-origin for x in pixels)
+        else:
+            sample_times = ((x-left)/scale for x in pixels)
+        for x, seconds in zip(pixels, sample_times):
+            local = max(0., seconds - clip.start_frame/24)
+            index = int((clip.trim_start/24 + local)/clip.source_duration * len(clip.peaks))
             peak=clip.peaks[min(len(clip.peaks)-1,max(0,index))] if clip.peaks else 0
             height=max(1,min(1,peak/normalizer)*(rect.height()*(.21 if show_name else .39)));p.drawLine(QRectF(x,middle-height,0,height*2).topLeft(),QRectF(x,middle-height,0,height*2).bottomLeft())
-        p.restore();p.setPen(Qt.PenStyle.NoPen);p.setBrush(color)
+        p.restore()
+        if hasattr(clip,'_source_shot_id'):
+            from .shot_timeline import paint_blend_count
+            for frames,incoming in ((clip._overlap_frames,True),(clip._out_overlap_frames,False)):
+                if not frames:continue
+                x=canvas.x_at((clip.start_frame if incoming else clip.end_frame-frames)/24)
+                stop=canvas.x_at((clip.start_frame+frames if incoming else clip.end_frame)/24)
+                fade=QRectF(x,rect.top(),stop-x,rect.height())
+                p.fillRect(fade,QColor(234,185,101,40));p.setPen(QPen(QColor('#e7b46c'),1))
+                p.drawLine(fade.bottomLeft() if incoming else fade.topLeft(),fade.topRight() if incoming else fade.bottomRight())
+                paint_blend_count(p,fade,frames)
+        paint_frame_positions(p, rect, clip.start_frame, clip.end_frame, clip.name)
+        paint_trim_labels(p, rect, clip.trim_start, clip.trim_start+clip.duration_frames, clip.source_frames)
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(color)
         p.drawRoundedRect(QRectF(rect.left(),rect.top(),6,rect.height()),3,3);p.drawRoundedRect(QRectF(rect.right()-6,rect.top(),6,rect.height()),3,3)
 
-    position=left+panel.transport.position/1000*scale
+    position=canvas.x_at(canvas.playhead_seconds())
     p.setPen(QPen(QColor('#f2c96b'),1));p.drawLine(QRectF(position,0,0,canvas.height()).topLeft(),QRectF(position,0,0,canvas.height()).bottomLeft())
 
-    if not panel.clips:
+    if not panel.display_clips:
         p.setPen(QColor('#78859d'));p.drawText(QRectF(left+12,canvas.TOP,canvas.width()-left-25,80),Qt.AlignmentFlag.AlignVCenter,'Add dialogue, ambience / SFX, or music to display decoded waveforms.')
 
     p.restore()
@@ -871,7 +1056,7 @@ def paint_audio(canvas, event):
         p.drawText(QRectF(visible+5,y,left-5,height),Qt.AlignmentFlag.AlignVCenter,f'A{lane+1}')
         for area,label,key in zip(canvas.header_buttons(lane),('M','S'),('muted','solo')):
             area.translate(visible, 0)
-            active=any(getattr(c,key,False) for c in panel.clips if c.lane==lane)
+            active=any(getattr(c,key,False) for c in panel.display_clips if c.lane==lane)
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor('#155e59' if active else '#2b303c'));p.drawRoundedRect(area,3,3)
             p.setPen(QColor('#a5dcd6' if active else '#94a3b8'));p.drawText(area,Qt.AlignmentFlag.AlignCenter,label)
         paint_track_grip(p, visible + left - 13, y + height)

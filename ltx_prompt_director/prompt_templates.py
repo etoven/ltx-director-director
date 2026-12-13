@@ -14,16 +14,16 @@ WORKSPACE_OPERATION = ContextVar("workspace_operation", default='generate')
 MARKDOWN_GUIDANCE = (
     "Write prompt values as Markdown. Separate distinct passages with blank lines. Use concise "
     "headings, emphasis or lists where they clarify the content. Preserve model-specific tags, "
-    "shot labels, timecodes and dialogue verbatim. On refinement retain the author's Markdown "
+    "reference identifiers and dialogue verbatim. On refinement retain the author's Markdown "
     "outside the requested edits. Keep JSON transport intact and omit enclosing code fences."
 )
 
 MINIMAX_FIRST_SHOT = "[Shot 1]"
 MINIMAX_SHOT_TIMING = (
-    "\n\nOFFICIAL H3 SHOT TIMING: The first shot has no timestamp. "
-    "Later shots use [Shot N] At MM:SS.mmm, with strictly increasing cut times "
-    "inside the video duration. Frame anchors are separate from cuts: a last "
-    "frame is reached at its endpoint, not treated as a shot beginning there. "
+    "\n\nH3 TIMING: Return segment durations and ordered production prose. "
+    "The output template supplies shot labels and leading timeline timecodes; "
+    "do not add them to prompt text. Frame anchors are separate from cuts: "
+    "a last frame is reached at its endpoint, not treated as a shot beginning there. "
     "Do not create a cut for every timeline planning beat."
 )
 
@@ -152,3 +152,14 @@ def changed_direction_request(current, previous=None):
             'unrelated edits and omissions. Do not paste the instructions verbatim into Summary. '
             'An empty updated input removes that source of guidance without erasing unrelated authored prose.\n'
             + '\n\n'.join(key.upper() + ':\n' + (value or '(cleared)') for key, value in changed.items()))
+
+
+TEMPLATE_OWNERSHIP = (
+    "\n\nTEMPLATE-OWNED LABELS (applies to every Generate and Refine operation): "
+    "The application templates supply shot headings and timeline timecode prefixes. "
+    "Return production prose only in prompt/section content fields. Do not generate or copy "
+    "[Shot N], Shot N headings, or leading At MM:SS.mmm labels from earlier drafts. "
+    "Keep JSON IDs, durations and timing metadata intact; preserve action timing instructions, "
+    "<Picture N>/<Video N> references, dialogue, lyrics and literal on-screen text. "
+    "This content formatting rule takes precedence over older examples in workspace instructions."
+)

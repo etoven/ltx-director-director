@@ -82,7 +82,7 @@ def detect_workflow(segments: list[Segment], references: list | None = None) -> 
 def reference_image_for_provider(encoded: str) -> str:
     """Keep originals in the project; cap only the image sent for analysis."""
     with Image.open(io.BytesIO(base64.b64decode(encoded.split(",", 1)[1]))) as image:
-        if max(image.size) <= 1024:
+        if max(image.size) <= 1024 and encoded.startswith(('data:image/png;', 'data:image/jpeg;', 'data:image/webp;')):
             return encoded
         image = image.convert("RGB")
         image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)

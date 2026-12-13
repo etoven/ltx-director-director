@@ -97,7 +97,8 @@ class EffectDialog(QDialog):
         if not tools:
             self.status.setText('Configure an image source in Settings first.'); return
         from .artwork_tools import render_artwork
-        self.cancel_generation.clear()
+        import threading
+        self.cancel_generation = threading.Event()
         self.job_serial += 1
         serial = self.job_serial
         self.generate.setEnabled(False)
@@ -128,6 +129,7 @@ class EffectDialog(QDialog):
             + self.name.text() + '. ' + self.prompt.toPlainText()}], tools[0]), ready, failed, title='Effect thumbnail · '+self.name.text(),
             source='local' if tools[0].provider=='local' else 'cloud',model=tools[0].model,project_id='',
             progress=progress, cancel=self.cancel_generation,cancelled=lambda:failed('Thumbnail render cancelled.'))
+        self._thumbnail_render_job.recipe['refresh'] = self.generate_thumbnail
 
     def done(self, result):
         self.cancel_generation.set()

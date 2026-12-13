@@ -63,10 +63,10 @@ def outgoing_spec(owner, group, segments, variant=None):
         return dict(path=clip['path'], duration=float(clip.get('duration') or owner.render_group_duration(following)),
                     trim_start=int(clip.get('trim_start') or 0), **join_fields)
 
-    if not keyframes or not following_segments:
+    if variant not in ('ref2va', 'fl2va') or not following_segments:
         return None
     opening = following_segments[0]
-    if opening.kind != 'video' and not (opening.kind == 'image' and opening.role == 'start'):
+    if opening.kind != 'video' and not (keyframes and opening.kind == 'image' and opening.role == 'start'):
         return None
     archive = getattr(opening, '_archive_source', None)
     if not archive and not (opening.media_path and Path(opening.media_path).is_file()):
@@ -80,7 +80,7 @@ def outgoing_spec(owner, group, segments, variant=None):
 
 
 def available_join_reference_counts(owner, following):
-    """Count references for this join from sources currently attached to its groups."""
+    """Show the planned split for text joins and available anchors for media joins."""
     groups = list(owner.render_groups().items())
     index = next(i for i, (group, _) in enumerate(groups) if group == following)
     setting = owner.extension_transition(following)
@@ -128,6 +128,11 @@ def available_join_reference_counts(owner, following):
     clip = stored_group_clip(owner.render_group_options, previous)
     if clip and accepts_incoming_tail(destination_segments):
         incoming = count_video('incoming', destination_mode, clip_length(clip, owner.render_group_duration(previous)))
+    if source_segments[-1].kind == 'text' and destination_segments[0].kind == 'text':
+        if not spec:
+            outgoing = count_video('outgoing', source_mode, owner.render_group_duration(following))
+        if not clip:
+            incoming = count_video('incoming', destination_mode, owner.render_group_duration(previous))
     return outgoing, incoming
 
 
@@ -163,9 +168,8 @@ def outgoing_reference(spec, target_duration, variant=None):
         budget = conditioning_edge_frames(spec['overlap'], 'outgoing', fields['blend_side'])
         window_frames = min(round(spec['overlap'] * FPS), math.floor(limit * FPS + 1e-4))
         frames = min(budget, window_frames)
-        # The outgoing target slice is at the end of the join, so sample the
-        # corresponding part of the following clip's opening window.
-        source_start += (window_frames - frames) / FPS
+        # The outgoing tail joins the following clip's first real frames.
+        # Keep its source In trim, without advancing by the other half-window.
     else:
         frames = blend_frames(spec['overlap'], limit)
     if not frames:

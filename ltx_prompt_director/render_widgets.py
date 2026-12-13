@@ -2,17 +2,44 @@
 from math import cos, sin, pi
 from pathlib import Path
 import sys
+import time
+import base64
+from html import escape
+from functools import lru_cache
 from PySide6.QtCore import Qt, QRect, QRectF, QSize, QTimer, QProcess, QMimeData, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPen, QPainter, QDrag, QDesktopServices
+from PySide6.QtGui import QColor, QFont, QIcon, QPen, QPainter, QPixmap, QDrag, QDesktopServices
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QPushButton, QSizePolicy, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget, QMessageBox, QMenu)
+    QPushButton, QSizePolicy, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget, QMessageBox, QMenu, QInputDialog, QLineEdit, QSlider, QStyleOptionSlider)
 from .render_queue import ACTIVE_STATES, RenderJob
 from .local_widgets import progress_text
+from .render_stages import display_stage, ROWS, FRAMES, FRAME_MS
 from .file_dialogs import choose_document_save
 
 
 def render_icon(name):
     return QIcon(str(Path(__file__).parent/'assets'/('render-'+name+'.svg')))
+
+
+@lru_cache(maxsize=16)
+def metric_image(name):
+    cast = ('sequence', 'step', 'layer', 'percent', 'remaining', 'total')
+    art = ('shot', 'group', 'fl2va', 'ref2va', 'model', 'image', 'video', 'audio')
+    sheet, names, cols, rows = ('cast-metrics.png', cast, 6, 1) if name in cast else ('render-metrics.png', art, 4, 2)
+    pix = QPixmap(str(Path(__file__).parent / 'assets' / sheet))
+    index = names.index(name)
+    w, h = pix.width() // cols, pix.height() // rows
+    return pix.copy((index % cols)*w, (index // cols)*h, w, h)
+
+
+@lru_cache(maxsize=1)
+def stage_sheet():
+    return QPixmap(str(Path(__file__).parent / 'assets' / 'render-stages.png'))
+
+
+def clock_text(seconds):
+    minutes, seconds = divmod(max(0, round(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f'{hours}:{minutes:02}:{seconds:02}' if hours else f'{minutes}:{seconds:02}'
 
 
 def paint_render_overlay(painter,image,job,position,phase,font,scale):
@@ -43,7 +70,7 @@ def paint_render_overlay(painter,image,job,position,phase,font,scale):
 class JobFileList(QListWidget):
     file_action = Signal(object, str)
     delete_requested = Signal(str)
-    reorder_requested = Signal(str, object)
+    reorder_requested = Signal(str, object, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -60,6 +87,9 @@ class JobFileList(QListWidget):
         if item:
             job=item.data(Qt.ItemDataRole.UserRole)
             tooltip=job.title+'\n'+job.state+'\n'+job.model_label
+            if job.group_badge:
+                tooltip = (f'<img src="{job.group_badge}" width="120" height="72"><br>'
+                           + escape(tooltip).replace('\n','<br>'))
             if QueueJobDelegate.delete_button(self.visualItemRect(item), self.ui_scale).contains(event.position().toPoint()):
                 tooltip = 'Delete job and cancel dependent work'
             for area,label in QueueJobDelegate.file_buttons(self.visualItemRect(item), self.ui_scale):
@@ -73,18 +103,15 @@ class JobFileList(QListWidget):
         if not job:
             return
         mime = QMimeData()
-        if job.state == 'Waiting':
-            mime.setData('application/x-director-render-job', job.id.encode())
-            drag = QDrag(self)
-            drag.setMimeData(mime)
-            drag.exec(Qt.DropAction.MoveAction)
-            return
-        if not job.output_path or not Path(job.output_path).is_file():
-            return
-        mime.setUrls([QUrl.fromLocalFile(job.output_path)])
+        mime.setData('application/x-director-render-job', job.id.encode())
+        actions = Qt.DropAction.MoveAction
+        if job.output_path and Path(job.output_path).is_file():
+            mime.setUrls([QUrl.fromLocalFile(job.output_path)])
+            actions |= Qt.DropAction.CopyAction
         drag = QDrag(self)
         drag.setMimeData(mime)
-        drag.exec(Qt.DropAction.CopyAction)
+        default = Qt.DropAction.CopyAction if mime.hasUrls() else Qt.DropAction.MoveAction
+        drag.exec(actions, default)
 
     def dragEnterEvent(self, event):
         if event.source() is self and event.mimeData().hasFormat('application/x-director-render-job'):
@@ -93,16 +120,36 @@ class JobFileList(QListWidget):
         else:
             event.ignore()
 
-    def drop_target(self,position):
-        target=self.itemAt(position)
-        if target and position.y()>self.visualItemRect(target).center().y():
-            row=self.row(target)+1;job=target.data(Qt.ItemDataRole.UserRole)
-            if job.kind=='Group':
-                while row<self.count() and self.item(row).data(Qt.ItemDataRole.UserRole).group_id==job.group_id:row+=1
-            target=self.item(row)
-        before=target.data(Qt.ItemDataRole.UserRole).id if target else None
-        y=self.visualItemRect(target).top() if target else self.visualItemRect(self.item(self.count()-1)).bottom()+2 if self.count() else 2
-        return before,y
+    def drop_target(self, position, ident):
+        item = self.itemAt(position)
+        if item is None:
+            visible = [self.item(i) for i in range(self.count()) if not self.item(i).isHidden()]
+            item = next((entry for entry in visible if self.visualItemRect(entry).top() >= position.y()), None)
+            if item is None:
+                return None, '', self.visualItemRect(visible[-1]).bottom()+2 if visible else 2
+        job = item.data(Qt.ItemDataRole.UserRole)
+        rect = self.visualItemRect(item)
+        row = self.row(item)
+        after = position.y() > rect.center().y()
+        batch = any(entry.group_id == ident for entry in self.queue.jobs)
+        group = job.group_id
+        if job.kind == 'Group' or (batch and group):
+            # A header's middle accepts a single tile, including while collapsed.
+            # Its top and bottom edges move a tile or an entire batch alongside it.
+            join = job.kind == 'Group' and not batch and rect.top()+5 <= position.y() <= rect.bottom()-5
+            if join or after:
+                while row+1 < self.count() and self.item(row+1).data(Qt.ItemDataRole.UserRole).group_id == group:
+                    row += 1
+                row += 1
+            else:
+                while row and self.item(row-1).data(Qt.ItemDataRole.UserRole).group_id == group:
+                    row -= 1
+            group = group if join else ''
+        elif after:
+            row += 1
+        before = self.item(row)
+        y = self.visualItemRect(before).top() if before else rect.bottom()+2
+        return before.data(Qt.ItemDataRole.UserRole).id if before else None, group, y
 
     def clear_drop(self):
         self.drop_y=None;self.drop_before=None;self.drop_valid=False;self.viewport().update()
@@ -112,8 +159,8 @@ class JobFileList(QListWidget):
         if not event.isAccepted():self.clear_drop();return
         super().dragMoveEvent(event)
         ident=bytes(event.mimeData().data('application/x-director-render-job')).decode()
-        self.drop_before,self.drop_y=self.drop_target(event.position().toPoint())
-        self.drop_valid=self.validate_drop(ident,self.drop_before) if self.validate_drop else True
+        self.drop_before,group,self.drop_y=self.drop_target(event.position().toPoint(),ident)
+        self.drop_valid=self.validate_drop(ident,self.drop_before,group) if self.validate_drop else True
         self.viewport().update()
         if self.drop_valid:event.setDropAction(Qt.DropAction.MoveAction);event.accept()
         else:event.ignore()
@@ -132,20 +179,85 @@ class JobFileList(QListWidget):
     def dropEvent(self,event):
         if event.source() is not self or not event.mimeData().hasFormat('application/x-director-render-job'):
             self.clear_drop();event.ignore();return
-        before,_=self.drop_target(event.position().toPoint())
         ident=bytes(event.mimeData().data('application/x-director-render-job')).decode()
-        self.reorder_requested.emit(ident,before)
+        before,group,_=self.drop_target(event.position().toPoint(),ident)
+        self.reorder_requested.emit(ident,before,group)
         self.clear_drop();event.setDropAction(Qt.DropAction.MoveAction);event.accept()
 
 
 class QueueJobDelegate(QStyledItemDelegate):
     """Paint only inside the list viewport; no oversized row widgets by the scrollbar."""
+    def metric_rows(self, job, fm, width):
+        values = [('group', job.display_group),
+                  ('model', job.model)]
+        if job.mode in ('fl2va', 'ref2va'):
+            values.append((job.mode, job.mode.upper()))
+        values.append((job.kind.lower() if job.kind.lower() in ('image','video','audio') else 'model', job.kind))
+        counters = []
+        if job.state in ('Rendering', 'Cancelling'):
+            from .cast_preview import cast_job_status
+            status = cast_job_status(job, self.parent().queue.jobs)
+            now = time.monotonic()
+            elapsed = max(0, now-job.started_at) if job.started_at is not None else 0
+            eta = job.eta_seconds
+            if eta is not None and job.eta_updated_at is not None:
+                eta -= now-job.eta_updated_at
+            counters = [('sequence', status['sequence']), ('step', status['step'])]
+            values.extend([('layer', job.network_layer), ('percent', status['percent']),
+                           ('remaining', clock_text(eta) if eta is not None else '—'),
+                           ('total', clock_text(elapsed) + ' elapsed')])
+            if status['total'] is not None:
+                values.append(('total', clock_text(status['total']) + ' total'))
+        elif job.elapsed_seconds is not None:
+            values.append(('total', clock_text(job.elapsed_seconds)))
+        rows = [[]]
+        used = 0
+        for icon, value in values:
+            if value is None or value == '':
+                continue
+            label = fm.elidedText(str(value), Qt.TextElideMode.ElideRight, max(1,width-25))
+            if icon == 'group' and job.group_badge:
+                label, size = '', 30
+            else:
+                size = 24 + fm.horizontalAdvance(label)
+            if rows[-1] and used + size > width:
+                rows.append([])
+                used = 0
+            rows[-1].append((icon, label, used))
+            used += size + 6
+        if counters:
+            row = []
+            offset = 0
+            for icon, value in counters:
+                label = fm.elidedText(str(value), Qt.TextElideMode.ElideRight, max(1, width // 2 - 26))
+                row.append((icon, label, offset))
+                offset += 30 + fm.horizontalAdvance(label)
+            rows.append(row)
+        # Reserve the second metrics line at every dock width. The counter pair
+        # stays together on the bottom line when model details wrap.
+        if len(rows) == 1:
+            rows.append([])
+        stage_label = display_stage(job)[1]
+        second = rows[1]
+        start = 0
+        if second:
+            last_icon, last_label, last_x = second[-1]
+            start = last_x + (36 if last_icon == 'group' and job.group_badge else fm.horizontalAdvance(last_label) + 30)
+            if width - start < 22 + fm.horizontalAdvance(stage_label):
+                rows.insert(1, [])
+                second, start = rows[1], 0
+        label = fm.elidedText(stage_label, Qt.TextElideMode.ElideRight, max(1, width-start-22))
+        second.append(('stage', label, start))
+        return rows
+
     def sizeHint(self,option,index):
         job=index.data(Qt.ItemDataRole.UserRole)
         scale=self.parent().ui_scale
         extra=30 if job and job.state in ACTIVE_STATES and job.kind!='Group' else 0
         group = job and job.kind=='Group'
-        height = option.fontMetrics.height()+20 if group else option.fontMetrics.height()*3+26+extra
+        width = self.parent().viewport().width() - (15 if job and job.group_id else 1) - 11 - round(43*scale)
+        rows = len(self.metric_rows(job, option.fontMetrics, width)) if job and not group else 1
+        height = option.fontMetrics.height()+20 if group else (option.fontMetrics.height()+4)*(2+rows)+20+extra
         return QSize(160, max(height, round((32 if group else 82)*scale)))
 
     def paint(self,painter,option,index):
@@ -154,15 +266,21 @@ class QueueJobDelegate(QStyledItemDelegate):
         scale=self.parent().ui_scale
         painter.save();painter.setClipRect(option.rect);painter.setRenderHint(painter.RenderHint.Antialiasing)
         card=option.rect.adjusted(15 if job.group_id and job.kind!='Group' else 1,2,-1,-2)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        colors = index.data(Qt.ItemDataRole.UserRole + 2) or []
+        if job.kind != 'Group':
+            color = QColor(colors[0]) if colors else QColor()
+            fill = color.darker(240) if color.isValid() else QColor('#213f4b' if selected else '#1d2b36')
+            border = QColor('#67b5c7') if selected else color if color.isValid() else QColor('#354858')
+            painter.setPen(border)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(card, 4, 4)
         if job.kind=='Group':
-            painter.setPen(QColor('#abd8dc'))
+            painter.setPen(QColor('#e2ebf1' if colors else '#abd8dc'))
             painter.drawText(card.adjusted(5,0,-34,0), Qt.AlignmentFlag.AlignVCenter,
                              option.fontMetrics.elidedText(job.title, Qt.TextElideMode.ElideRight, max(0,card.width()-39)))
             self.paint_delete(painter, option.rect, scale)
             painter.restore();return
-        selected=bool(option.state & QStyle.StateFlag.State_Selected)
-        painter.setPen(QColor('#67b5c7' if selected else '#354858'));painter.setBrush(QColor('#213f4b' if selected else '#1d2b36'))
-        painter.drawRoundedRect(card,4,4)
         font=QFont(option.font);painter.setFont(font);fm=painter.fontMetrics();line=fm.height()+4
         text=card.adjusted(10,7,-round(43*scale),-7)
         # Both source text and icon are laid out against viewport-bounded card,
@@ -177,9 +295,36 @@ class QueueJobDelegate(QStyledItemDelegate):
         render_icon('waiting' if job.state=='Waiting' else 'rendering').paint(painter,QRect(state_rect.x(),state_rect.y()+2,16,16))
         painter.setPen(QColor('#e5b866' if job.state=='Waiting' else '#77d4e5'))
         label=state_rect.adjusted(23,0,0,0);painter.drawText(label,Qt.AlignmentFlag.AlignVCenter,fm.elidedText(status,Qt.TextElideMode.ElideRight,max(0,label.width())))
-        for offset,value,color in ((1,job.title,'#e2ebf1'),(2,job.model_label+' · '+job.kind,'#aabac7')):
-            painter.setPen(QColor(color));area=QRect(text.x(),text.y()+offset*line,text.width(),line)
-            painter.drawText(area,Qt.AlignmentFlag.AlignVCenter,fm.elidedText(value,Qt.TextElideMode.ElideRight,max(0,area.width())))
+        painter.setPen(QColor('#e2ebf1'))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawPixmap(QRect(text.x(),text.y()+line+(line-18)//2,18,18),metric_image('shot'))
+        title = QRect(text.x()+22,text.y()+line,max(1,text.width()-22),line)
+        group = job.display_group
+        title_text = f'Group {group} · {job.title}' if group is not None else job.title
+        painter.drawText(title,Qt.AlignmentFlag.AlignVCenter,
+                         fm.elidedText(title_text,Qt.TextElideMode.ElideRight,title.width()))
+        rows = self.metric_rows(job, fm, text.width())
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setPen(QColor('#c3d5e1'))
+        for r, metrics in enumerate(rows, 2):
+            y = text.y()+r*line
+            if metrics and metrics[0][0] == 'sequence':
+                y += 30
+            for icon, label, offset in metrics:
+                x = text.x()+offset
+                if icon == 'stage':
+                    sheet = stage_sheet()
+                    frame = int(time.monotonic()*1000/FRAME_MS) % FRAMES if job.state in ACTIVE_STATES else 0
+                    cell = sheet.width() // FRAMES
+                    source = QRect(frame*cell, ROWS.index(display_stage(job)[0])*cell, cell, cell)
+                    painter.drawPixmap(QRect(x,y+(line-18)//2,18,18), sheet, source)
+                    painter.drawText(QRect(x+22,y,max(1,text.right()-x-21),line),Qt.AlignmentFlag.AlignVCenter,label)
+                    continue
+                if icon == 'group' and job.group_badge:
+                    painter.drawPixmap(QRect(x,y+(line-18)//2,30,18),job._group_pixmap)
+                    continue
+                painter.drawPixmap(QRect(x,y+(line-18)//2,18,18),metric_image(icon))
+                painter.drawText(QRect(x+22,y,max(1,text.right()-x-21),line),Qt.AlignmentFlag.AlignVCenter,label)
         if job.state in ACTIVE_STATES:
             # Match Video Preview's pill using this paint device. Grabbing a
             # child widget here reenters QWidget painting and can crash Qt's
@@ -188,7 +333,8 @@ class QueueJobDelegate(QStyledItemDelegate):
             painter.setFont(pill_font);pill_metrics=painter.fontMetrics()
             label=pill_metrics.elidedText(progress_text(job.progress_event),Qt.TextElideMode.ElideRight,max(1,text.width()-20))
             width=min(max(1,text.width()),pill_metrics.horizontalAdvance(label)+20)
-            pill=QRect(text.right()-width+1,text.y()+3*line+2,width,pill_metrics.height()+10)
+            pill_row = 1 + len(rows) if rows[-1] and rows[-1][0][0] == 'sequence' else 2 + len(rows)
+            pill=QRect(text.right()-width+1,text.y()+pill_row*line+2,width,pill_metrics.height()+10)
             painter.setPen(QPen(QColor('#497f8a'),1));painter.setBrush(QColor(12,28,40,230))
             painter.drawRoundedRect(QRectF(pill).adjusted(.5,.5,-.5,-.5),10,10)
             painter.setPen(QColor('#d5f9f0'))
@@ -232,21 +378,114 @@ class QueueJobDelegate(QStyledItemDelegate):
         return super().editorEvent(event,model,option,index)
 
 
+from .canvas_selector import ValueBarSlider
+
+
+class RenderQualitySlider(ValueBarSlider):
+    """Compact common step range, with explicitly named quality landmarks."""
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setRange(4, 30)
+        self.setFixedHeight(28)
+        self.setStyleSheet("""
+            QSlider {background:transparent; border:0; padding:0; margin:0;}
+            QSlider::groove:horizontal {height:14px; margin:0 28px 12px 6px;
+                border-radius:3px; background:qlineargradient(x1:0,y1:0,x2:1,y2:0,
+                stop:0 #438bad,stop:0.35 #48c0af,stop:0.62 #8dbd63,
+                stop:0.82 #d2af64,stop:1 #bf84d9);}
+            QSlider::sub-page:horizontal, QSlider::add-page:horizontal {background:transparent; border:0;}
+            QSlider::handle:horizontal {width:12px; margin:-4px 0;
+                border-radius:6px; background:#e0eef4; border:1px solid #507889;}
+        """)
+        self.setAccessibleName('Video render quality in sampling steps')
+        self.setToolTip('Sampling steps for new or refreshed video jobs. '
+                        '8: Turbo LoRA; 20: Good; 25: High; 30: Cinematic. '
+                        'Turbo requires an enabled compatible LoRA. Set advanced step counts in Settings.')
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter=QPainter(self)
+        option=QStyleOptionSlider();self.initStyleOption(option)
+        handle=self.style().subControlRect(QStyle.ComplexControl.CC_Slider,option,
+                                          QStyle.SubControl.SC_SliderHandle,self)
+        font=painter.font();font.setPointSizeF(max(7,font.pointSizeF()-2));painter.setFont(font)
+        painter.setPen(QColor('#b9c8cf'))
+        metrics=painter.fontMetrics()
+        for value,label in ((8,'Turbo LoRA'),(20,'Good'),(25,'High'),(30,'Cinematic')):
+            option.sliderPosition=value;option.sliderValue=value
+            marker=self.style().subControlRect(QStyle.ComplexControl.CC_Slider,option,
+                                              QStyle.SubControl.SC_SliderHandle,self)
+            x=marker.center().x()
+            painter.drawLine(round(x),self.height()-14,round(x),self.height()-11)
+            width=metrics.horizontalAdvance(label)
+            painter.drawText(round(max(0,min(self.width()-width,x-width/2))),self.height()-2,label)
+        painter.end()
+
+
+class RenderQualityControl(QWidget):
+    sampling_steps_changed=Signal(int)
+
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.setSpacing(0)
+        self.quality_slider=RenderQualitySlider(self);self.quality_slider.setFixedWidth(300)
+        layout.addWidget(self.quality_slider)
+        self.steps_label=self.quality_slider.value_label
+        self.steps_label.setAccessibleName('Current video sampling steps')
+        self.setFixedSize(300,28)
+        self.quality_slider.valueChanged.connect(self._sampling_steps_changed)
+        self.set_sampling_steps(20)
+
+    def set_sampling_steps(self, steps):
+        steps=max(4,min(100,int(steps)))
+        blocked=self.quality_slider.blockSignals(True)
+        self.quality_slider.setMaximum(max(30,steps))
+        self.quality_slider.setValue(steps)
+        self.quality_slider.blockSignals(blocked)
+        self.steps_label.setText(f'{steps} steps')
+
+    def _sampling_steps_changed(self, steps):
+        self.steps_label.setText(f'{steps} steps')
+        self.sampling_steps_changed.emit(steps)
+
+
 class RenderQueuePanel(QWidget):
-    project_requested=Signal(str)
+    project_requested=Signal(str,object)
     export_requested=Signal(object)
+    backup_requested=Signal(str,str)
+    refresh_requested=Signal(object,bool)
+    render_next_requested=Signal(object)
     def __init__(self,queue,parent=None):
-        super().__init__(parent);self.queue=queue;self.setObjectName('renderQueuePanel')
+        super().__init__(parent);self.queue=queue;self.owner=parent;self.setObjectName('renderQueuePanel')
         self.setMinimumWidth(0);self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         layout=QVBoxLayout(self);layout.setContentsMargins(10,10,10,10);layout.setSpacing(8)
         row=QHBoxLayout();row.addWidget(QLabel('RENDER QUEUE'));row.addStretch()
+        self.fold = QPushButton('Collapse all')
+        self.fold.clicked.connect(self.toggle_all_groups)
+        row.addWidget(self.fold)
         self.sweep=QPushButton('Sweep')
         self.sweep.setToolTip('Clear completed, cancelled and failed jobs')
         self.sweep.clicked.connect(queue.sweep);row.addWidget(self.sweep)
         self.pause=QPushButton('Pause queue');self.pause.setCheckable(True);self.pause.toggled.connect(queue.set_paused);row.addWidget(self.pause);layout.addLayout(row)
+        self.job_name = QLineEdit()
+        self.job_name.setPlaceholderText('Job name (optional)')
+        self.job_name.setAccessibleName('Job name for new renders')
+        layout.addWidget(self.job_name)
         self.summary=QLabel();self.summary.setWordWrap(True);layout.addWidget(self.summary)
         self.collapsed_groups=set()
         self.list=JobFileList();self.list.setObjectName('renderQueueJobs');self.list.setSpacing(4)
+        self.list.queue = queue
+        self.list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.stage_timer = QTimer(self)
+        self.stage_timer.setInterval(FRAME_MS)
+        self.stage_timer.timeout.connect(self.list.viewport().update)
+        self.clock = QTimer(self)
+        self.clock.setInterval(1000)
+        self._badge_states = {}
+        self._badge_busy = False
+        self.clock.timeout.connect(self.update_group_badges)
+        self.clock.timeout.connect(self.list.viewport().update)
+        self.clock.start()
         self.list.setItemDelegate(QueueJobDelegate(self.list));self.list.setMinimumWidth(0)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
@@ -254,10 +493,10 @@ class RenderQueuePanel(QWidget):
         self.list.file_action.connect(self.file_action)
         self.list.delete_requested.connect(queue.delete_job)
         self.list.reorder_requested.connect(self.reorder_jobs)
-        self.list.validate_drop=lambda ident,before:queue.move_job(ident,before,dry_run=True)
+        self.list.validate_drop=lambda ident,before,group:queue.move_job(ident,before,destination_group=group,dry_run=True)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self.context_menu)
-        self.list.itemClicked.connect(self.toggle_group)
+        self.list.itemClicked.connect(self.activate_tile)
         self.list.currentItemChanged.connect(lambda *_:self.update_details());layout.addWidget(self.list,1)
         details=QFrame();details.setObjectName('renderJobDetails');body=QVBoxLayout(details);body.setContentsMargins(9,8,9,8);body.setSpacing(5)
         body.addWidget(QLabel('SELECTED RENDER'))
@@ -269,21 +508,135 @@ class RenderQueuePanel(QWidget):
         self.cleanup.clicked.connect(self.cleanup_selected)
         layout.addWidget(self.cleanup)
         self.file_status=QLabel();self.file_status.setWordWrap(True);layout.addWidget(self.file_status)
-        note=QLabel('Jobs render in order. Pausing holds waiting jobs; the active render continues.');note.setWordWrap(True);note.setMinimumWidth(0);layout.addWidget(note)
+        note=QLabel('Local, Cloud and each network host render independently. Pause holds waiting jobs while active renders continue.');note.setWordWrap(True);note.setMinimumWidth(0);layout.addWidget(note)
         self.setStyleSheet('''#renderQueuePanel{background:#292929} #renderQueueJobs{background:#202020;border:1px solid #444;border-radius:4px;padding:5px} #renderJobDetails{background:#303030;border:1px solid #484848;border-radius:4px} #renderJobDetails QLabel{background:transparent;border:0}''')
+        self.reload_status_tags()
         queue.changed.connect(self.refresh);self.refresh()
+
+    def update_group_badges(self):
+        from .group_badge import updated_badges
+        owner = self.owner or self.window()
+        if self._badge_busy or not hasattr(owner, 'start_disk_job'):
+            return
+        jobs = {j.id:j for j in self.queue.jobs if j.display_group is not None and not j.packing_inputs
+                and j.portable.get('input_bundle')}
+        entries = []
+        for ident in self._badge_states.keys() - jobs.keys():
+            del self._badge_states[ident]
+        for ident, job in jobs.items():
+            state, stamp = self._badge_states.get(ident, (None, None))
+            if state != job.state or job.state in ('Rendering', 'Cancelling'):
+                entries.append((ident,job.display_group,stamp))
+        if not entries:
+            return
+        states = {ident:jobs[ident].state for ident,_,_ in entries}
+        self._badge_busy = True
+        def done(changes):
+            self._badge_busy = False
+            live = {j.id:j for j in self.queue.jobs}
+            for ident, number, stamp in entries:
+                if ident in live:
+                    self._badge_states[ident] = (states[ident], stamp)
+            for ident, stamp, data in changes:
+                job = live.get(ident)
+                if job is None:
+                    continue
+                self._badge_states[ident] = (states[ident],stamp)
+                if data:
+                    pixmap = QPixmap()
+                    if pixmap.loadFromData(data):
+                        job._group_pixmap = pixmap
+                        job.group_badge = 'data:image/png;base64,' + base64.b64encode(data).decode('ascii')
+            if changes:
+                self.list.doItemsLayout()
+                self.list.viewport().update()
+        owner.start_disk_job(updated_badges,(entries,),done,
+                             lambda _:setattr(self, '_badge_busy', False),activity=False)
+
+    def reload_status_tags(self):
+        definitions = getattr(self.owner, 'project_status_tags', lambda: [])()
+        self.status_colors = {tag['name'].casefold(): tag['color'] for tag in definitions}
+
+    def set_job_status(self, job, name):
+        if job.project_id and job.render_group is not None:
+            self.owner.set_timeline_group_status(job.project_id, job.render_group, name)
+        else:
+            job.status_tag = name
+            self.queue.changed.emit()
 
     def context_menu(self,point):
         item=self.list.itemAt(point)
         if item is None:return
         job=item.data(Qt.ItemDataRole.UserRole)
         menu=QMenu(self.list)
+        if job.kind=='Image':
+            action=menu.addAction('Edit Image…')
+            action.setToolTip('Reopen this generated image in Flux to change the prompt, mask, crop and output settings.')
+            spec=job.portable or {}
+            source=spec.get('segment',{}).get('media_path') or spec.get('record',{}).get('sourceImage','')
+            action.setEnabled(bool(job.output_path and Path(job.output_path).is_file()) or bool(source))
+            def edit_image():
+                from .image_upscale_ui import edit_job
+                edit_job(self.owner,job)
+            action.triggered.connect(edit_image)
+            menu.addSeparator()
+        members = [entry for entry in self.queue.jobs if entry.group_id == job.id] if job.kind == 'Group' else [job]
+        target = next((entry for entry in members if entry.state == 'Waiting'),
+                      next((entry for entry in members if entry.state not in ACTIVE_STATES and entry.recipe), None))
+        immediate = menu.addAction('Render Now')
+        immediate.setEnabled(target is not None)
+        immediate.triggered.connect(lambda: self.queue.render_now(target))
+        menu.addAction('Render Next', lambda: self.render_next_requested.emit(job))
         action=menu.addAction('Render Again')
         action.setEnabled(any(candidate.recipe for candidate in self.queue.jobs if candidate.id==job.id or candidate.group_id==job.id))
         action.triggered.connect(lambda:self.queue.render_again(job.id))
+        cancelled = [entry for entry in members if entry.state == 'Cancelled' and entry.recipe]
+        requeue = menu.addAction('Re-cue')
+        requeue.setEnabled(bool(cancelled))
+        def requeue_cancelled():
+            for entry in cancelled:
+                self.queue.requeue(entry)
+        requeue.triggered.connect(requeue_cancelled)
+        menu.addSeparator()
+        if job.state == 'Complete' and job.kind == 'Video' and job.render_group is not None:
+            for label, render_now in (('Refresh', False), ('Refresh and Render Now', True)):
+                action = menu.addAction(label)
+                action.setEnabled(not job.packing_inputs)
+                action.triggered.connect(lambda checked=False, now=render_now: self.refresh_requested.emit(job, now))
+        elif (job.state == 'Waiting' and job.kind != 'Group') or self.queue.can_refresh_active_video(job):
+            refresh = menu.addAction('Refresh job from current edits')
+            refresh.setEnabled(not job.packing_inputs)
+            refresh.triggered.connect(lambda: self.refresh_requested.emit(job, False))
+        menu.addSeparator()
+        if job.group_id:
+            collapsed = job.group_id in self.collapsed_groups
+            menu.addAction('Expand group' if collapsed else 'Collapse group', lambda: self.toggle_group(job.group_id))
+        cast = getattr(self.owner, 'cast_preview', None)
+        if cast is not None:
+            menu.addAction('Open in Browser', cast.open_in_browser)
+        if job.kind != 'Group':
+            from .panel_design import add_status_menu
+            definitions = getattr(self.owner, 'project_status_tags', lambda: [])()
+            add_status_menu(menu, 'Status', definitions, job.status_tag,
+                            lambda name: self.set_job_status(job, name))
+        def rename():
+            name, accepted = QInputDialog.getText(self, 'Rename job', 'Job name', text=job.group_title if job.kind == 'Group' else job.title)
+            if accepted and name.strip():
+                for member in members:
+                    if job.kind == 'Group':
+                        member.group_title = name.strip()
+                    else:
+                        member.title = name.strip()
+                self.queue.changed.emit()
+        menu.addAction('Rename job…', rename)
+        from .video_job_bundle import job_directory
+        backups = (job_directory(member.id) / 'inputs/project.ltxd' for member in members
+                   if member.portable.get('input_bundle') and not member.packing_inputs)
+        backup = next((path for path in backups if path.is_file()), None)
+        load = menu.addAction('Load backup project')
+        load.setEnabled(backup is not None)
+        load.triggered.connect(lambda: self.backup_requested.emit(str(backup), job.title.lstrip('▾▸ ')))
         if job.portable.get('input_bundle'):
-            from .video_job_bundle import job_directory
-
             folder = job_directory(job.id)
             open_folder = menu.addAction('Open Job Folder')
             open_folder.setEnabled(not job.packing_inputs and (folder / 'inputs').is_dir())
@@ -292,6 +645,22 @@ class RenderQueuePanel(QWidget):
 
     def selected_job(self):
         item=self.list.currentItem();return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def update_stage_animation(self):
+        animate = self.isVisible() and any(job.state in ACTIVE_STATES and
+            job.group_id not in self.collapsed_groups for job in self.queue.jobs)
+        if animate and not self.stage_timer.isActive():
+            self.stage_timer.start()
+        elif not animate:
+            self.stage_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.update_stage_animation()
+
+    def hideEvent(self, event):
+        self.stage_timer.stop()
+        super().hideEvent(event)
 
     def refresh(self):
         selected=self.selected_job();key=selected.id if selected else None
@@ -312,6 +681,8 @@ class RenderQueuePanel(QWidget):
                                  job.project_id,job.source,'','Group',id=job.group_id,group_id=job.group_id,state=state)
                 entries.append(header)
             entries.append(job)
+        self.fold.setEnabled(bool(seen))
+        self.fold.setText('Expand all' if seen and seen <= self.collapsed_groups else 'Collapse all')
         existing_ids = [self.list.item(row).data(Qt.ItemDataRole.UserRole).id for row in range(self.list.count())]
         rebuild = existing_ids != [job.id for job in entries]
         if rebuild:
@@ -319,11 +690,16 @@ class RenderQueuePanel(QWidget):
         for row, job in enumerate(entries):
             item = QListWidgetItem() if rebuild else self.list.item(row)
             item.setData(Qt.ItemDataRole.UserRole,job)
+            if job.project_id and job.render_group is not None and hasattr(self.owner, 'timeline_group_status'):
+                job.status_tag = self.owner.timeline_group_status(job.project_id, job.render_group, job.status_tag)
+            color = self.status_colors.get(job.status_tag.casefold())
+            item.setData(Qt.ItemDataRole.UserRole + 2, [color] if color else [])
             if rebuild:
                 self.list.addItem(item)
             item.setHidden(job.kind != 'Group' and job.group_id in self.collapsed_groups)
             item.setData(Qt.ItemDataRole.UserRole+1,self.queue.position(job))
-            item.setToolTip(job.title+'\n'+job.state+' · '+job.source.title()+'\n'+job.model_label+'\n'+job.error+
+            group = f'\nGroup {job.display_group}' if job.display_group is not None else ''
+            item.setToolTip(job.title+group+'\n'+job.state+' · '+job.source.title()+'\n'+job.model_label+'\n'+job.error+
                             ('\nDrag this tile to copy the output file.' if job.output_path else ''))
             if rebuild and job.id==key:self.list.setCurrentItem(item)
         if rebuild and key is None and self.list.count():self.list.setCurrentRow(0)
@@ -336,6 +712,7 @@ class RenderQueuePanel(QWidget):
         else:
             self.list.verticalScrollBar().setValue(scroll)
         self.list.blockSignals(False);self.list.viewport().update()
+        self.update_stage_animation()
         self.summary.setText(f"{sum(j.state in ('Rendering','Cancelling') for j in self.queue.jobs)} rendering · {sum(j.state=='Waiting' for j in self.queue.jobs)} waiting")
         remaining=len(self.queue.remaining_video_jobs)
         if remaining:
@@ -348,11 +725,11 @@ class RenderQueuePanel(QWidget):
         self.pause.setText('Resume queue' if self.queue.paused else 'Pause queue');self.update_details()
         self.sweep.setEnabled(any(job.state not in ACTIVE_STATES for job in self.queue.jobs))
 
-    def reorder_jobs(self, job_id, before_id):
-        if self.queue.move_job(job_id, before_id):
+    def reorder_jobs(self, job_id, before_id, group):
+        if self.queue.move_job(job_id, before_id, destination_group=group):
             self.file_status.setText('')
         else:
-            self.file_status.setText('Keep waiting jobs after their dependencies and each generation together.')
+            self.file_status.setText('Drop into a group from the same project and keep jobs after their required inputs.')
 
     def update_details(self):
         job=self.selected_job();self.cancel.setEnabled(bool(job and (job.state in ACTIVE_STATES if job.kind!='Group' else any(j.group_id==job.group_id and j.state in ACTIVE_STATES for j in self.queue.jobs))))
@@ -370,13 +747,28 @@ class RenderQueuePanel(QWidget):
                     if child.group_id==job.group_id:self.queue.cancel_job(child.id)
             else:self.queue.cancel_job(job.id)
 
-    def toggle_group(self,item):
+    def activate_tile(self,item):
         job=item.data(Qt.ItemDataRole.UserRole)
-        if job.project_id:self.project_requested.emit(job.project_id)
-        if job.kind!='Group':return
-        if job.group_id in self.collapsed_groups:self.collapsed_groups.remove(job.group_id)
-        else:self.collapsed_groups.add(job.group_id)
-        self.refresh()
+        if job.project_id:
+            self.project_requested.emit(job.project_id, job.render_group)
+        if job.kind != 'Group':
+            return
+        self.toggle_group(job.group_id)
+
+    def toggle_all_groups(self):
+        groups = {job.group_id for job in self.queue.jobs if job.group_id}
+        if groups <= self.collapsed_groups:
+            self.collapsed_groups.difference_update(groups)
+        else:
+            self.collapsed_groups.update(groups)
+        self.queue.changed.emit()
+
+    def toggle_group(self, group):
+        if group in self.collapsed_groups:
+            self.collapsed_groups.remove(group)
+        else:
+            self.collapsed_groups.add(group)
+        self.queue.changed.emit()
 
     def can_cleanup(self,job):
         if not job or not job.group_id:return False

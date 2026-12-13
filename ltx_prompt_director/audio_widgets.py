@@ -27,7 +27,7 @@ class AudioModelsPanel(QWidget):
         super().__init__(parent); self.owner = owner; self.fields = {}; self.busy = False
         outer = QVBoxLayout(self)
         note = QLabel('Set up each audio engine independently, or point to an existing Python environment and model files. Downloads run in the background.')
-        note.setWordWrap(True); outer.addWidget(note)
+        note.setWordWrap(True); outer.addWidget(note);self.note=note
         self.tabs = QTabWidget(); outer.addWidget(self.tabs)
         values = load_audio_settings(owner.settings)
         for kind, name in NAMES.items():
@@ -181,7 +181,12 @@ class AudioGenerationPanel(QWidget):
         from .audio_generation import validate_audio
         request = self.request()
         try:
-            validate_audio(request['audio_config'], self.kind)
+            network = getattr(self.owner, 'network_render', None)
+            if network and network.target:
+                if self.kind not in network.target.get('profile', {}).get('audio_models', []):
+                    raise ValueError('Set up ' + NAMES[self.kind] + ' on ' + network.target['name'] + '.')
+            else:
+                validate_audio(request['audio_config'], self.kind)
         except ValueError as error:
             self.status.setText(str(error)); return
         credentials = self.owner.ai_credentials() if self.refine.isChecked() else None
@@ -189,11 +194,12 @@ class AudioGenerationPanel(QWidget):
             return
         self.serial += 1; serial = self.serial
         project = self.owner.current_project_id; revision = self.owner.workspace_revision
-        self.cancel_event = threading.Event(); self.generate.setEnabled(False); self.cancel.setEnabled(True)
+        attempt = self.cancel_event = threading.Event()
+        self.cancel.setEnabled(True)
         self.status.setText('Queued…')
         def reset():
             from shiboken6 import isValid
-            if not isValid(self):
+            if not isValid(self) or self.cancel_event is not attempt:
                 return False
             self.generate.setEnabled(True); self.cancel.setEnabled(False)
             return True
@@ -213,6 +219,7 @@ class AudioGenerationPanel(QWidget):
             title=NAMES[self.kind], source='local', model=NAMES[self.kind], kind='Audio', cancel=self.cancel_event,
             progress=lambda event: show_status(self, event.get('message') or event.get('stage') or 'Generating…') if serial == self.serial else None,
             cancelled=lambda: failed('Audio generation cancelled.'))
+        self.job.recipe['refresh'] = self.start
 
     def cancel_generation(self):
         self.cancel_event.set()

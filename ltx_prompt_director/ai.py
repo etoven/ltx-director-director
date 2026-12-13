@@ -12,6 +12,7 @@ from .prompt_templates import CONTENT_FIDELITY, FRAME_MOTION_GUIDANCE, WORKSPACE
 from pathlib import Path
 
 import requests
+from . import gemini_transport
 
 from .media import data_url, video_storyboard_data_urls, trimmed_analysis_video
 from .project_archive import materialize_source
@@ -969,6 +970,8 @@ def _provider_raw_impl(images: list[dict], provider: str, model: str, key: str, 
     if provider == "local":
         from .group_prompt_context import augment
         images,rules=augment(images,rules,provider,_mixed_reference_input)
+        from .prompt_templates import TEMPLATE_OWNERSHIP
+        rules += TEMPLATE_OWNERSHIP
         from .local_generation import generate_text
         return _checked_response(generate_text(images, rules, key, response_schemas.current(), timeout))
     if provider == "openai":
@@ -1007,8 +1010,8 @@ def _structured_raw(images, provider, model, key, rules, timeout, *, schema):
         contract['required'] = list(contract['properties'])
         rules += ('\n\nOUTPUT TEMPLATE VARIABLES: The explicit JSON schema below replaces the free-form prompt '
                   'field. Fill the named document fields in variables, subject descriptions in subjects, '
-                  'and each complete section body in segments[].prompt. Follow the official shot notation when the layout '
-                  'does not supply it. Do not add a cut for each planning beat. '
+                  'and each complete section body in segments[].prompt. Do not add template-owned shot labels even when the layout '
+                  'does not supply them. Do not add a cut for each planning beat. '
                   'For named fields, return only the value. Omit labels such as "overall_soundscape:" and '
                   '"non_diegetic_music:" even when present in the input. Preserve the requested timeline edits. '
                   'The application renders the shot numbers and times in the '
@@ -1029,8 +1032,8 @@ def _structured_raw(images, provider, model, key, rules, timeout, *, schema):
     if context is not None and schema == response_schemas.PROMPT:
         contract = template_contract(context)
         rules += ('\n\nOUTPUT LAYOUT CONTRACT: Return only the JSON template variables in the supplied schema. '
-                  'Return production prose in segments[].prompt. If the layout supplies shot markers, omit duplicate prefixes; '
-                  'otherwise include the official shot notation: first shot untimed, later cuts at MM:SS.mmm. '
+                  'Return production prose in segments[].prompt. Omit shot headings and leading timecode prefixes; '
+                  'the application template supplies those labels. '
                   'Continuous planning beats do not require cuts. Keep every segment and subject ID in order. '
                   'Fill each named document field in variables with only its value. Omit prefixes such as '
                   '"overall_soundscape:" and "non_diegetic_music:" even if they occur in the input. '
@@ -1060,6 +1063,8 @@ def _checked_response(raw: str) -> str:
 def _gemini_raw(images: list[dict], key: str, model: str, rules: str, timeout: int) -> str:
     from .group_prompt_context import augment
     images,rules=augment(images,rules,'gemini',_mixed_reference_input)
+    from .prompt_templates import TEMPLATE_OWNERSHIP
+    rules += TEMPLATE_OWNERSHIP
     parts: list[dict] = [{"text": rules}]
     for index, item in enumerate(images, 1):
         label = (
@@ -1101,7 +1106,7 @@ def _gemini_raw(images: list[dict], key: str, model: str, rules: str, timeout: i
             parts.append({"text": f"AUDIO-FREE VISUAL CONTEXT FOR THIS SEGMENT:\n{item['image_prompt']}"})
     if streaming_enabled():
         return _checked_response(_gemini_stream(parts, key, model, timeout))
-    response = requests.post(
+    response = gemini_transport.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"x-goog-api-key": key, "content-type": "application/json"},
         json={"contents": [{"role": "user", "parts": parts}], "generationConfig": response_schemas.gemini_config()},
@@ -1123,9 +1128,10 @@ def _gemini_stream(parts: list[dict], key: str, model: str, timeout: int) -> str
     chunks: list[str] = []
     # A non-thinking model may reject includeThoughts; retry transparently.
     for pass_number in range(2):
-        with requests.post(url, headers={"x-goog-api-key": key, "content-type": "application/json"},
+        with gemini_transport.post(url, headers={"x-goog-api-key": key, "content-type": "application/json"},
                            json=payload, timeout=timeout, stream=True) as response:
-            if getattr(response, "status_code", 200) == 400 and pass_number == 0:
+            if (getattr(response, "status_code", 200) == 400 and pass_number == 0
+                    and any(term in response.text.lower() for term in ('thinking', 'includethoughts', 'include_thoughts'))):
                 payload = base
                 send_stream("status", "This model does not expose thinking summaries; streaming generated text.")
                 continue
@@ -1224,6 +1230,8 @@ def _openai_raw(images: list[dict], key: str, rules: str, timeout: int, *,
                 model: str = "gpt-5.4-mini", chatgpt: bool = False) -> str:
     from .group_prompt_context import augment
     images,rules=augment(images,rules,'chatgpt' if chatgpt else 'openai',_mixed_reference_input)
+    from .prompt_templates import TEMPLATE_OWNERSHIP
+    rules += TEMPLATE_OWNERSHIP
     content: list[dict] = [{"type": "input_text", "text": rules}]
     for index, item in enumerate(images, 1):
         label = (
@@ -1446,6 +1454,8 @@ def retryable_connection_error(error: Exception) -> bool:
         return True
     if isinstance(error, requests.HTTPError):
         status = error.response.status_code if error.response is not None else 0
+        if status == 429 and "generativelanguage.googleapis.com" in str(error.response.url):
+            return False  # The shared transport already handled the minute quota.
         return status == 429 or status >= 500
     return isinstance(error, requests.RequestException)
 

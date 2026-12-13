@@ -9,6 +9,7 @@ import sys
 import time
 
 from .local_protocol import emit, progress
+from . import local_vae_stages as vae_stages
 
 
 def _pil_reference(value):
@@ -81,7 +82,7 @@ def prepare_float_checkpoint(path, cache, callback=progress):
     return str(target)
 
 
-def _load_image_pipeline(profile):
+def _load_image_pipeline(profile, *, inpaint=False):
     progress('Starting native image runtime…')
     import torch
     from PIL import Image
@@ -123,6 +124,7 @@ def _load_image_pipeline(profile):
         layer.register_forward_pre_hook(lambda module, inputs, number=index + 1, total=len(encoder.model.layers):
             progress(f'Image prompt encoder · layer {number}/{total}'))
     tokenizer = AutoTokenizer.from_pretrained(str(assets / 'tokenizer'), local_files_only=True)
+    vae_stages.report("image_load")
     vae = AutoencoderKLFlux2.from_config(str(assets / 'vae/config.json'))
     weights = load_file(profile['image_vae'], device='cpu')
     if any(key.startswith('encoder.down.') for key in weights):
@@ -131,7 +133,12 @@ def _load_image_pipeline(profile):
         weights = {**convert_ldm_vae_checkpoint(weights, vae.config), **bn}
     vae.load_state_dict(weights, strict=True); del weights
     vae.to(dtype=dtype)
-    pipe = Flux2KleinPipeline.from_pretrained(str(assets), transformer=transformer,
+    if inpaint:
+        try:from diffusers import Flux2KleinInpaintPipeline
+        except ImportError as error:raise RuntimeError('Prepare the local engine in Settings → Local models to install Flux Klein inpainting support.') from error
+        pipeline_class=Flux2KleinInpaintPipeline
+    else:pipeline_class=Flux2KleinPipeline
+    pipe = pipeline_class.from_pretrained(str(assets), transformer=transformer,
         text_encoder=encoder, tokenizer=tokenizer, vae=vae, torch_dtype=dtype, local_files_only=True,
         is_distilled='base' not in Path(profile['image_model']).name.lower())
     from .local_lora import load_image_loras, generation_prompt
@@ -148,28 +155,33 @@ def _load_image_pipeline(profile):
 
 
 def image_generation(request):
+    if request.get('operation') == 'upscale':
+        from .image_upscale import upscale_request
+        return upscale_request(request)
     import torch
     from PIL import Image
     from .local_generation import validate_profile
     from .local_lora import generation_prompt
     from .local_model_cache import model, job_scope
     profile=request['profile'];validate_profile(profile,'image')
-    with job_scope(model(request,lambda:_load_image_pipeline(profile)),request) as pipe:
+    inpaint=request.get('operation')=='image_edit' and bool(request.get('mask'))
+    with job_scope(model(request,lambda:_load_image_pipeline(profile,inpaint=inpaint)),request) as pipe:
         transformer=pipe.transformer
         width = int(request.get('width', 1024)); height = int(request.get('height', 1024))
         steps = int(request.get('steps', 30)); every = max(1, int(profile.get('preview_every', 5)))
         root = Path(request['job_dir']); started = [None]
         from .local_previews import FluxImagePreview
-        preview = FluxImagePreview(pipe, root, width, height, steps, every, emit)
-        progress(f'Preview: clean image estimate · every {every} steps · reuses sampler prediction')
+        preview = FluxImagePreview(pipe, root, width, height, steps, every, emit, decode_vae=profile.get('image_preview_vae',False))
+        progress(f'Preview: VAE-decoded estimate · every {every} steps' if profile.get('image_preview_vae',False) is True else f'Preview: live latent RGB · no VAE decoding during sampling · every {every} steps')
         def sampling_started(*_):
+            emit("progress", message="Rendering image")
             if started[0] is None:started[0]=time.monotonic()
         transformer.register_forward_pre_hook(sampling_started)
         def callback(pipeline, step, timestep, kwargs):
             done = step + 1
             eta = ((time.monotonic() - started[0]) / done * max(0, steps - done)
                    if started[0] is not None else None)
-            progress('Rendering image', done / steps * 95, eta)
+            progress('Rendering image', done / steps * 95, eta, step=done, sampling_steps=steps)
             preview.finish_step(done)
             return kwargs
         images = []
@@ -178,10 +190,10 @@ def image_generation(request):
             image = _pil_reference(ref)
             if image is not None: images.append(image)
         arguments = dict(prompt=generation_prompt(request['prompt'], profile, 'image'), width=width, height=height, num_inference_steps=steps,
-            guidance_scale=4.0 if 'base' in Path(profile['image_model']).name.lower() else 1.0,
+            guidance_scale=float(request.get('guidance_scale', 4.0 if 'base' in Path(profile['image_model']).name.lower() else 1.0)),
             generator=torch.Generator('cpu').manual_seed(int(request.get('seed', 42))),
             callback_on_step_end=callback, callback_on_step_end_tensor_inputs=['latents'])
-        if images: arguments['image'] = images
+        if images and not inpaint: arguments['image'] = images
         encode = pipe.encode_prompt
         def encode_prompt(*args, **kwargs):
             progress('Encoding image prompt and references…')
@@ -189,7 +201,17 @@ def image_generation(request):
             progress('Prompt encoded; starting image sampling…')
             return result
         pipe.encode_prompt = encode_prompt
-        output = pipe(**arguments).images[0]
+        with vae_stages.codec_stages(pipe.vae, 'image'):
+            if inpaint:
+                from .flux_image_edit import inpaint_arguments
+                arguments.update(inpaint_arguments(pipe,images[0],request['mask'],arguments['generator'],width,height))
+                if len(images)>1:arguments['image_reference']=images[1]
+            if inpaint:
+                from .flux_image_edit import inpaint_noise_region
+                with inpaint_noise_region(pipe,request['mask'],width,height):
+                    output = pipe(**arguments).images[0]
+            else:output = pipe(**arguments).images[0]
+        progress('Saving output…')
         path = root / 'image.png'; output.save(path)
         emit('result', path=str(path), media='image')
 
@@ -328,6 +350,8 @@ def _load_video_pipeline(request):
     from diffsynth.utils.data.audio_video import write_video_audio
     from .local_generation import validate_profile, align_h3_frames, resolve_video_seed
     profile = request['profile']; validate_profile(profile, 'video')
+    from .local_attention import configure as configure_attention
+    configure_attention(profile)
     dtype = torch.bfloat16
     device = profile.get('device', 'cuda')
     # Native disk offload reads safetensors as blocks are needed rather than
@@ -344,9 +368,15 @@ def _load_video_pipeline(request):
     from .local_memory import allowance
     reserve=allowance(request)
     limit=max(0,torch.cuda.mem_get_info()[1]/2**30-reserve) if device=='cuda' else None
+    model_configs=[]
+    for key in ('video_model','video_encoder','video_vae','audio_vae'):
+        options=dict(config)
+        if key in ('video_vae','audio_vae'):
+            codec_dtype=torch.float16 if key=='video_vae' else torch.float32
+            options.update(preparing_dtype=codec_dtype,computation_dtype=codec_dtype)
+        model_configs.append(ModelConfig(path=profile[key],**options))
     pipe = MiniMaxH3Pipeline.from_pretrained(torch_dtype=dtype, device=device,
-        model_configs=[ModelConfig(path=profile[k], **config)
-                       for k in ('video_model', 'video_encoder', 'video_vae', 'audio_vae')],
+        model_configs=model_configs,
         processor_config=ModelConfig(path=profile['video_assets']), vram_limit=limit)
     from .local_lora import load_video_loras, generation_prompt
     load_video_loras(pipe, profile, progress)
@@ -361,19 +391,16 @@ def _load_video_pipeline(request):
 
 
 def _fit_timeline_image(image, size, crop_aspect=None):
-    from PIL import Image
-
-    if crop_aspect:
-        return _center_crop_aspect(image, crop_aspect)
-    return image.resize(size, Image.Resampling.LANCZOS)
+    return _center_crop_aspect(image, crop_aspect or size)
 
 
 def video_generation(request):
     from .local_conditioning import align_conditioning_timeline
-    conditioning = align_conditioning_timeline(request.get('conditioning', []),request.get('duration',5))
+    from .local_generation import video_request_frames
+    conditioning = align_conditioning_timeline(request.get('conditioning', []),request.get('duration',5),frame_count=video_request_frames(request))
     profile = request['profile']
     variant = profile.get('video_variant', 'ref2va' if 'ref2va' in Path(profile['video_model']).name.lower() else 'fl2va')
-    from .local_conditioning import ref2va_audio_window, ref2va_video_window, render_conditioning_inputs
+    from .local_conditioning import ref2va_video_window, render_conditioning_inputs
     refs = render_conditioning_inputs(conditioning, request.get('references', []), variant)
     # Timeline inputs are generated-region conditions; panel inputs are references.
     condition_count=len(conditioning) if variant=='ref2va' else len(refs)
@@ -386,12 +413,12 @@ def video_generation(request):
     import copy
     import torch
     from diffsynth.utils.data.audio_video import write_video_audio
-    from .local_generation import validate_profile,validate_video_limits,align_h3_frames,resolve_video_seed
+    from .local_generation import validate_profile,validate_video_limits,align_h3_frames,resolve_video_seed,video_request_frames
     from .local_lora import generation_prompt
     from .local_model_cache import model,job_scope
     profile=request['profile'];validate_profile(profile,'video');dtype=torch.bfloat16
     width, height = int(request['width']), int(request['height'])
-    validate_video_limits(profile, width, height, request['duration'])
+    validate_video_limits(profile, width, height, request['duration'],frame_count=request.get('frame_count'))
     with job_scope(model(request,lambda:_load_video_pipeline(request)),request) as pipe:
         project_size = (width, height)
         height, width = pipe.check_resize_height_width(height, width)
@@ -411,23 +438,25 @@ def video_generation(request):
             fraction = current_step[0] + (number - 1) / total
             eta = (time.monotonic() - started[0]) / fraction * max(0, steps - fraction) if fraction >= 1 and started[0] else None
             progress(f'Rendering video and audio · step {current_step[0] + 1}/{steps} · network layer {number}/{total}',
-                     fraction / steps * 94, eta)
+                     fraction / steps * 94, eta, step=current_step[0]+1, sampling_steps=steps)
         for index, block in enumerate(pipe.dit.blocks):
             block.register_forward_pre_hook(lambda module, inputs, number=index + 1, total=len(pipe.dit.blocks):
                 denoiser_progress(number, total))
         sampling_finished = [False]
-        def trace_decode(method, label, percent):
+        def trace_decode(method, stage, percent):
             def decode(*args, **kwargs):
                 if sampling_finished[0]:
                     last_video[0]=None;preview.clean=None;preview.fast=None
                     from .local_memory import snapshot
-                    snapshot(label)
-                    progress(label, percent)
-                else: emit('log', message=label)
+                    snapshot(vae_stages.STAGES[stage][1])
+                if vae_stages.PREVIEW.get():
+                    vae_stages.report('video_preview')
+                else:
+                    vae_stages.report(stage, percent)
                 return method(*args, **kwargs)
             return decode
-        pipe.video_vae.decode_video = trace_decode(pipe.video_vae.decode_video, 'Decoding video with native H3 VAE…', 95)
-        pipe.audio_vae.decode_audio = trace_decode(pipe.audio_vae.decode_audio, 'Decoding audio latents…', 96)
+        pipe.video_vae.decode_video = trace_decode(pipe.video_vae.decode_video, 'video_decode', 95)
+        pipe.audio_vae.decode_audio = trace_decode(pipe.audio_vae.decode_audio, 'audio_decode', 96)
         run_unit = pipe.unit_runner
         def unit_runner(unit, *args, **kwargs):
             from .local_memory import snapshot
@@ -464,13 +493,13 @@ def video_generation(request):
                     if blend_window and variant == 'ref2va':
                         video_ref['duration'] = len(frames) / 24
                     video_conditions.append((video_ref, frames))
-                    if variant == 'ref2va' and ref.get('audio_path'):
-                        audio_ref = ref2va_audio_window(ref)
+                    audio_path = ref['path'] if ref.get('embedded_audio') else ref.get('audio_path')
+                    if variant == 'ref2va' and audio_path:
                         audio, rate = read_reference_audio(
-                            audio_ref['audio_path'], start=audio_ref.get('start', 0),
-                            duration=audio_ref.get('duration', 15))
-                        if audio.shape[-1] and float(abs(audio).max()) > 1e-7:
-                            audio_conditions.append((audio_ref, torch.from_numpy(audio), rate))
+                            audio_path, start=video_ref.get('start', 0),
+                            duration=video_ref.get('duration', 15))
+                        if audio.shape[-1] and (blend_window or float(abs(audio).max()) > 1e-7):
+                            audio_conditions.append((video_ref, torch.from_numpy(audio), rate))
                     continue
                 reference = {'type': 'video', 'video': frames}
                 if ref.get('audio_path'):
@@ -489,7 +518,7 @@ def video_generation(request):
                 image = _pil_reference(ref)
                 if image is None:raise ValueError(f'Cannot load conditioning image: {ref.get("name","image")}')
                 if 'timeline_time' in ref:
-                    image = _fit_timeline_image(image, render_size, crop_aspect)
+                    image = _fit_timeline_image(image, render_size, project_size)
                 if is_condition:
                     image_conditions.append((ref, image))
                 else:
@@ -530,19 +559,20 @@ def video_generation(request):
                 from .local_memory import sampling_boundary
                 sampling_boundary(pipe)
                 current_step[0] = index
-                progress(f'Rendering video and audio · step {index + 1}/{total}', index / total * 94)
+                progress(f'Rendering video and audio · step {index + 1}/{total}', index / total * 94, step=index+1, sampling_steps=total)
                 yield value
                 done = index + 1
                 completed_steps[0] = done
                 eta = (time.monotonic() - started[0]) / done * max(0, total - done)
-                progress('Rendering video and audio', done / total * 94, eta)
+                progress('Rendering video and audio', done / total * 94, eta, step=done, sampling_steps=total)
                 diagnostic_end = diagnostic_steps and done >= diagnostic_steps
                 if last_video[0] is not None: preview.finish_step(last_video[0], done)
                 if diagnostic_end:
                     progress(f'Diagnostic check: decoding after {done}/{total} sampling steps. Output is unfinished.')
                     break
             sampling_finished[0] = True
-        count = align_h3_frames(request.get('duration', 5))
+        progress('VAE precision: video FP16 · audio FP32 · normal encoding and tiled video decoding')
+        count = video_request_frames(request)
         seed = resolve_video_seed(request.get('seed', profile.get('video_seed', -1)))
         progress(f'MiniMax seed: {seed}')
         args = dict(prompt=generation_prompt(request['prompt'], profile, 'video'), height=height, width=width,
@@ -564,7 +594,9 @@ def video_generation(request):
             emit('artifact', starting_latent=str(path))
 
         artifacts = VideoArtifacts(root, latent_ready if request.get('transport_video_artifacts') else None)
-        with artifacts.capture(pipe):
+        with artifacts.capture(pipe), vae_stages.h3_inputs(pipe), \
+                vae_stages.precision(pipe.video_vae,('encode_video','decode_video'),torch.float16), \
+                vae_stages.precision(pipe.audio_vae,('encode_audio','decode_audio'),torch.float32):
             try:
                 video, audio = pipe(**args)
             finally:
@@ -618,6 +650,7 @@ def text_generation(request):
     messages = [{'role': 'user', 'content': prompt}]
     inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors='pt',
                                            return_dict=True, enable_thinking=False).to(model.device)
+    progress('Generating text…')
     streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=120)
     failure = []
     def generate():
@@ -654,7 +687,7 @@ def single_request():
                 with FileLock(str(data_root() / 'inference.lock')):
                     generate_audio(request)
                 return
-            if kind in ('install', 'download', 'assets', 'probe'):
+            if kind in ('install', 'download', 'assets', 'probe', 'upscale_probe'):
                 from .local_setup import setup_request
                 setup_request(request); return
             from .local_generation import gpu_memory, data_root

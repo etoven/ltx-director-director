@@ -46,8 +46,19 @@ def install_pytorch(python, root, variant):
 
 def setup_request(request):
     kind = request['kind']
+    if kind == 'upscale_probe' or request.get('task') == 'upscale' and kind in ('download','assets'):
+        from .image_upscale import model_path,load_model
+        if kind == 'download':
+            path = model_path()
+        else:
+            path = Path(request['profile'].get('upscale_model') or data_root()/'models'/'upscale'/'realesr-general-x4v3.pth').expanduser()
+        if not path.is_file():raise ValueError('Download or choose the Real-ESRGAN general-x4v3 model first.')
+        load_model(path)
+        emit('result',profile_changes={'upscale_model':str(path)},message='Real-ESRGAN SRVGG compact checkpoint verified · FP32 · native 4× · 2× output supported.')
+        return
     if kind == 'probe':
-        check_engine(request['profile'].get('device', 'cuda'))
+        from .local_attention_setup import sage_required
+        check_engine(request['profile'].get('device', 'cuda'),sage_required(request['profile']))
         emit('result', profile_changes={}, message='Engine imports and dependencies verified. Model rendering can now be tested.')
         return
     if kind == 'install':
@@ -65,8 +76,10 @@ def setup_request(request):
             'diffusers==0.41.0', 'transformers==5.20.2', 'accelerate', 'safetensors',
             'huggingface_hub', 'sentencepiece', 'filelock', 'Pillow', 'comfy-kitchen==0.2.39',
             'imageio-ffmpeg', 'av', 'setuptools'], check=True, stdout=sys.stderr)
+        from .local_attention_setup import install_sage_attention,sage_required
+        install_sage_attention(python,root,request['profile'])
         subprocess.run([python, '-m', 'pip', 'check'], check=True, stdout=sys.stderr)
-        subprocess.run([python, '-c', 'from ltx_prompt_director.local_setup import check_engine; check_engine(' + repr(request['profile'].get('device', 'cuda')) + ')'], check=True, stdout=sys.stderr)
+        subprocess.run([python, '-c', 'from ltx_prompt_director.local_setup import check_engine; check_engine(' + repr(request['profile'].get('device', 'cuda')) + ',' + repr(sage_required(request['profile'])) + ')' ], check=True, stdout=sys.stderr)
         emit('result', profile_changes={'python': python}, message='Local engine ready.'); return
     from huggingface_hub import hf_hub_download, HfApi
     token = request.get('hf_token') or None
@@ -135,7 +148,7 @@ def setup_request(request):
     emit('result', profile_changes=changes, message='Selected model files are ready.')
 
 
-def check_engine(device='cuda'):
+def check_engine(device='cuda',sage_enabled=True):
     """Exercise imports in the inference interpreter, never in the GUI process."""
     import importlib
     progress('Verifying dependencies in ' + sys.executable)
@@ -145,8 +158,17 @@ def check_engine(device='cuda'):
         progress('Importing ' + name + '…')
         module = importlib.import_module(name)
         print(name + ' ' + str(getattr(module, '__version__', 'available')), file=sys.stderr, flush=True)
+    if device=='cuda' and sage_enabled:
+        try:
+            from .local_attention_setup import SAGE_VERSION
+            from importlib.metadata import version
+            sage=importlib.import_module('sageattention')
+            if not callable(sage.sageattn) or version('sageattention')!=SAGE_VERSION:
+                raise ImportError('SageAttention version/API mismatch')
+        except (ImportError,AttributeError) as error:
+            raise RuntimeError('SageAttention is enabled but its managed dependency is missing or incompatible. Use Prepare local engine to install/repair it, or disable SageAttention.') from error
     from diffsynth.pipelines.minimax_h3_audio_video import MiniMaxH3Pipeline
-    from diffusers import Flux2KleinPipeline
+    from diffusers import Flux2KleinPipeline, Flux2KleinInpaintPipeline
     import torch
     if device == 'cuda':
         if not torch.cuda.is_available(): raise RuntimeError('PyTorch cannot use CUDA in this interpreter.')

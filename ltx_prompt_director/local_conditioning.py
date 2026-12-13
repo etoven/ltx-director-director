@@ -11,8 +11,12 @@ def center_crop_box(source_size, aspect):
     """Return the largest centered, whole-pixel crop for an output aspect."""
     width, height = source_size
     aspect_width, aspect_height = aspect
-    crop_width = max(1, min(width, round(height * aspect_width / aspect_height)))
-    crop_height = max(1, min(height, round(width * aspect_height / aspect_width)))
+    divisor = math.gcd(aspect_width, aspect_height)
+    unit_width, unit_height = aspect_width // divisor, aspect_height // divisor
+    multiple = min(width // unit_width, height // unit_height)
+    if multiple < 1:
+        raise ValueError('Conditioning image is too small for an exact project aspect crop.')
+    crop_width, crop_height = unit_width * multiple, unit_height * multiple
     left, top = (width - crop_width) // 2, (height - crop_height) // 2
     return left, top, left + crop_width, top + crop_height
 
@@ -36,7 +40,9 @@ def blend_token_window(times, first, count, scale):
     """Select token starts within real frames, including a very short final trim."""
     start = first * scale
     end = (first + count) * scale
-    left = int((times < start - 1e-6).sum())
+    # Keep the token spanning the first real frame, even when its start
+    # lies in prefix padding. Dropping it loses the opening blend frames.
+    left = max(0, int((times <= start + 1e-6).sum()) - 1)
     right = int((times < end - 1e-6).sum())
     return slice(left if right > left else max(0, left - 1), right)
 
@@ -50,10 +56,10 @@ def h3_checkpoint_frame(frame, output_frames):
     return min((n for n in candidates if 0<=n<output_frames),key=lambda n:(abs(n-frame),n))
 
 
-def align_conditioning_timeline(conditioning, duration):
+def align_conditioning_timeline(conditioning, duration, *, frame_count=None):
     """Use the generated grid for saved, remote and new timeline conditions."""
     from .local_generation import align_h3_frames
-    count=align_h3_frames(duration)
+    count=frame_count if frame_count is not None else align_h3_frames(duration)
     result=copy.deepcopy(conditioning)
     for ref in result:
         if 'timeline_time' not in ref:continue
@@ -126,7 +132,7 @@ def ref2va_video_window(ref):
     from .blend_timing import FPS, blend_frame_halves
 
     boundary = ref.get('boundary')
-    if boundary not in {'incoming', 'outgoing'}:
+    if ref.get('blend_clip') or boundary not in {'incoming', 'outgoing'}:
         return ref
     outgoing, incoming = blend_frame_halves(ref['duration'], ref.get('blend_side', 'source'))
     frames, offset = (outgoing, incoming / FPS) if boundary == 'outgoing' else (incoming, 0)
@@ -142,25 +148,36 @@ def ref2va_video_window(ref):
     }
 
 
-def ref2va_audio_window(ref):
-    """Keep only this group's half of a neighboring clip's audio blend."""
-    boundary = ref.get('boundary')
-    if boundary not in {'incoming', 'outgoing'}:
-        return ref
-    half = float(ref['duration']) / 2
-    offset = half if boundary == 'outgoing' else 0
-    return {
-        **ref,
-        'start': float(ref.get('start', 0)) + offset,
-        'timeline_time': float(ref.get('timeline_time', 0)) + offset,
-        'duration': half,
-    }
+def resize_keyframe_pixels(image, video_latents):
+    """Resize project-aspect image pixels to the model-aligned output grid."""
+    from PIL import Image
+    target_size = (int(video_latents.shape[-1]) * 16, int(video_latents.shape[-2]) * 16)
+    return image.convert('RGB').resize(target_size, Image.Resampling.LANCZOS)
+
+
+def encode_native_keyframes(pipe, images, video_latents, rand_device, seed):
+    """Resize cropped image pixels to the render grid before VAE encoding."""
+    import torch
+    from diffsynth.pipelines.minimax_h3_audio_video import patchify_video
+    from .local_condition_grid import patchable_latents
+
+    pipe.load_models_to_device(('video_vae',))
+    rows,grids=[],[]
+    for image in images:
+        resized=resize_keyframe_pixels(image, video_latents)
+        pixels=pipe.preprocess_image(resized,torch_dtype=torch.float32,min_value=0)
+        encoded=pipe.video_vae.encode_video(pixels,dtype=pipe.torch_dtype,process_image=True)
+        encoded=patchable_latents(encoded)
+        clean=patchify_video(encoded).to(device=pipe.device,dtype=pipe.torch_dtype)
+        if pipe.imgvid_cond_noise_aug!=1.0:
+            noise=pipe.generate_noise(tuple(encoded.shape),seed,rand_device,pipe.torch_dtype)
+            clean=pipe.imgvid_cond_noise_aug*clean+(1-pipe.imgvid_cond_noise_aug)*patchify_video(noise).to(clean)
+        rows.append(clean);grids.append(tuple(int(n) for n in encoded.shape[-2:]))
+    return {'keyframe_cond_anchor':torch.cat(rows,dim=0).contiguous(),'keyframe_cond_grids':grids}
 
 
 def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
     """Encode timed video segments into FL2VA's existing visual condition lane."""
-    if not clips and not image_conditions:
-        return
     import torch
     from PIL import Image
     from diffsynth.pipelines.minimax_h3_audio_video import patchify_video
@@ -170,16 +187,21 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
     encode_images = encoder.process
     build_sequence = builder.process
     condition_times = []
+    condition_grids = []
 
     def encode(pipe, keyframes, keyframe_indices, video_latents, rand_device, seed, height, width):
-        result = encode_images(pipe, keyframes, keyframe_indices, video_latents, rand_device, seed, height, width)
-        condition_times.clear()
+        result = (encode_native_keyframes(pipe, keyframes, video_latents, rand_device, seed) if keyframes else
+                  encode_images(pipe, keyframes, keyframe_indices, video_latents, rand_device, seed, height, width))
+        condition_times.clear();condition_grids.clear()
+        condition_grids.extend(result.pop('keyframe_cond_grids',[]))
         indices = list(keyframe_indices or [])
         condition_times.extend(None for _ in indices)
         anchors = [result['keyframe_cond_anchor']] if 'keyframe_cond_anchor' in result else []
         for segment, image in image_conditions:
-            encoded = encode_images(pipe, [image], [0], video_latents, rand_device, seed, height, width)
+            encoded = encode_native_keyframes(pipe, [image], video_latents, rand_device, seed)
             anchors.append(encoded['keyframe_cond_anchor'])
+            condition_grids.extend(encoded['keyframe_cond_grids'])
+            emit('log',message=f"FL2VA source image condition: {image.width} × {image.height} px · latent grid {encoded['keyframe_cond_grids'][0]}")
             # Untimed End keeps the model's native last-frame placement. Timed
             # checkpoints use their authored local timestamp, irrespective of role.
             time = segment.get('timeline_time')
@@ -189,22 +211,27 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
                  f"{time if time is not None else segment.get('role', 'start')}s")
         pipe.load_models_to_device(encoder.onload_model_names)
         for segment, frames in clips:
-            # The native still encoder scales here too. Keep the source-sized
-            # crops until FL2VA converts them to its shared output latent grid.
-            size = (width, height)
-            model_frames = [frame if frame.size == size else frame.resize(size, Image.Resampling.LANCZOS)
-                            for frame in frames]
+            # Keep full-size video conditions on their own spatial grid too.
+            model_frames = frames
             boundary = segment.get('boundary')
             origin = float(segment.get('timeline_time', 0)) * 24
             prefix = 0
             if boundary == 'outgoing':
-                origin, prefix = outgoing_conditioning_grid(segment)
+                # Anchor the complete overlap to the actual generated grid,
+                # including its native block rounding. Next frame 0 starts
+                # the final N-frame window; next frame N-1 ends it.
+                output_frames = round(builder._temporal_position_span(
+                    int(video_latents.shape[2])) / builder._FRAME_RESCALE)
+                start = max(0, output_frames - len(model_frames))
+                prefix = start % 17
+                origin = start - prefix
             padded = pad_video_conditioning_frames([model_frames[0]] * prefix + model_frames)
-            with conditioning_frame_window(prefix, len(model_frames)):
+            with conditioning_frame_window(prefix, len(model_frames), segment):
                 tensor = pipe.preprocess_video(padded, torch_dtype=torch.float32, min_value=0, device=pipe.device)
             latents = pipe.video_vae.encode_video(tensor, dtype=pipe.torch_dtype,
                                                   tiled=True, tile_size=128, tile_overlap=64)
-            latents = latents.to(device=pipe.device, dtype=pipe.torch_dtype)
+            from .local_condition_grid import patchable_latents
+            latents = patchable_latents(latents.to(device=pipe.device, dtype=pipe.torch_dtype))
             rows = patchify_video(latents)
             if pipe.imgvid_cond_noise_aug != 1.0:
                 noise = pipe.generate_noise(latents.shape, seed, rand_device, pipe.torch_dtype)
@@ -224,21 +251,25 @@ def install_fl2va_video_conditioning(pipe, clips, emit, *, image_conditions=()):
                 times.clamp_(max=last_time)
             times += origin * builder._FRAME_RESCALE
             condition_times.extend(times.tolist())
+            condition_grids.extend([tuple(int(n) for n in latents.shape[-2:])]*len(times))
             indices.extend([0] * len(times))
             emit('log', message=f"FL2VA video conditioning: {segment.get('name', 'video')} · "
                  f"{len(frames)} frames at {segment.get('timeline_time', 0):g}s")
-        result['keyframe_cond_anchor'] = torch.cat(anchors, dim=0).contiguous()
+        result['keyframe_cond_anchor'] = torch.cat(anchors, dim=0).contiguous() if anchors else None
         result['keyframe_indices'] = indices
         return result
 
     def pack(pipe, prompt_embeds, video_latents, audio_latents, **kwargs):
-        result = build_sequence(pipe, prompt_embeds, video_latents, audio_latents, **kwargs)
-        packed = result['packed']
-        rows_per_frame = (video_latents.shape[3]//2) * (video_latents.shape[4]//2)
-        for index, time in enumerate(condition_times):
-            if time is not None:
-                positions = packed['img_pos'][index*rows_per_frame:(index+1)*rows_per_frame]
-                packed['img_position_ids'][0, positions, 0] = prompt_embeds.shape[0] + time
+        # Build target audio/video at the requested output size, then insert
+        # full-resolution conditions with their own position grids and row counts.
+        from .local_condition_grid import pack_conditions
+        target={**kwargs,'keyframe_cond_anchor':None,'keyframe_indices':[]}
+        result=build_sequence(pipe,prompt_embeds,video_latents,audio_latents,**target)
+        anchor=kwargs.get('keyframe_cond_anchor')
+        if anchor is not None and sum((h//2)*(w//2) for h,w in condition_grids)!=anchor.shape[0]:
+            raise ValueError('Conditioning rows do not match their native spatial grids.')
+        result['packed']=pack_conditions(builder,pipe,result['packed'],condition_grids,
+            condition_times,kwargs.get('keyframe_indices') or [],int(prompt_embeds.shape[0]),video_latents)
         return result
 
     encoder.process = encode
@@ -343,10 +374,13 @@ def install_ref2va_conditioning(pipe, clips, emit, *, image_conditions=(), audio
         for ref,frames in [*clips,*[(ref,[image]) for ref,image in image_conditions]]:
             is_image=ref.get('kind')=='image'
             if is_image:
-                tensor=pipe.preprocess_image(frames[0],torch_dtype=torch.float32,min_value=0)
+                source_image=frames[0]
+                resized=resize_keyframe_pixels(source_image, video_latents)
+                emit('log', message=f"Ref2VA timeline image: {source_image.width} × {source_image.height} px cropped · {resized.width} × {resized.height} px before VAE")
+                tensor=pipe.preprocess_image(resized,torch_dtype=torch.float32,min_value=0)
             else:
                 source_frames=pad_video_conditioning_frames(frames)
-                with conditioning_frame_window(0, len(frames)):
+                with conditioning_frame_window(0, len(frames), ref):
                     tensor=pipe.preprocess_video(source_frames,torch_dtype=torch.float32,min_value=0,device=pipe.device)
             encoded=pipe.video_vae.encode_video(tensor,dtype=pipe.torch_dtype,**({'process_image':True} if is_image else dict(tiled=True,tile_size=128,tile_overlap=64))).to(video_latents)
             start=float(ref.get('timeline_time',0));length=float(ref.get('duration',len(frames)/24))

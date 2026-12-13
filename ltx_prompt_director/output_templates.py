@@ -78,6 +78,8 @@ def default_layout(engine='ltx'):
         return serialize_template([section('## subject_definitions:', [h3_subjects, text('${reference_definitions}')]), section('## summary:', [text('${global_prompt}')]),
             section('## retention_analysis:', [text('${retention}')]), section('## detailed_description:', [h3_shots]),
             section('## overall_soundscape:', [text('${sound}')]), section('## non_diegetic_music:', [text('${music}')])])
+    if engine == 'flux_klein_i2i':
+        return '${edit_prompt}'
     if engine == 'minimax_prompt':
         return '${global_prompt}'
     if engine == 'minimax_frames':

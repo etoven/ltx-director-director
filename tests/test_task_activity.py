@@ -44,7 +44,8 @@ def test_status_bar_shows_disk_progress_and_render_queue(tmp_path):
         assert rows["Render · Cloud image"].text(1) == "Waiting"
         release.set()
         wait_for(target.is_file)
-        wait_for(lambda: activity.recent and activity.recent[0].state == "Complete")
+        wait_for(lambda: activity.tree.topLevelItemCount() == 1)
+        assert activity.tree.topLevelItem(0).text(0) == "Render · Cloud image"
         assert target.read_bytes() == b"exported"
         assert not errors
     finally:

@@ -1,13 +1,16 @@
 """Sampling previews derived from existing H3 and Flux model predictions."""
 from pathlib import Path
 
+from .local_vae_stages import preview_decode
+
 
 class FluxImagePreview:
-    """Decode Klein's existing clean prediction without changing sampling."""
-    def __init__(self, pipe, root, width, height, total, every, emit):
+    """Project Klein clean latents to RGB; VAE previews require explicit opt-in."""
+    def __init__(self, pipe, root, width, height, total, every, emit, decode_vae=False):
         self.pipe, self.root = pipe, Path(root)
         self.width, self.height, self.total = width, height, total
         self.every, self.emit = max(1, every), emit
+        self.decode_vae = decode_vae is True
         self.clean = None
         self.done = None
         scheduler = pipe.scheduler
@@ -19,7 +22,7 @@ class FluxImagePreview:
             # Euler advances its index in step(). Use the sigma and inputs for
             # the step just completed, including Klein's combined CFG velocity.
             done = scheduler.step_index
-            if 0 < done < self.total and done % self.every == 0:
+            if 0 < done < self.total and (done % self.every == 0 or (done == 1 and not self.decode_vae)):
                 sigma = scheduler.sigmas[done - 1].to(device=sample.device)
                 self.clean = sample.detach().float() - sigma * model_output.detach().float()
                 self.done = done
@@ -30,6 +33,12 @@ class FluxImagePreview:
     def finish_step(self, done):
         clean, self.clean = self.clean, None
         if clean is None or done != self.done: return
+        if not self.decode_vae:
+            path=self.root / f'latent-preview-{done}.png'
+            write_flux_latent_image(clean,self.pipe.vae_scale_factor,self.width,self.height,path)
+            self.emit('preview',path=str(path),media='image',draft=True,preview_mode='latent',vae_decoded=False,
+                      latent_source='predicted_clean',step=done,sampling_steps=self.total)
+            return
         from diffusers.utils.torch_utils import get_module_execution_device
         pipe = self.pipe
         ph = self.height // (pipe.vae_scale_factor * 2)
@@ -39,12 +48,39 @@ class FluxImagePreview:
         std = (pipe.vae.bn.running_var.view(1, -1, 1, 1) + pipe.vae.config.batch_norm_eps).sqrt().to(latents)
         latents = pipe._unpatchify_latents(latents * std + mean)
         latents = latents.to(device=get_module_execution_device(pipe.vae), dtype=pipe.vae.dtype)
-        decoded = pipe.vae.decode(latents, return_dict=False)[0]
+        with preview_decode():
+            decoded = pipe.vae.decode(latents, return_dict=False)[0]
         image = pipe.image_processor.postprocess(decoded, output_type='pil')[0]
         path = self.root / f'preview-{done}.png'
         image.save(path)
         self.emit('preview', path=str(path), media='image', draft=True,
-                  latent_source='predicted_clean', step=done, sampling_steps=self.total)
+                  latent_source='predicted_clean', preview_mode='denoised', vae_decoded=True, step=done, sampling_steps=self.total)
+
+
+# Flux2's fixed RGB projection and patch layout, as published by ComfyUI:
+# https://github.com/comfyanonymous/ComfyUI/blob/master/comfy/latent_formats.py
+# Numerical projection coefficients; no decoder network or learned preview pass.
+FLUX2_RGB=(
+    (.0058,.0113,.0073),(.0495,.0443,.0836),(-.0099,.0096,.0644),(.2144,.3009,.3652),
+    (.0166,-.0039,-.0054),(.0157,.0103,-.0160),(-.0398,.0902,-.0235),(-.0052,.0095,.0109),
+    (-.3527,-.2712,-.1666),(-.0301,-.0356,-.0180),(-.0107,.0078,.0013),(.0746,.0090,-.0941),
+    (.0156,.0169,.0070),(-.0034,-.0040,-.0114),(.0032,.0181,.0080),(-.0939,-.0008,.0186),
+    (.0018,.0043,.0104),(.0284,.0056,-.0127),(-.0024,-.0022,-.0030),(.1207,-.0026,.0065),
+    (.0128,.0101,.0142),(.0137,-.0072,-.0007),(.0095,.0092,-.0059),(.0000,-.0077,-.0049),
+    (-.0465,-.0204,-.0312),(.0095,.0012,-.0066),(.0290,-.0034,.0025),(.0220,.0169,-.0048),
+    (-.0332,-.0457,-.0468),(-.0085,.0389,.0609),(-.0076,.0003,-.0043),(-.0111,-.0460,-.0614))
+
+
+def write_flux_latent_image(clean,vae_scale,width,height,path):
+    import torch
+    from PIL import Image
+    ph=height//(vae_scale*2);pw=width//(vae_scale*2)
+    packed=clean.detach()[0].to(device='cpu',dtype=torch.float32).transpose(0,1).reshape(128,ph,pw)
+    channels=packed.reshape(32,2,2,ph,pw).permute(0,3,1,4,2).reshape(32,ph*2,pw*2)
+    rgb=torch.einsum('chw,cr->hwr',channels,torch.tensor(FLUX2_RGB))
+    rgb=torch.nan_to_num(rgb+torch.tensor((-.0329,-.0718,-.0851)))
+    pixels=((rgb.clamp(-1,1)+1)*127.5).to(torch.uint8).contiguous().numpy()
+    Image.fromarray(pixels).resize((width,height),Image.Resampling.BILINEAR).save(path)
 
 
 # Fixed H3 latent-to-RGB projection coefficients. This is an approximate color
@@ -128,7 +164,8 @@ class H3VideoPreview:
         self.emit('log', message=f'Denoised preview · VAE decode · step {done}/{self.total}')
         try:
             self.pipe.load_models_to_device(['video_vae'])
-            decoded = self.pipe.video_vae.decode_video(self.clean, dtype=self.dtype)
+            with preview_decode():
+                decoded = self.pipe.video_vae.decode_video(self.clean, dtype=self.dtype)
             frames = self.pipe.vae_output_to_video(decoded, min_value=0, max_value=1)
             path = self.root / f'preview-{done}.mp4'
             save_video(frames, str(path), fps=24, quality=5)

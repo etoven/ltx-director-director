@@ -1,10 +1,12 @@
 """CPU shot compositor: streamed video, source audio and seekable RAM WebM previews."""
 from __future__ import annotations
-from .blend_timing import DEFAULT_SECONDS, blend_seconds, blend_frames, matched_blend_span
+from .blend_timing import DEFAULT_SECONDS, blend_seconds, matched_blend_span
 from collections import deque
 from fractions import Fraction
 from itertools import islice
 from pathlib import Path
+import tempfile
+from .bake_export import CHANNELS, FORMATS, write_export
 import io
 import json
 import hashlib
@@ -37,7 +39,7 @@ def settings(value=None):
         overrides={}
         for ident,value in raw.items():
             if not isinstance(value,dict):continue
-            entry={key:value[key] for key in ('blend','overlap','side') if key in value}
+            entry={key:value[key] for key in ('blend','overlap','side','playback_frames') if key in value}
             if not entry:continue
             effective=_transition(entry,result)
             overrides[str(ident)]={key:effective[key] for key in entry}
@@ -59,6 +61,8 @@ def _transition(value,defaults):
     if not np.isfinite(result['overlap']) or not 0<=result['overlap']<=60:
         raise ValueError('Overlap must be between 0 and 60 seconds.')
     result['overlap']=blend_seconds(result['overlap'],cut=result['blend']=='cut')
+    if 'playback_frames' in value:
+        result['playback_frames'] = max(0, int(value['playback_frames']))
     return result
 
 
@@ -85,7 +89,14 @@ def inherit_transitions(shot_ids,options,neighbor=None):
 def shot_layout(shots,options):
     joins=transitions([shot.id for shot in shots],options)
     return overlaps([{'frames':max(1,round(shot.duration*FPS))} for shot in shots],
-                    [join['overlap'] for join in joins])
+                    joins)
+
+
+def bake_frame_range(options, count):
+    """Inclusive project-frame markers; an unset end follows the project length."""
+    last = max(0, count - 1)
+    start = max(0, min(last, int(options.get('bake_start_frame', 0))))
+    return start, max(start, min(last, int(options.get('bake_end_frame', last))))
 
 
 def probe(path, cancel=None):
@@ -122,7 +133,15 @@ def overlaps(clips, seconds):
     intervals=[seconds]*(len(counts)-1) if isinstance(seconds,(int,float)) else list(seconds)
     if len(intervals)!=max(0,len(counts)-1):raise ValueError('Each shot join needs an overlap duration.')
     for count,seconds in zip(counts[1:],intervals):
-        amount = blend_frames(seconds, min(total,count)/FPS) if seconds else 0
+        if isinstance(seconds, dict):
+            join = seconds
+            seconds = join['overlap']
+            if 'playback_frames' in join and join['blend'] != 'cut':
+                amount = min(total, count, join['playback_frames'])
+            else:
+                amount = round(FPS * blend_seconds(seconds, min(total,count)/FPS)) if seconds else 0
+        else:
+            amount = round(FPS * blend_seconds(seconds, min(total,count)/FPS)) if seconds else 0
         result.append(amount)
         total += count - amount
     return result, total
@@ -163,6 +182,10 @@ def blend_frame(source, destination, alpha, mode, side):
 
 
 def _frames(clip, width, height, cancel, *, seek=False):
+    if clip.get('bake_gap'):
+        from .bake_frames import gap_frames
+        yield from gap_frames(clip, width, height, cancel)
+        return
     if clip.get('placeholder'):
         from PIL import Image, ImageDraw
         image=Image.new('RGB',(width,height),(25,29,36));draw=ImageDraw.Draw(image)
@@ -186,10 +209,15 @@ def _frames(clip, width, height, cancel, *, seek=False):
             decoded = iter(container.decode(stream))
             current = next(decoded, current)
         following = next(decoded, None)
+        # Container timestamps may round a 24 fps boundary to milliseconds.
+        # Half a timestamp tick prevents treating that same frame as future
+        # footage, which otherwise repeats/skips frames in matching and bake.
+        clock_tolerance = float(stream.time_base or 0) / 2 + 1e-7
         for index in range(clip['frames']):
             if cancel is not None and cancel.is_set():
                 raise RuntimeError('Shot sequence operation cancelled.')
-            while following is not None and (following.time or 0)-origin <= (index + trim_start) / FPS:
+            while following is not None and (following.time or 0)-origin <= (index + trim_start) / FPS + clock_tolerance:
+                if cancel is not None and cancel.is_set():raise RuntimeError('Shot sequence operation cancelled.')
                 current, following = following, next(decoded,None)
             # Fit the common canvas without stretching the source aspect ratio.
             scale = min(width/current.width, height/current.height)
@@ -201,7 +229,7 @@ def _frames(clip, width, height, cancel, *, seek=False):
             yield canvas
 
 
-def _join(source, destination, amount, mode, side):
+def _join(source, destination, amount, mode, side, *, aligned=False):
     if amount == 0:
         yield from source
         yield from destination
@@ -215,7 +243,7 @@ def _join(source, destination, amount, mode, side):
     if mode == 'cut':
         yield from tail if side == 'destination' else head
     else:
-        start, stop = matched_blend_span(amount, side)
+        start, stop = (0, amount) if aligned else matched_blend_span(amount, side)
         for index, (left, right) in enumerate(zip(tail, head)):
             if index < start:
                 yield left
@@ -227,37 +255,109 @@ def _join(source, destination, amount, mode, side):
     yield from destination
 
 
-def _audio(clip, cancel, checkpoint=None):
-    result = np.zeros((2, round(clip['frames']*RATE/FPS)), dtype=np.float32)
-    if not clip['audio']:
-        return result
-    with av.open(clip['path']) as container:
-        resampler = av.AudioResampler(format='fltp',layout='stereo',rate=RATE)
-        cursor = 0
-        def place(frame):
-            nonlocal cursor
-            samples = frame.to_ndarray()
-            start = round((frame.time-clip.get('start_time',0)-clip.get('trim_start',0)/FPS)*RATE) if frame.time is not None else cursor
-            if start < 0:
-                samples=samples[:,-start:];start=0
-            size=max(0,min(samples.shape[1],result.shape[1]-start))
-            if size:result[:,start:start+size]=samples[:,:size]
-            cursor=start+samples.shape[1]
-        for frame in container.decode(container.streams.audio[0]):
-            if cancel is not None and cancel.is_set():raise RuntimeError('Shot sequence operation cancelled.')
-            for converted in resampler.resample(frame):place(converted)
+def _mix_audio_file(destination, path, trim_frames, cancel, *, origin=None, all_streams=True, checkpoint=None,
+                    layout='stereo', rate=RATE, gain=1.):
+    """Add decoded audio to a timeline slice, aligned to the same media clock across streams."""
+    with av.open(str(path)) as container:
+        streams = list(container.streams.audio)
+        if not streams:
+            raise ValueError(f'{Path(path).name} has no audio stream.')
+        if not all_streams:
+            streams = streams[:1]
+        if origin is None:
+            origin = (container.start_time or 0) / av.time_base
+        first_sample = round(origin * rate) + trim_frames * (rate // FPS)
+        length = destination.shape[1]
+        resamplers = {stream.index: av.AudioResampler(format='flt', layout=layout, rate=rate)
+                      for stream in streams}
+        cursors = {stream.index: round(float(stream.start_time * stream.time_base) * rate) - first_sample
+                   if stream.start_time is not None else -trim_frames * (rate // FPS) for stream in streams}
+
+        def add(index, frame):
+            start = round(frame.pts * frame.time_base * rate) - first_sample if frame.pts is not None else cursors[index]
+            stop = start + frame.samples
+            cursors[index] = stop
+            left, right = max(0, start), min(length, stop)
+            if right > left:
+                # Packed floats use one plane even for 7.1; read only valid samples, excluding alignment padding.
+                packed = np.frombuffer(frame.planes[0], dtype=np.float32, count=frame.samples * destination.shape[0])
+                samples = packed.reshape(-1, destination.shape[0]).T[:, left-start:right-start]
+                destination[:, left:right] += samples if gain == 1. else samples * gain
+
+        finished = set()
+        for packet in container.demux(streams):
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError('Shot sequence operation cancelled.')
             if checkpoint:
                 checkpoint()
-        for converted in resampler.resample(None):place(converted)
+            index = packet.stream.index
+            if index in finished:
+                continue
+            for frame in packet.decode():
+                for converted in resamplers[index].resample(frame):
+                    add(index, converted)
+            if cursors[index] >= length:
+                finished.add(index)
+                if len(finished) == len(streams):
+                    break
+        for index, resampler in resamplers.items():
+            if index not in finished:
+                for converted in resampler.resample(None):
+                    add(index, converted)
+
+
+def _audio(clip, cancel, checkpoint=None, *, all_streams=False, layout='stereo', rate=RATE):
+    result = np.zeros((CHANNELS[layout], round(clip['frames']*rate/FPS)), dtype=np.float32)
+    mix=clip.get('audio_mix',{})
+    if mix.get('muted') or (mix.get('_solo_active') and not mix.get('solo')):return result
+    gain=10**(max(-60,min(12,float(mix.get('gain_db',0))))/20)*(.1 if mix.get('dimmed') else 1)
+    if clip['audio']:
+        if mix.get('routing','source')=='source':
+            _mix_audio_file(result, clip['path'], clip.get('trim_start', 0), cancel,
+                origin=clip.get('start_time', 0), all_streams=all_streams, checkpoint=checkpoint, layout=layout, rate=rate,gain=gain)
+        else:
+            from types import SimpleNamespace
+            from .audio_tracks import speaker_gains
+            mono=np.zeros((1,result.shape[1]),dtype=np.float32)
+            _mix_audio_file(mono,clip['path'],clip.get('trim_start',0),cancel,origin=clip.get('start_time',0),
+                all_streams=all_streams,checkpoint=checkpoint,layout='mono',rate=rate,gain=gain)
+            params=SimpleNamespace(**{key:mix.get(key,default) for key,default in
+                (('routing','source'),('pan',0),('depth',0),('height',0),('spread',0))})
+            result[:]=np.asarray(speaker_gains(params,layout),dtype=np.float32)[:,None]*mono
     return result
 
 
-def join_audio(source, destination, amount, mode, side):
+def _mix_timeline_audio(audio, strips, cancel, layout='stereo', rate=RATE):
+    solo = any(strip.solo for strip in strips)
+    for strip in strips:
+        if strip.muted or (solo and not strip.solo):
+            continue
+        start = strip.start_frame * (rate // FPS)
+        end = min(audio.shape[1], strip.end_frame * (rate // FPS))
+        if start < end:
+            gain = 10 ** (max(-60., min(12., strip.gain_db)) / 20) * (.1 if strip.dimmed else 1)
+            if strip.routing == 'source':
+                _mix_audio_file(audio[:, start:end], strip.media_path, strip.trim_start, cancel,
+                                layout=layout, rate=rate, gain=gain)
+            else:
+                from .audio_tracks import speaker_gains
+                mono = np.zeros((1, end-start), dtype=np.float32)
+                _mix_audio_file(mono, strip.media_path, strip.trim_start, cancel, layout='mono', rate=rate, gain=gain)
+                for channel, level in enumerate(speaker_gains(strip, layout)):
+                    if level:
+                        audio[channel, start:end] += mono[0] * level
+    # One gain adjustment for the whole mix preserves relative levels across cuts.
+    peak = max(float(audio.max()), -float(audio.min()))
+    if peak > 1:
+        audio /= peak
+
+
+def join_audio(source, destination, amount, mode, side, rate=RATE, *, aligned=False):
     if amount == 0:return np.concatenate((source,destination),axis=1)
     if mode == 'cut':
         return np.concatenate((source,destination[:,amount:]),axis=1) if side=='destination' else np.concatenate((source[:,:-amount],destination),axis=1)
-    frame_count = max(1, round(amount * FPS / RATE))
-    first_frame, last_frame = matched_blend_span(frame_count, side)
+    frame_count = max(1, round(amount * FPS / rate))
+    first_frame, last_frame = (0, frame_count) if aligned else matched_blend_span(frame_count, side)
     start, stop = (round(frame * amount / frame_count) for frame in (first_frame, last_frame))
     left = source[:, -amount:]
     right = destination[:, :amount]
@@ -266,7 +366,7 @@ def join_audio(source, destination, amount, mode, side):
     return np.concatenate((source[:, :-amount], left[:, :start], mixed, destination[:, stop:]), axis=1)
 
 
-def render_sequence(paths, options, output=None, preview=False, cancel=None, progress=None):
+def render_sequence(paths, options, output=None, preview=False, cancel=None, progress=None, audio_strips=()):
     """Encode directly to BytesIO for preview, or atomically to a baked WebM."""
     opts=settings(options)
     if not paths:raise ValueError('Add at least one completed shot.')
@@ -274,33 +374,68 @@ def render_sequence(paths, options, output=None, preview=False, cancel=None, pro
     report(0, 'Reading source movies')
     clips=[]
     for index,path in enumerate(paths):
-        clips.append(probe(path,cancel))
+        if path is None and not preview:
+            clips.append(dict(frames=opts['_frame_limits'][index], audio=False, bake_gap=True))
+        else:
+            clips.append(probe(path,cancel))
         report(round(10*(index+1)/len(paths)), 'Reading source movies')
     for index,clip in enumerate(clips):
         starts=opts.get('_trim_starts',[])
         start=max(0,min(clip['frames']-1,int(starts[index]))) if index<len(starts) else 0
         limits=opts.get('_frame_limits',[])
         limit=int(limits[index]) if index<len(limits) else clip['frames']
+        ids=opts.get('_shot_ids',range(len(clips)))
+        clip['audio_mix']={**opts.get('source_audio',{}).get(ids[index],{}),'_solo_active':opts.get('source_audio_solo',False)}
         clip['trim_start']=start
         clip['frames']=max(1,min(clip['frames']-start,limit))
     join_options=transitions(opts.get('_shot_ids',range(len(clips))),opts)
     if len(join_options)!=len(clips)-1:raise ValueError('Shot identities must match the source movies.')
-    joins,count=overlaps(clips,[join['overlap'] for join in join_options])
+    joins,count=overlaps(clips,join_options)
+    fmt = FORMATS['webm' if preview else opts.get('bake_format', 'webm')]
+    if fmt.video and any(clip.get('bake_gap') for clip in clips):
+        from .bake_frames import picture_sources
+        sources = picture_sources(clips, joins, opts['_bake_groups'], opts.get('_bake_authoring', []),
+                                  opts.get('_bake_previews', {}))
+        for clip in clips:
+            if clip.get('bake_gap'):
+                clip['picture_sources'] = sources
     width,height=opts['width'],opts['height']
     images=_frames(clips[0],width,height,cancel)
     report(10, 'Preparing source audio')
-    audio=_audio(clips[0],cancel)
+    rate = RATE if preview else int(opts.get('bake_sample_rate', RATE))
+    layout = 'stereo' if preview else opts.get('bake_layout', 'stereo')
+    audio_options = dict(all_streams=not preview, layout=layout, rate=rate)
+    audio=_audio(clips[0],cancel,**audio_options)
     report(10+round(10/len(clips)), 'Preparing source audio')
     for clip_index,(clip,amount,join) in enumerate(zip(clips[1:],joins,join_options),2):
-        images=_join(images,_frames(clip,width,height,cancel),amount,join['blend'],join['side'])
-        audio=join_audio(audio,_audio(clip,cancel),round(amount*RATE/FPS),join['blend'],join['side'])
+        images=_join(images,_frames(clip,width,height,cancel),amount,join['blend'],join['side'],aligned='playback_frames' in join)
+        audio=join_audio(audio,_audio(clip,cancel,**audio_options),round(amount*rate/FPS),join['blend'],join['side'],rate,aligned='playback_frames' in join)
         report(10+round(10*clip_index/len(clips)), 'Preparing source audio')
+    if not preview:
+        report(20, 'Mixing timeline audio')
+        _mix_timeline_audio(audio, audio_strips, cancel, layout, rate)
+        start, end = bake_frame_range(opts, count)
+        images = islice(images, start, end + 1)
+        audio = audio[:, start * (rate // FPS):(end + 1) * (rate // FPS)]
+        count = end - start + 1
     memory=io.BytesIO() if output is None else None
     temporary=None
     if output is not None:
         target=Path(output);target.parent.mkdir(parents=True,exist_ok=True)
         temporary=target.with_name('.'+target.name+'.'+uuid.uuid4().hex+'.tmp')
     try:
+        if not preview:
+            if temporary is None:
+                with tempfile.TemporaryDirectory() as directory:
+                    encoded = Path(directory) / 'export'
+                    write_export(encoded, images, audio, count, opts, cancel, report)
+                    result = encoded.read_bytes()
+            else:
+                write_export(temporary, images, audio, count, opts, cancel, report)
+                os.replace(temporary, output)
+                result = str(output)
+            report(100, 'Complete')
+            return result
         with av.open(memory if memory is not None else str(temporary),'w',format='webm') as container:
             video=container.add_stream('libvpx-vp9',rate=FPS)
             video.width=width;video.height=height;video.pix_fmt='yuv420p'

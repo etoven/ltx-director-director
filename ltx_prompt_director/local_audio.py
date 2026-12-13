@@ -3,6 +3,8 @@ from pathlib import Path
 import os
 import sys
 from .local_protocol import emit, progress
+from . import local_vae_stages as vae_stages
+from contextlib import nullcontext
 from .local_model_cache import model as cached_model
 
 
@@ -44,8 +46,11 @@ def _generate_audio(request):
         model = cached_model(request,lambda:StableAudioModel.from_pretrained(config.get('model','small-sfx'),
                                                  device=request['profile'].get('device','cuda')))
         progress('Sampling sound effects…')
-        audio = model.generate(prompt=request['prompt'], duration=request['duration'], seed=request['seed'],
-                               steps=request.get('steps', 8))
+        codec = getattr(getattr(model, 'model', None), 'pretransform', None)
+        with vae_stages.codec_stages(codec, 'audio') if codec is not None else nullcontext():
+            audio = model.generate(prompt=request['prompt'], duration=request['duration'], seed=request['seed'],
+                                   steps=request.get('steps', 8))
+        progress('Saving output…')
         sf.write(str(output), audio[0].detach().float().cpu().transpose(0, 1).numpy(), model.model.sample_rate, subtype='PCM_16')
     elif kind == 'music':
         import torch
@@ -69,6 +74,7 @@ def _generate_audio(request):
             model=comfy.sd.load_diffusion_model(config['model'])
             clip=comfy.sd.load_clip([config['encoder']],clip_type=comfy.sd.CLIPType.MINIMAX,
                                    embedding_directory=folder_paths.get_folder_paths('embeddings'))
+            vae_stages.report("audio_load")
             vae=comfy.sd.VAE(sd=comfy.utils.load_torch_file(config['vae']))
             return model,clip,vae
         model,clip,vae=cached_model(request,load_music)
@@ -80,7 +86,9 @@ def _generate_audio(request):
         progress('Sampling music audio…')
         samples = nodes.common_ksampler(model, request['seed'], request.get('steps', 30), 1.7,
                                         'euler', 'simple', positive, negative, latent)[0]
+        vae_stages.report('audio_decode')
         audio = vae_decode_audio(vae, samples, tile=1536, overlap=64)
+        progress('Saving output…')
         sf.write(str(output), audio['waveform'][0].detach().float().cpu().transpose(0, 1).numpy(),
                  audio['sample_rate'], subtype='PCM_16')
     else:
