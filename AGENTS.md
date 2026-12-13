@@ -36,9 +36,6 @@ queue of new instructions; check current code and later user direction.
 
 - For design work, use only minor, focused UI checks with isolated XDG
   directories and bounded subprocesses. Do not run other automated tests.
-- For subprocess work, verify the actual copied backend and imports, not only
-  checkout imports. Check clean-installed artifacts when packaging changes or
-  new modules are involved. Report what was verified and what remains unverified.
 - Keep progress reports concrete: what changed, what is installed or published,
   and what remains unverified. Do not claim a successful render from a started
   job or artifact installation alone.
