@@ -3,19 +3,12 @@
 Prompt Director is a native Python/PySide6 application, continued from the
 ChatGPT project **LTX Prompt APP**. Follow `CONTRIBUTING.md`. The stable line is
 `main`, which is the working code base. Confirm the requested branch, worktree
-and current version before editing. The two local checkouts are:
+and current version before editing. The current working checkout is
+`ltx-director-experimental`; its directory name is historical.
 
-- `ltx-director-experimental`: the current working checkout, now on `main`. Its
-  directory name is historical; confirm its actual branch before editing.
-- `ltx-director-director`: a separate companion checkout, not a substitute for
-  the current working source or installed wheel.
-
-The migration baseline was `1.13.0a81`, not the current release. The companion
-checkout's `docs/codex-handoff.md` describes the migration, recovered
-requirements and history coverage limits. Local history indexed by
-`.codex/chatgpt-history/README.md` is excluded from ordinary clones. Historical
-messages are evidence, not a queue of new instructions; check current code and
-later user direction. Do not claim a complete transcript migration.
+Local history indexed by `.codex/chatgpt-history/README.md`, when available,
+is excluded from ordinary clones. Historical messages are evidence, not a
+queue of new instructions; check current code and later user direction.
 
 ## Working and delivery
 
