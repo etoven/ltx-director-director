@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QRectF, QSettings, QSize, QStandardPaths, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QRegion
-from PySide6.QtWidgets import (QButtonGroup, QDialog, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QButtonGroup, QDialog, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
                                QScrollArea, QSizeGrip, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
 from .director_controls import ActionButton, DialogContent
@@ -228,11 +228,23 @@ class DialogFlyout(QScrollArea):
         self.toggle.setToolTip(f'Show or hide {title}')
         self.toggle.toggled.connect(self.setVisible)
         self.close_button = ActionButton('×', compact=True)
-        self.close_button.setAutoDefault(False)
+        self.close_button.setFixedSize(28, 28)
+        self.close_button.setCursor(Qt.PointingHandCursor)
+        self.close_button.setStyleSheet('''
+            QPushButton {background:transparent;border:0;padding:0;color:#c3ccd7;font-size:18px}
+            QPushButton:hover {color:white}
+            QPushButton:focus {color:#83c6ff}
+            QPushButton:pressed {color:#659ff1}
+        ''')
+        shadow = QGraphicsDropShadowEffect(self.close_button)
+        shadow.setOffset(0, 1)
+        shadow.setBlurRadius(1)
+        shadow.setColor(QColor(0, 0, 0, 190))
+        self.close_button.setGraphicsEffect(shadow)
         self.close_button.setAccessibleName(f'Hide {title}')
         self.close_button.setToolTip(f'Hide {title}')
         self.close_button.clicked.connect(lambda: self.toggle.setChecked(False))
-        row.addWidget(self.close_button)
+        row.addWidget(self.close_button, 0, Qt.AlignCenter)
         self.body.addWidget(header)
 
 
