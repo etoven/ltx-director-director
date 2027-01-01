@@ -1,6 +1,6 @@
 """CPU shot compositor: streamed video, source audio and seekable RAM WebM previews."""
 from __future__ import annotations
-from .blend_timing import DEFAULT_SECONDS, blend_seconds, matched_blend_span
+from .blend_timing import DEFAULT_SECONDS, blend_seconds, blend_frames, playback_overlap
 from collections import deque
 from fractions import Fraction
 from itertools import islice
@@ -13,6 +13,7 @@ import hashlib
 import os
 import uuid
 
+from .local_sequence_crop import box_for, crop_for
 import av
 import numpy as np
 
@@ -63,6 +64,7 @@ def _transition(value,defaults):
     result['overlap']=blend_seconds(result['overlap'],cut=result['blend']=='cut')
     if 'playback_frames' in value:
         result['playback_frames'] = max(0, int(value['playback_frames']))
+        result['overlap'] = playback_overlap(result)
     return result
 
 
@@ -132,16 +134,9 @@ def overlaps(clips, seconds):
     total = counts[0] if counts else 0
     intervals=[seconds]*(len(counts)-1) if isinstance(seconds,(int,float)) else list(seconds)
     if len(intervals)!=max(0,len(counts)-1):raise ValueError('Each shot join needs an overlap duration.')
-    for count,seconds in zip(counts[1:],intervals):
-        if isinstance(seconds, dict):
-            join = seconds
-            seconds = join['overlap']
-            if 'playback_frames' in join and join['blend'] != 'cut':
-                amount = min(total, count, join['playback_frames'])
-            else:
-                amount = round(FPS * blend_seconds(seconds, min(total,count)/FPS)) if seconds else 0
-        else:
-            amount = round(FPS * blend_seconds(seconds, min(total,count)/FPS)) if seconds else 0
+    for previous, count, join in zip(counts, counts[1:], intervals):
+        duration = playback_overlap(join) if isinstance(join, dict) else join
+        amount = min(previous, count, blend_frames(duration))
         result.append(amount)
         total += count - amount
     return result, total
@@ -181,7 +176,7 @@ def blend_frame(source, destination, alpha, mode, side):
     return np.rint(np.clip(out,0,1)*255).astype(np.uint8)
 
 
-def _frames(clip, width, height, cancel, *, seek=False):
+def _frames(clip, width, height, cancel, *, seek=False, fill_sample=False):
     if clip.get('bake_gap'):
         from .bake_frames import gap_frames
         yield from gap_frames(clip, width, height, cancel)
@@ -219,6 +214,24 @@ def _frames(clip, width, height, cancel, *, seek=False):
             while following is not None and (following.time or 0)-origin <= (index + trim_start) / FPS + clock_tolerance:
                 if cancel is not None and cancel.is_set():raise RuntimeError('Shot sequence operation cancelled.')
                 current, following = following, next(decoded,None)
+            if clip.get('video_crop'):
+                from PIL import Image
+                box = box_for(clip['video_crop'], current.width, current.height)
+                image = current.to_image().crop(box)
+                scale = min(width/image.width, height/image.height)
+                w, h = max(1, round(image.width*scale)), max(1, round(image.height*scale))
+                if fill_sample or (width-w <= 1 and height-h <= 1):
+                    yield np.asarray(image.resize((width, height), Image.Resampling.LANCZOS))
+                else:
+                    canvas = np.zeros((height, width, 3), dtype=np.uint8)
+                    x, y = (width-w)//2, (height-h)//2
+                    canvas[y:y+h,x:x+w] = np.asarray(image.resize((w,h), Image.Resampling.LANCZOS))
+                    yield canvas
+                continue
+            if fill_sample:
+                # Analysis needs all pixels, without letterboxing portrait clips.
+                yield current.reformat(width=width, height=height, format='rgb24').to_ndarray()
+                continue
             # Fit the common canvas without stretching the source aspect ratio.
             scale = min(width/current.width, height/current.height)
             w,h = max(2,round(current.width*scale)),max(2,round(current.height*scale))
@@ -229,7 +242,7 @@ def _frames(clip, width, height, cancel, *, seek=False):
             yield canvas
 
 
-def _join(source, destination, amount, mode, side, *, aligned=False):
+def _join(source, destination, amount, mode, side):
     if amount == 0:
         yield from source
         yield from destination
@@ -243,15 +256,8 @@ def _join(source, destination, amount, mode, side, *, aligned=False):
     if mode == 'cut':
         yield from tail if side == 'destination' else head
     else:
-        start, stop = (0, amount) if aligned else matched_blend_span(amount, side)
         for index, (left, right) in enumerate(zip(tail, head)):
-            if index < start:
-                yield left
-            elif index >= stop:
-                yield right
-            else:
-                alpha = (index - start + 1) / (stop - start + 1)
-                yield blend_frame(left, right, alpha, mode, 'source')
+            yield blend_frame(left, right, (index + 1) / (amount + 1), mode, 'source')
     yield from destination
 
 
@@ -352,18 +358,13 @@ def _mix_timeline_audio(audio, strips, cancel, layout='stereo', rate=RATE):
         audio /= peak
 
 
-def join_audio(source, destination, amount, mode, side, rate=RATE, *, aligned=False):
+def join_audio(source, destination, amount, mode, side, rate=RATE):
     if amount == 0:return np.concatenate((source,destination),axis=1)
     if mode == 'cut':
         return np.concatenate((source,destination[:,amount:]),axis=1) if side=='destination' else np.concatenate((source[:,:-amount],destination),axis=1)
-    frame_count = max(1, round(amount * FPS / rate))
-    first_frame, last_frame = (0, frame_count) if aligned else matched_blend_span(frame_count, side)
-    start, stop = (round(frame * amount / frame_count) for frame in (first_frame, last_frame))
-    left = source[:, -amount:]
-    right = destination[:, :amount]
-    alpha = np.linspace(0, 1, stop - start + 2, dtype=np.float32)[1:-1][None, :]
-    mixed = (1 - alpha) * left[:, start:stop] + alpha * right[:, start:stop]
-    return np.concatenate((source[:, :-amount], left[:, :start], mixed, destination[:, stop:]), axis=1)
+    alpha = np.linspace(0, 1, amount + 2, dtype=np.float32)[1:-1][None, :]
+    mixed = (1 - alpha) * source[:, -amount:] + alpha * destination[:, :amount]
+    return np.concatenate((source[:, :-amount], mixed, destination[:, amount:]), axis=1)
 
 
 def render_sequence(paths, options, output=None, preview=False, cancel=None, progress=None, audio_strips=()):
@@ -385,7 +386,9 @@ def render_sequence(paths, options, output=None, preview=False, cancel=None, pro
         limits=opts.get('_frame_limits',[])
         limit=int(limits[index]) if index<len(limits) else clip['frames']
         ids=opts.get('_shot_ids',range(len(clips)))
+        clip['video_crop'] = crop_for(opts, ids[index])
         clip['audio_mix']={**opts.get('source_audio',{}).get(ids[index],{}),'_solo_active':opts.get('source_audio_solo',False)}
+        clip['source_frames'] = clip['frames']
         clip['trim_start']=start
         clip['frames']=max(1,min(clip['frames']-start,limit))
     join_options=transitions(opts.get('_shot_ids',range(len(clips))),opts)
@@ -405,12 +408,28 @@ def render_sequence(paths, options, output=None, preview=False, cancel=None, pro
     rate = RATE if preview else int(opts.get('bake_sample_rate', RATE))
     layout = 'stereo' if preview else opts.get('bake_layout', 'stereo')
     audio_options = dict(all_streams=not preview, layout=layout, rate=rate)
-    audio=_audio(clips[0],cancel,**audio_options)
+    from .source_audio import shifted_strips
+    shifted = dict(shifted_strips(clips, joins, [clip['audio_mix'] for clip in clips]))
+
+    def linked_audio(index):
+        clip = clips[index]
+        if index in shifted:
+            return np.zeros((CHANNELS[layout], round(clip['frames']*rate/FPS)), dtype=np.float32)
+        return _audio(clip, cancel, **audio_options)
+
+    audio=linked_audio(0)
     report(10+round(10/len(clips)), 'Preparing source audio')
     for clip_index,(clip,amount,join) in enumerate(zip(clips[1:],joins,join_options),2):
-        images=_join(images,_frames(clip,width,height,cancel),amount,join['blend'],join['side'],aligned='playback_frames' in join)
-        audio=join_audio(audio,_audio(clip,cancel,**audio_options),round(amount*rate/FPS),join['blend'],join['side'],rate,aligned='playback_frames' in join)
+        images=_join(images,_frames(clip,width,height,cancel),amount,join['blend'],join['side'])
+        audio=join_audio(audio,linked_audio(clip_index - 1),round(amount*rate/FPS),join['blend'],join['side'],rate)
         report(10+round(10*clip_index/len(clips)), 'Preparing source audio')
+    # Moved strips use their own placement, independent of picture joins.
+    for index, (frame, first, frames) in shifted.items():
+        start = round(frame * rate / FPS)
+        if start < audio.shape[1]:
+            samples = _audio(dict(clips[index], trim_start=first, frames=frames), cancel, **audio_options)
+            length = min(samples.shape[1], audio.shape[1] - start)
+            audio[:, start:start + length] += samples[:, :length]
     if not preview:
         report(20, 'Mixing timeline audio')
         _mix_timeline_audio(audio, audio_strips, cancel, layout, rate)
@@ -481,13 +500,14 @@ def ensure_collection_sequences(root, records):
     added=[]
     for name in sorted(collections-existing):
         ident='shots-'+hashlib.sha256(name.encode()).hexdigest()[:20]
-        path=Path(root)/(ident+'.LTXD')
-        meta_path=Path(root)/(ident+'.meta.json')
+        from .project_paths import metadata, archive
+        from .revision_store import save
+        path=archive(root,ident)
+        meta_path=metadata(root,ident)
         if meta_path.exists():continue
         payload={'app':'ltx-director-director','projectVersion':9,'projectType':'shot_sequence','frames':[], 'shotSequence':dict(DEFAULTS)}
         meta={'id':ident,'name':'Shot Sequence','description':'Completed shots · continuous preview and WebM baking',
               'collection':name,'projectType':'shot_sequence','projectPath':str(path),'tags':[],'status':'','archived':False,'notes':[]}
-        path.write_text(json.dumps(payload)+'\n')
-        meta_path.write_text(json.dumps(meta,indent=2)+'\n')
+        save(Path(root),meta,payload,[])
         added.append(meta)
     return added

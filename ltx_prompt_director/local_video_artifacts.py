@@ -24,7 +24,7 @@ class VideoArtifacts:
         self.root = root
         self.latent_ready = latent_ready
         self.latent = root / 'starting-latent.safetensors'
-        self.frames = root / 'conditioning-frames'
+        self.frames = root / 'Conditioning'
         self.batches = []
         self.unit = None
         self.inside_video = False

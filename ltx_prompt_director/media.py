@@ -86,10 +86,23 @@ def unique_media_filename(filename: str, used_names: set[str]) -> str:
     return candidate
 
 
+def asset_category(name):
+    ext=Path(name).suffix.lower()
+    if ext=='.ltxd':
+        return 'Projects'
+    if ext in {'.mov','.mp4','.mkv','.webm','.avi','.m4v'}:
+        return 'Video'
+    if ext in {'.wav','.mp3','.m4a','.ogg','.flac','.opus','.aac','.aiff','.aif','.wma','.alac','.ac3'}:
+        return 'Audio'
+    return 'Images'
+
+
 def store_project_media_stream(stream, directory: Path, name: str, digest: str = "") -> Path:
     """Write an original into the project's media store without changing its bytes."""
     directory = Path(directory)
     name = safe_media_filename(name, 'media')
+    if directory.name=='Assets' and directory.parent.name.endswith(']'):
+        directory=directory/asset_category(name)
     if re.fullmatch(r'[0-9a-f]{64}', digest or ''):
         existing = directory / digest / name
         if existing.is_file():
@@ -103,6 +116,21 @@ def store_project_media_stream(stream, directory: Path, name: str, digest: str =
                 output.write(chunk)
                 hasher.update(chunk)
             output.close()
+            # Managed history keeps one immutable object per digest, including
+            # repeated group media submitted under different filenames.
+            assets = directory if directory.name == 'Assets' else directory.parent
+            if assets.name == 'Assets' and assets.parent.name.endswith(']'):
+                for category in ('', 'Images', 'Video', 'References', 'Audio', 'Artwork', 'references'):
+                    candidate = assets/category/hasher.hexdigest()
+                    if candidate.is_dir():
+                        for existing in candidate.iterdir():
+                            if existing.is_file() and existing.stat().st_size == temporary.stat().st_size:
+                                with existing.open('rb') as verify:
+                                    match = hashlib.sha256()
+                                    for block in iter(lambda:verify.read(1048576),b''):
+                                        match.update(block)
+                                    if match.digest()==hasher.digest():
+                                        return existing
             target = directory / hasher.hexdigest() / name
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.is_file():
@@ -117,6 +145,10 @@ def store_project_media(path: str | Path, directory: Path) -> Path:
     directory = Path(directory).resolve()
     if source.is_relative_to(directory):
         return source
+    if directory.name == 'Assets' and directory.parent.name.endswith(']'):
+        if source.is_relative_to(directory.parent) and 'Outputs' in source.parts:
+            return source
+        directory = directory / asset_category(source)
     with source.open('rb') as stream:
         return store_project_media_stream(stream, directory, source.name)
 

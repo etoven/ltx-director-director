@@ -1,5 +1,6 @@
 """Completed-shot ordering and rendering controls, using Director's existing player."""
 from __future__ import annotations
+from .director_controls import DirectorComboBox, DirectorButtonBox
 from .file_dialogs import choose_files
 import copy
 import hashlib
@@ -22,7 +23,7 @@ from .project_archive import materialize_source
 from .bake_export import FORMATS, RATES, HARDWARE, ffmpeg_path
 from .shot_sequence import FPS, bake_frame_range, MODES, settings, probe, render_sequence, shot_layout, independent_transitions, inherit_transitions
 from .shot_timeline import ShotTimeline, bake_marker_menu
-from .shot_preview_cache import PreviewCache, PreviewPriority, make_plan, source_identity
+from .shot_preview_cache import PreviewCache, PreviewPriority, make_plan
 from .local_latent_player import nearest_latent_index, read_latent_preview_image
 from .audio_scrub import AudioScrubber
 from .responsive_layout import ControlRow
@@ -58,7 +59,7 @@ def render_preview(shots,options,cancel,progress=None):
         raise
 
 
-def import_shots(paths, directory):
+def import_shots(paths, directory, *, in_place=False):
     directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
     result=[]
     for path in paths:
@@ -67,7 +68,8 @@ def import_shots(paths, directory):
             raise ValueError(f'Choose a completed movie: {source.name}')
         dest=directory/(uuid4().hex+'-'+safe_media_filename(source.name,'shot'))
         try:
-            shutil.copy2(source,dest)
+            if in_place:dest=source
+            else:shutil.copy2(source,dest)
             info=probe(dest)
             kind,preview,_,_=prepare_media(str(dest))
             shot=Segment(source.name,str(dest),preview,kind,'start','',info['frames']/24,
@@ -78,6 +80,7 @@ def import_shots(paths, directory):
             shot._media_digest=digest.hexdigest()
             result.append(shot)
         except Exception:
+            if in_place:raise
             dest.unlink(missing_ok=True)
             # Remove earlier copies when a batch import fails before it can be committed.
             for shot in result:Path(shot.media_path).unlink(missing_ok=True)
@@ -103,9 +106,15 @@ class ShotSequencePanel(QWidget):
         self.owner=owner;self._revision=0;self._cancel=None;self._populating=False
         self._signature=None;self._baking=False;self.cache_percent=0
         self.cache=PreviewCache();self._plan=None;self._worker_running=False
+        self._plan_running = False
+        self._plan_pending = None
+        self._plan_inputs = None
         self._active=False;self._pending=False;self._pending_position=0
         self._desired_playing=False;self._installing=False;self._available_frames=0;self._waiting_position=False
-        self._seek_target = None
+        self._seek_deadline = 0.
+        self._at_end = self._seeking_transport = False
+        self._requested_part = None
+        self._audition_until = 0.
         self._staged_preview = None
         self._priority = None
         self._focused_frames = None
@@ -149,6 +158,8 @@ class ShotSequencePanel(QWidget):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(2)
         self.shots=ShotTimeline();self.shots.source_owner=owner
+        from .sequence_crop import track_button
+        self.shots.crop_tool = track_button(owner, self.shots)
         self.shots.canvas.bake_drag.moved.connect(self.move_bake_marker)
         self.shots.bake_marker_requested.connect(self.show_bake_marker_menu)
         self.shots.movies_dropped.connect(self.add_paths)
@@ -161,6 +172,9 @@ class ShotSequencePanel(QWidget):
         self.shots.trim_requested.connect(self.trim_shot)
         self.shots.overlap_requested.connect(self.move_strip)
         self.shots.overlap_preview_requested.connect(self.preview_strip_move)
+        from .shot_detection import scan
+        self.shot_scans = set()
+        self.shots.detect_requested.connect(lambda ident: scan(self, ident))
         self.shots.split_requested.connect(self.split_shot)
         self.shots.remove_requested.connect(self.remove)
         self.shots.order_changed.connect(self.order_changed)
@@ -231,10 +245,9 @@ class ShotSequencePanel(QWidget):
         self.shots.frame_seek_requested.connect(self.step_sequence)
         self.shots.scrub_started.connect(self.begin_sequence_scrub)
         self.shots.scrub_finished.connect(self._audio_scrub.end)
-        self.preview.player.positionChanged.connect(self.sequence_position_changed)
-        self.preview.player.playbackStateChanged.connect(self.sequence_playback_changed)
+        owner.audio_panel.transport.playing_changed.connect(self.transport_state_changed)
         self.preview.player.mediaStatusChanged.connect(self.handle_preview_media_status, Qt.ConnectionType.QueuedConnection)
-        owner.audio_panel.transport.position_changed.connect(self.follow_uncached_position)
+        owner.audio_panel.transport.position_changed.connect(self.follow_transport)
         self.summary=QLabel('No shots yet')
         inspector_layout.addWidget(self.summary)
         self.bake_progress=QProgressBar()
@@ -301,17 +314,20 @@ class ShotSequencePanel(QWidget):
         if self._drag_cancel:self._drag_cancel.set()
         self._priority = None
         self._focused_frames = None
+        self._requested_part = None
+        self._at_end = False
+        self._waiting_position = True
         self._pending_overlay = None
         self._latent_lookup_at = 0
         self._latent_sample = None
         self._latent_request = self._latent_target = self._latent_ready = None
         self._audio_scrub.cancel()
+        self._audition_until = 0.
         self._revision+=1
         self._build_timer.stop()
         if self._cancel:self._cancel.set()
         self._cancel=None
         self._available_frames = 0
-        self._seek_target = None
         self._staged_preview = None
         self._decoder_seek_timer.stop()
         if not self.owns_preview:
@@ -331,7 +347,7 @@ class ShotSequencePanel(QWidget):
 
     def deactivate(self):
         self._active=False;self._pending=False;self._desired_playing=False;self._pending_position=0
-        self.invalidate();self._signature=None;self._plan=None;self.set_coverage([])
+        self.invalidate();self._signature=None;self._plan=None;self._plan_pending=None;self._plan_inputs=None;self.set_coverage([])
 
     def refresh(self):
         from .source_audio import sequence_solo
@@ -339,8 +355,11 @@ class ShotSequencePanel(QWidget):
         opts.update(self.owner.project_output())
         opts["source_audio_solo"]=sequence_solo(self.owner,self.sequence_shots)
         self.owner.shot_sequence_settings=opts
+        for tool in (self.shots.crop_tool, getattr(self.owner,'track_crop_button',None)):
+            if tool:
+                tool.setChecked(bool(opts.get('track_crop')))
         tags=self.owner.project_status_tags()
-        signature=(self.owner.workspace_revision,tuple((s.id,s.media_path,s.duration,s.name,s.preview_path,source_identity(s)) for s in self.sequence_shots),tuple(opts.items()),tuple((t["name"],t["color"]) for t in tags))
+        signature=(self.owner.workspace_revision,tuple((s.id,s.media_path,s.duration,s.name,s.preview_path,s.trim_start,s.media_duration_frames,getattr(s, "_media_digest", ""),getattr(s, "_archive_source", None)) for s in self.sequence_shots),copy.deepcopy(opts),tuple((t["name"],t["color"]) for t in tags))
         if signature==self._signature:
             self.shots.sync_source_audio()
             return
@@ -379,30 +398,62 @@ class ShotSequencePanel(QWidget):
         self.sync_transition_controls()
         joins,total=shot_layout(self.sequence_shots,opts)
         self.summary.setText(f'{len(self.sequence_shots)} shots · {total/24:.2f}s · per-shot transitions · audio included')
-        plan=make_plan(copy.deepcopy(self.sequence_shots),opts)
-        changed=self._plan is None or plan.signature!=self._plan.signature
-        self._plan=plan
-        # A split can leave the assembled frames identical while introducing a
-        # new strip ID. Populate its thumbnails/waveform without rebuilding.
-        def load_strips():
+        preview_fields = ('width', 'height', 'blend', 'overlap', 'side', 'shot_transitions',
+                          'source_audio', 'source_audio_solo', 'track_crop', 'strip_crops')
+        plan_inputs = (*signature[:2], {key: opts.get(key) for key in preview_fields})
+        if plan_inputs == self._plan_inputs:
+            return
+        self.invalidate()
+        self._plan = None
+        self._plan_inputs = copy.deepcopy(plan_inputs)
+        self.set_coverage([])
+        self._plan_pending = (self._plan_inputs, copy.deepcopy(self.sequence_shots), copy.deepcopy(opts))
+        self._start_preview_plan()
+
+    def _start_preview_plan(self):
+        if self._plan_running or self._plan_pending is None:
+            return
+        signature, shots, options = self._plan_pending
+        self._plan_pending = None
+        self._plan_running = True
+        missing_strips = {shot.id for shot in shots if not self.shots.has_strip(shot.id)}
+
+        def load():
+            plan = make_plan(shots, options)
+            keys = {plan.shot_sources[ident] for ident in missing_strips}
             available = self.cache.thumbnails(plan)
-            for key in plan.sources.keys() - available.keys():
+            for key in keys - available.keys():
                 strip = self.cache.workfiles.read_strip(key)
                 if strip:
                     available[key] = strip
-            return available
-        def install_strips(strips):
-            if self._plan is plan:
-                for key,(images,peaks) in strips.items():
-                    self.install_thumbnails(plan,key,images,peaks)
-        if plan.sources:
-            self.owner.start_disk_job(load_strips, (), install_strips, lambda _:None, activity=False)
-        if changed:
-            self._pending_position=min(self._pending_position,round(plan.count/24*1000))
-            self.invalidate()
-            self.set_coverage(self.cache.coverage(plan))
-            self._pending=bool(plan.parts)
-            if self._active and self._pending:self._build_timer.start()
+            return plan, available, self.cache.coverage(plan)
+
+        def finish(value=None, error=None):
+            self._plan_running = False
+            if signature is self._plan_inputs:
+                if value is not None:
+                    plan, strips, coverage = value
+                    self._plan = plan
+                    for key, (images, peaks) in strips.items():
+                        self.install_thumbnails(plan, key, images, peaks)
+                    self.set_coverage(coverage)
+                    if self.owns_preview and plan.count and not self._playhead_first:
+                        audio = self.owner.audio_panel.transport
+                        if audio.playing:
+                            self.follow_transport(audio.position)
+                        else:
+                            self.seek_cached_position(self._pending_position)
+                    self._pending = bool(plan.parts)
+                    if self._active and self._pending:
+                        self._build_timer.start()
+                elif error:
+                    self.playback_panel.empty.setText(str(error))
+                    self.playback_panel.play.setToolTip(str(error))
+                    self._signature = self._plan_inputs = None
+            self._start_preview_plan()
+
+        self.owner.start_disk_job(load, (), finish, lambda error: finish(error=error),
+                                  activity=False, pool=self._drag_pool, allow_close_on_error=True)
 
     def options_changed(self,*_):
         if self._populating:return
@@ -483,7 +534,7 @@ class ShotSequencePanel(QWidget):
             self.sequence_shots[position:position]=shots
             self.owner.refresh_timeline();self.refresh();self.owner.mark_dirty()
             if shots:self.shots.setCurrentRow(position)
-        self.owner.start_disk_job(import_shots,(list(paths),self.owner.project_media_directory()/'videos'),imported,
+        self.owner.start_disk_job(import_shots,(list(paths),self.owner.project_media_directory()/'Video'),imported,
                                  lambda message:QMessageBox.warning(self,'Shot import failed',message))
 
     def replace_paths(self,paths,target_id):
@@ -522,7 +573,7 @@ class ShotSequencePanel(QWidget):
             self.owner.shot_sequence_settings=inherit_transitions([shot.id for shot in shots[1:]],self.owner.shot_sequence_settings,target_id)
             self.sequence_shots[location:location+1]=shots
             self.owner.refresh_timeline();self.shots.setCurrentRow(location);self.owner.mark_dirty()
-        self.owner.start_disk_job(import_shots,(list(paths),self.owner.project_media_directory()/'videos'),imported,
+        self.owner.start_disk_job(import_shots,(list(paths),self.owner.project_media_directory()/'Video'),imported,
                                  lambda message:QMessageBox.warning(self,'Shot replacement failed',message))
 
     def refresh_status_colors(self, tags):
@@ -603,12 +654,30 @@ class ShotSequencePanel(QWidget):
     def export_segment(self,ident):
         for index,shot in enumerate(self.sequence_shots):
             if shot.id==ident:
-                self.owner.export_segment(shot,index+1)
+                from .local_sequence_crop import crop_for
+                opts = self.options()
+                if not crop_for(opts, ident):
+                    self.owner.export_segment(shot,index+1)
+                    return
+                for key in ('bake_start_frame','bake_end_frame'):
+                    opts.pop(key,None)
+                kind = opts.get('bake_format','webm')
+                if not FORMATS[kind].video:
+                    kind = opts['bake_format'] = 'webm'
+                path = self.owner.next_export_path(
+                    f'{self.owner.current_project_name} - Segment {index+1:02d}.{FORMATS[kind].suffix}')
+                self.owner.start_disk_job(render_shots, ([copy.deepcopy(shot)], opts, str(path)),
+                    lambda _: self.owner.record_export(path), lambda error: self.owner.export_failed(path,error),
+                    serialized=True, activity=('Export cropped video',shot.name))
                 return
 
     def pause_for_edit(self):
         self._desired_playing=False
+        self._audition_until = 0.
         self._audio_scrub.cancel()
+        self.preview._initial_media_autoplay = False
+        if self.owner.audio_panel.transport.playing:
+            self.owner.audio_panel.transport.pause()
         self.playback_panel.player.pause()
 
     def trim_shot(self,ident,start,end):
@@ -702,6 +771,8 @@ class ShotSequencePanel(QWidget):
         right.trim_start=int(shot.trim_start or 0)+frame;right.duration=(count-frame)/24;right.shot_trimmed=True
         shot.duration=frame/24;shot.shot_trimmed=True
         opts=independent_transitions([s.id for s in self.sequence_shots],self.owner.shot_sequence_settings)
+        from .local_sequence_crop import inherit_crop
+        inherit_crop(opts, shot.id, right.id)
         joins=dict(opts['shot_transitions']);joins[right.id]=dict(joins[shot.id])
         joins[shot.id]=dict(blend='cut',overlap=0.0,side='source')
         statuses=dict(opts.get('shot_statuses',{}))
@@ -717,12 +788,12 @@ class ShotSequencePanel(QWidget):
         self._audio_scrub.cancel()
         self._installing = False
         self._available_frames = 0
-        self._seek_target = None
         self._pending_overlay = None
 
     def begin_sequence_scrub(self):
         if not self._desired_playing:
             self._audio_scrub.begin()
+            self._audio_scrub.resume = False
 
     def seek_decoder(self):
         if self.owns_preview and self.preview._memory_preview and not self._waiting_position and not self._installing:
@@ -735,24 +806,32 @@ class ShotSequencePanel(QWidget):
         self.pause_for_edit()
         self.seek_sequence(milliseconds)
 
+    def request_cached_preview(self):
+        if not self._plan or not self._plan.parts:
+            return
+        if self._worker_running and self._cancel is not None and not self._cancel.is_set():
+            return
+        self._pending = True
+        if not self._build_timer.isActive():
+            self._build_timer.start(0)
+
     def seek_sequence(self,milliseconds,audible=False):
         self.owner.activate_editing_preview()
         if self.owner.workspace_engine!='shot_sequence':
-            self.owner.grouped_sequence.activate_timeline(milliseconds/1000,self.owner.audio_panel.transport.playing)
+            self.owner.grouped_sequence.activate_timeline(milliseconds/1000,self.owner.audio_panel.transport.playing, audible=audible)
             return
         if self.owner.workspace_engine == 'shot_sequence':
             cast = getattr(self.owner, 'cast_preview', None)
             if self.owns_preview and cast and cast.command('seek', milliseconds / 1000):
                 return
-            self.owner.activate_editing_preview()
-            self.owner.project_preview_dock.show()
-            self.owner.project_preview_dock.raise_()
+            if not self.owner.project_preview_dock.isVisible():
+                self.owner.project_preview_dock.show()
+                self.owner.project_preview_dock.raise_()
             if not self.preview._memory_preview:
                 self.preview.play.setEnabled(bool(self.sequence_shots))
                 self.preview.export.setEnabled(bool(self.sequence_shots) and not self._baking)
                 self.preview.title.setText('Shot Sequence · RAM preview')
-                self._pending = True
-                self._build_timer.start(0)
+                self.request_cached_preview()
         self.seek_cached_position(milliseconds, audible)
 
     def seek_cached_position(self, milliseconds, audible=False):
@@ -760,20 +839,27 @@ class ShotSequencePanel(QWidget):
         duration = self._plan.count if self._plan else round(self.shots.total * 24)
         if duration:
             milliseconds = min(milliseconds, round((duration-1)/24*1000))
+        self._at_end = False
         self._pending_position = max(0, milliseconds)
-        self._seek_target = self._pending_position
+        self._seek_deadline = time.monotonic() + .35
+        self._audition_until = time.monotonic() + .35 if audible and not self._desired_playing else 0.
         self._latent_lookup_at = 0
         self._waiting_position = self._pending_position >= self._available_frames / 24 * 1000
         self.shots.set_playhead(self._pending_position)
-        self.owner.audio_panel.transport.seek(self._pending_position, audible=audible)
+        audio = self.owner.audio_panel.transport
+        audio.duration = max(audio.duration, round(duration * 1000 / 24))
+        self._seeking_transport = True
+        try:
+            audio.seek(self._pending_position, audible=audible)
+        finally:
+            self._seeking_transport = False
         if self._waiting_position and self._staged_preview:
             data, frames = self._staged_preview
             if self._pending_position < frames / 24 * 1000:
                 self.install_preview(data, frames, immediate=True)
                 return
+        self.prioritize_playhead(force=True)
         if self._waiting_position:
-            if self._priority:
-                self._priority.request(round(self._pending_position * 24 / 1000))
             self.show_uncached_frame()
         else:
             self.update_pending_preview()
@@ -800,6 +886,7 @@ class ShotSequencePanel(QWidget):
                 self._decoder_seek_timer.start()
         elif audible:
             self._audio_scrub.seek(self._pending_position)
+            self._audio_scrub.resume = False
         else:
             self.preview.seek_to(self._pending_position)
 
@@ -834,7 +921,7 @@ class ShotSequencePanel(QWidget):
                 following = cursor + durations[row]
             if cursor <= position < following and segment.kind == 'image':
                 archive = getattr(segment, '_archive_source', None)
-                if archive or any(p and Path(p).is_file() for p in (segment.media_path, segment.preview_path)):
+                if archive or segment.media_path or segment.preview_path:
                     anchor = following if segment.role == 'end' else cursor
                     canvas = self.owner.conditioning_encoder_size()
                     crop = self.owner.render_group_definition(segment.render_group).get('engine') != 'minimax_references'
@@ -936,7 +1023,13 @@ class ShotSequencePanel(QWidget):
             closest = min(previews, default=None)
             key, image = (('thumbnail', closest[1]), closest[2].toImage()) if closest else (
                 'empty', None)
-        token = ('pending', key)
+        from .local_sequence_crop import box_for, crop_for
+        current = next((c['id'] for c in self.shots.clips if c['start'] <= position < c['end']), None)
+        crop = crop_for(self.owner.shot_sequence_settings, current)
+        token = ('pending', key, crop)
+        if self._pending_overlay != token and crop and image and not image.isNull():
+            x,y,r,b = box_for(crop,image.width(),image.height())
+            image = image.copy(x,y,r-x,b-y)
         if self._pending_overlay != token:
             self.draw_pending_preview(image, token, pending=not (sample and event['media'] == 'anchor'))
 
@@ -973,59 +1066,83 @@ class ShotSequencePanel(QWidget):
 
     def show_uncached_frame(self):
         self.update_pending_preview()
+
+    def start_transport(self):
         audio = self.owner.audio_panel.transport
-        if self._waiting_position and self._desired_playing and not audio.timer.isActive():
-            audio.position = self._pending_position
+        duration = self._plan.count / 24 if self._plan is not None else self.shots.total
+        if not audio.playing and duration > 0:
+            audio.duration = max(audio.duration, round(duration * 1000))
+            audio.seek(self._pending_position)
             audio.play()
 
-    def follow_uncached_position(self, milliseconds):
+    def transport_state_changed(self, playing):
+        if not self.owns_preview:
+            return
+        self._desired_playing = playing
+        self.preview._initial_media_autoplay = False
+        if not playing:
+            self._audition_until = 0.
+            self._audio_scrub.cancel()
+            self._requested_part = None
+            if self._priority:
+                self._priority.request()
+            self.preview.player.pause()
+        self.preview.set_playing_controls(playing)
+
+    def prioritize_playhead(self, *, force=False):
+        if not self._priority or not self._plan or not self._plan.parts:
+            return
+        frame = min(self._plan.count - 1, self._pending_position * 24 // 1000)
+        index = self._plan.part_index(frame)
+        if not force and index == self._requested_part:
+            return
+        self._requested_part = index
+        upcoming = index + 1
+        ahead = None
+        if upcoming < len(self._plan.parts):
+            next_frame = self._plan.parts[upcoming].start
+            if next_frame >= self._available_frames:
+                ahead = next_frame
+        self._priority.request(frame if frame >= self._available_frames else None, ahead)
+
+    def follow_transport(self, milliseconds):
+        # A decoder can report zero or stop at any prefix boundary. Only the
+        # elapsed transport clock and explicit seeks can move this playhead.
         audio = self.owner.audio_panel.transport
-        if not self.owns_preview or not audio.timer.isActive() or not self._desired_playing:
+        if (not self.owns_preview or not self._desired_playing or not audio.playing
+                or self._seeking_transport):
             return
-        if not (self._waiting_position or self._installing):
+        count = self._plan.count if self._plan is not None else round(self.shots.total * 24)
+        if not count:
             return
-        duration = round((self._plan.count if self._plan else 0) * 1000 / 24)
-        if duration and milliseconds >= duration:
-            self._desired_playing = False
-            self.preview.set_playing_controls(False)
+        if milliseconds >= round(count * 1000 / 24):
             audio.pause()
-            milliseconds = duration
+            self.seek_cached_position(round((count - 1) * 1000 / 24))
+            self._at_end = True
+            return
         self._pending_position = milliseconds
-        self._seek_target = milliseconds
-        self.shots.set_playhead(milliseconds, follow=True)
-        self.update_pending_preview()
-
-    def sequence_position_changed(self,milliseconds):
-        if not self.owns_preview:return
-        if self._audio_scrub.active:return
-        if self.preview._memory_preview and not self._installing and not self._waiting_position:
-            if self._seek_target is not None:
-                if abs(milliseconds - self._seek_target) > 85:
-                    return
-                self._seek_target = None
-            self._pending_position=milliseconds
-            self.update_pending_preview()
-            self.shots.set_playhead(milliseconds,follow=self.playback_panel.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState)
-            audio=self.owner.audio_panel.transport
-            audio.position=milliseconds
-            audio.sync(self.playback_panel.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState)
-            audio.position_changed.emit(milliseconds)
-
-    def sequence_playback_changed(self,state):
-        if not self.owns_preview:return
-        if self._audio_scrub.active:return
-        if (self._installing or self._waiting_position) and state != QMediaPlayer.PlaybackState.PlayingState:
+        if self.owner.workspace_engine != 'shot_sequence':
+            self.shots.set_playhead(milliseconds, follow=True)
+        if self._plan is None:
             return
-        if not self._installing:
-            self._desired_playing=state==QMediaPlayer.PlaybackState.PlayingState
-        audio=self.owner.audio_panel.transport
-        if state==QMediaPlayer.PlaybackState.PlayingState:
-            # The movie is the clock once its cached preview is playing.
-            audio.timer.stop();audio.audition.stop()
-            if not audio.playing:
-                audio.playing=True;audio.playing_changed.emit(True)
-        else:
-            audio.pause()
+        self.prioritize_playhead()
+        if self._installing:
+            self.preview._initial_media_position = milliseconds
+            return
+        if milliseconds >= self._available_frames * 1000 / 24:
+            self._waiting_position = True
+            if self._staged_preview and milliseconds < self._staged_preview[1] * 1000 / 24:
+                self.install_preview(*self._staged_preview, immediate=True)
+                return
+        elif self.preview._memory_preview and not self._decoder_seek_timer.isActive():
+            player = self.preview.player
+            stopped = player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
+            if (stopped or abs(player.position() - milliseconds) > 250) and time.monotonic() >= self._seek_deadline:
+                self._seek_deadline = time.monotonic() + .35
+                self.preview.seek_to(milliseconds)
+                if stopped:
+                    player.play()
+        self.update_pending_preview()
 
     def handle_preview_media_status(self, status):
         if status == self.preview.player.mediaStatus():
@@ -1043,24 +1160,22 @@ class ShotSequencePanel(QWidget):
                     self.preview.player.pause()
                     self.show_uncached_frame()
                 else:
-                    self.preview.seek_to(self._pending_position)
-        elif status == QMediaPlayer.MediaStatus.EndOfMedia and self._available_frames < (self._plan.count if self._plan else 0):
-            if self._audio_scrub.active or self._installing or self._waiting_position or not self._desired_playing:
-                return
-            # Resume from the end of the old prefix once a longer prefix is ready.
-            self._pending_position = round(self._available_frames / 24 * 1000)
-            self._seek_target = self._pending_position
-            self._waiting_position = True
-            if self._staged_preview and self._pending_position < self._staged_preview[1] / 24 * 1000:
-                self.install_preview(*self._staged_preview, immediate=True)
-            else:
-                self.show_uncached_frame()
+                    self._seek_deadline = time.monotonic() + .35
+                    if not self._desired_playing and time.monotonic() < self._audition_until:
+                        self._audio_scrub.seek(self._pending_position)
+                        self._audio_scrub.resume = False
+                    else:
+                        self.preview.seek_to(self._pending_position)
+                        if self._desired_playing and self.owner.audio_panel.transport.playing:
+                            self.preview.player.play()
+                        else:
+                            self.preview.player.pause()
 
     def install_thumbnails(self,plan,key,images,peaks):
         identity=plan.sources.get(key)
         if identity is None:return
         for shot in self.sequence_shots:
-            if source_identity(shot)==source_identity(identity):
+            if plan.shot_sources.get(shot.id) == key and not self.shots.has_strip(shot.id):
                 total=max(1,round(identity.duration*24))
                 start=int(shot.trim_start or 0);end=start+max(1,round(shot.duration*24))
                 # Source workfiles are shared by all trims and split pieces.
@@ -1074,15 +1189,19 @@ class ShotSequencePanel(QWidget):
     def install_preview(self, data, frames, *, immediate=False):
         if not data or not self.owns_preview:
             return
+        if self.preview._memory_preview and frames <= self._available_frames:
+            return
         available_until = frames / 24 * 1000
         if self._pending_position >= available_until:
             if self._plan and frames == self._plan.count and not self._desired_playing:
                 self._pending_position = round((frames - 1) / 24 * 1000)
             else:
-                # An incomplete prefix must never clamp a requested seek.
+                # Keep the newest prefix for backward scrubs without moving the head.
+                if not self._staged_preview or frames > self._staged_preview[1]:
+                    self._staged_preview = (data, frames)
                 return
         if (not immediate and self.preview._memory_preview and self._desired_playing
-                and self._available_frames / 24 * 1000 - self._pending_position > 350):
+                and self._pending_position < self._available_frames * 1000 / 24):
             self._staged_preview = (data, frames)
             return
         self._staged_preview = None
@@ -1091,12 +1210,11 @@ class ShotSequencePanel(QWidget):
         self._audio_scrub.cancel()
         self._available_frames = frames
         self._waiting_position = False
-        self._seek_target = self._pending_position
         self._installing=True
         self.owner.timeline_preview.restore_preview_audio()
         self.playback_panel.set_memory_video('Shot Sequence · continuous preview',data,
                                       min(self._pending_position,max(0,round(frames/24*1000)-1)),
-                                      autoplay=self._desired_playing)
+                                      autoplay=False)
         self.playback_panel.export.setEnabled(not self._baking)
         self.playback_panel.set_export_bake(self.owner.workspace_engine == "shot_sequence")
         self.update_pending_preview()
@@ -1175,8 +1293,17 @@ class ShotSequencePanel(QWidget):
         return copy.deepcopy(shots), opts
 
     def build_preview(self):
+        if self._plan is None and (self._plan_running or self._plan_pending):
+            if self._at_end:
+                self.seek_cached_position(0)
+            self._desired_playing = True
+            self.start_transport()
+            return
         if not self._plan or not self._plan.parts:return
+        if self._at_end:
+            self.seek_cached_position(0)
         self._desired_playing=True
+        self.start_transport()
         if self._staged_preview and self._pending_position < self._staged_preview[1] / 24 * 1000:
             self.install_preview(*self._staged_preview, immediate=True)
             return
@@ -1194,27 +1321,33 @@ class ShotSequencePanel(QWidget):
 
     def toggle_sequence_playback(self):
         self._audio_scrub.cancel()
-        if self.preview._memory_preview and not self._waiting_position and not self._installing:
-            self._desired_playing=self.playback_panel.player.playbackState()!=QMediaPlayer.PlaybackState.PlayingState
-            self.playback_panel.toggle_playback()
-        elif self._desired_playing or self.owner.audio_panel.transport.playing:
-            self._desired_playing=False
-            self.preview._initial_media_autoplay=False
-            self.preview.player.pause()
-            self.owner.audio_panel.transport.pause()
-        else:self.build_preview()
+        if self._desired_playing or self.owner.audio_panel.transport.playing:
+            self.pause_for_edit()
+        else:
+            self.build_preview()
         self.playback_panel.set_playing_controls(self._desired_playing)
 
     def _start_cached_preview(self):
         if self._playhead_first:return
         if not self._active or not self._pending or not self._plan or not self._plan.parts:return
+        if self.preview._memory_preview and self._available_frames == self._plan.count:
+            self._pending = False
+            return
         if self._worker_running:return # latest revision starts after the cancelled job returns
         plan=self._plan;revision=self._revision
-        self._pending=False;self._worker_running=True
+        self._pending=False
+        if self._staged_preview and self._staged_preview[1] == self._plan.count:
+            return
+        cached = self.cache.memory_get(('assembled', plan.signature))
+        if cached is not None:
+            self.cache_percent = 100
+            self.install_preview(cached, plan.count)
+            return
+        self._worker_running=True
         cancel=threading.Event();self._cancel=cancel
         priority = self._priority = PreviewPriority()
-        if self._waiting_position:
-            priority.request(round(self._pending_position * 24 / 1000))
+        if self._waiting_position or self._desired_playing:
+            self.prioritize_playhead(force=True)
         self.playback_panel.play.setEnabled(True)
         progress=RenderProgress(self)
         def cache_progress(value,stage):
@@ -1224,10 +1357,14 @@ class ShotSequencePanel(QWidget):
         progress.updated.connect(cache_progress,Qt.ConnectionType.QueuedConnection)
         coverage=self.cache.coverage(plan)
         self.set_coverage(coverage)
+        coverage_timer = QTimer(progress)
+        coverage_timer.setSingleShot(True)
+        coverage_timer.setInterval(100)
+        coverage_timer.timeout.connect(lambda: self.set_coverage(coverage) if revision == self._revision else None)
         def region(index):
             if revision!=self._revision:return
             start,end,_=coverage[index];coverage[index]=(start,end,True)
-            self.set_coverage(coverage)
+            if not coverage_timer.isActive():coverage_timer.start()
         progress.region.connect(region,Qt.ConnectionType.QueuedConnection)
         progress.thumbnail.connect(lambda key,images,peaks:self.install_thumbnails(plan,key,images,peaks) if revision==self._revision else None,Qt.ConnectionType.QueuedConnection)
         progress.partial.connect(lambda data,frames:self.install_preview(data,frames) if revision==self._revision else None,Qt.ConnectionType.QueuedConnection)
@@ -1237,6 +1374,7 @@ class ShotSequencePanel(QWidget):
                 self.update_pending_preview()
         progress.focused.connect(install_focused, Qt.ConnectionType.QueuedConnection)
         def finish():
+            coverage_timer.stop()
             progress.deleteLater();self._worker_running=False
             if revision==self._revision:
                 self._cancel = self._priority = None
@@ -1245,6 +1383,7 @@ class ShotSequencePanel(QWidget):
         def ready(data):
             finish()
             if revision!=self._revision or data is None:return
+            self.set_coverage(self.cache.coverage(plan))
             self.cache_percent=100;self.playback_panel.play.setToolTip('Play the assembled sequence')
             self.install_preview(data,plan.count)
         def failed(message):
@@ -1263,12 +1402,13 @@ class ShotSequencePanel(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle('Export combined video')
         form = QFormLayout(dialog)
+        form.setContentsMargins(24, 24, 24, 24)
         saved = self.owner.shot_sequence_settings
         width, height = self.owner.conditioning_encoder_size()
         size = saved.get('bake_size', (width, height))
 
         def choice(label, items, current):
-            combo = QComboBox(dialog)
+            combo = DirectorComboBox(dialog)
             combo.setAccessibleName(label)
             for caption, value in items:
                 combo.addItem(caption, value)
@@ -1383,15 +1523,18 @@ class ShotSequencePanel(QWidget):
         if count:
             first, last = bake_frame_range(saved, count)
             form.addRow('Timeline frames', QLabel(f'{first + 1} – {last + 1}  ·  {(last-first+1)/FPS:.2f} s'))
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons = DirectorButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText('Export')
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         if probe.state() != QProcess.ProcessState.NotRunning:
+            # Keep the probe alive until Qt reaps it without blocking the dialog.
+            probe.finished.disconnect(encoder_list_ready)
+            probe.setParent(self)
+            probe.finished.connect(probe.deleteLater)
             probe.kill()
-            probe.waitForFinished(1000)
         if not accepted:
             return
         saved = self.owner.shot_sequence_settings
@@ -1416,8 +1559,17 @@ class ShotSequencePanel(QWidget):
         if 'bake_size' in opts:
             opts['width'], opts['height'] = opts['bake_size']
         audio_panel = self.owner.audio_panel
-        audio_strips = copy.deepcopy(audio_panel.monitoring_clips()) if audio_panel.enabled.isChecked() else []
         kind = opts.get('bake_format', 'webm')
+        from .audio_tracks import FINAL_ONLY
+        from .source_audio import sequence_solo
+        # Resolve Solo across both buses before excluding conditioning tracks.
+        # An explicit solo auditions the original, even for a percentage lane.
+        solo = sequence_solo(self.owner, paths)
+        opts['source_audio_solo'] = solo
+        audio_strips = []
+        if audio_panel.enabled.isChecked():
+            audio_strips = [copy.deepcopy(c) for c in audio_panel.clips
+                            if not c.muted and (c.solo if solo else c.regeneration == FINAL_ONLY)]
         path = self.owner.next_export_path(f"{self.owner.current_project_name or 'Shot Sequence'}.{FORMATS[kind].suffix}")
         self.owner.statusBar().showMessage(f'Exporting {FORMATS[kind].suffix.upper()} with the timeline audio mix…')
         self._baking=True;self.playback_panel.combined_export.setEnabled(False)
@@ -1431,4 +1583,15 @@ class ShotSequencePanel(QWidget):
         def failed(message):
             self.bake_progress.setFormat('Final bake · failed · %p%')
             finish();self.bake_progress.hide();self.owner.export_failed(path,message)
-        self.owner.start_disk_job(render_shots,(paths,opts,str(path),False,None,progress.updated.emit,audio_strips),ready,failed,serialized=True)
+        args = (paths,opts,str(path),False,None,progress.updated.emit,audio_strips)
+        if FORMATS[kind].video:
+            from .revision_jobs import final_bake
+            from .ui import project_library_path
+            if not self.owner.current_project_id:
+                self.owner.save_library_project(automatic=True)
+            meta = dict(id=self.owner.current_project_id, name=self.owner.current_project_name)
+            snapshot = self.owner.project_payload(include_media=False)
+            self.owner.start_disk_job(final_bake,(render_shots,args,project_library_path(),meta,snapshot,
+                                      copy.deepcopy(self.owner.segments)),ready,failed,serialized=True)
+        else:
+            self.owner.start_disk_job(render_shots,args,ready,failed,serialized=True)

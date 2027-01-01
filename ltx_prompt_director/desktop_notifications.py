@@ -28,6 +28,7 @@ class Notice:
 class DesktopNotifications(QObject):
     dismissed = Signal(str)
     activated = Signal()
+    report_requested = Signal()
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -62,6 +63,8 @@ class DesktopNotifications(QObject):
         if signal == 'ActionInvoked':
             if value == 'default':
                 self.activated.emit()
+            elif value == 'organization-report' and self.entries[key].sent and self.entries[key].sent[5]:
+                self.report_requested.emit()
             return
         entry = self.entries[key]
         entry.desktop_id = 0
@@ -72,9 +75,9 @@ class DesktopNotifications(QObject):
         else:
             self.dismissed.emit(key)
 
-    def publish(self, key, domain, title, state, percent, stage, running):
+    def publish(self, key, domain, title, state, percent, stage, running, *, report=False):
         entry = self.entries.setdefault(key, Notice())
-        content = domain, title, state, round(percent) if percent is not None else None, stage, running
+        content = domain, title, state, round(percent) if percent is not None else None, stage, report, running
         if entry.content != content:
             entry.content = content
             if not self.flush_timer.isActive():
@@ -116,18 +119,18 @@ class DesktopNotifications(QObject):
             return
         if not self.connection or entry.sent == content:
             return
-        domain, title, state, percent, stage, running = content
+        domain, title, state, percent, stage, report, running = content
         variant = self.glib.Variant
         entry.sent = content
         if running and self.kde_jobs and not entry.desktop_id:
             props = {'title': variant('s', f'{domain} · {title}'),
                      'infoMessage': variant('s', stage or state)}
-            # Plasma uses zero for indeterminate progress, including a job returned to the queue.
+            props['suspended'] = variant('b', state in {'Waiting', 'Queued'})
             props['percent'] = variant('u', max(0, min(100, percent or 0)))
             if entry.view:
                 self.call(JOBS, entry.view, VIEW, 'update', '(a{sv})', (props,))
                 return
-            hints = dict(props, immediate=variant('b', True), transient=variant('b', True))
+            hints = dict(props, transient=variant('b', True))
             hints['application-display-name'] = variant('s', 'Prompt Director')
             hints['application-icon-name'] = variant('s', ENTRY)
             entry.pending = True
@@ -137,7 +140,7 @@ class DesktopNotifications(QObject):
                     entry.view = reply[0]
                 else:
                     self.kde_jobs = False
-                    entry.sent = None
+                entry.sent = None
                 self.send(key, entry)
             self.call(JOBS, '/JobViewServer', 'org.kde.JobViewServerV2', 'requestView',
                       '(sia{sv})', (ENTRY, 0, hints), allocated)
@@ -146,12 +149,17 @@ class DesktopNotifications(QObject):
         if running and entry.progress_expired:
             return
         hints = {'desktop-entry': variant('s', ENTRY), 'suppress-sound': variant('b', True)}
-        if running and percent is not None:
-            hints['value'] = variant('i', percent)
+        if running:
+            hints['urgency'] = variant('y', 0)
+            hints['resident'] = variant('b', True)
+            if percent is not None:
+                hints['value'] = variant('i', max(0, min(100, percent)))
         heading = f'{domain} · {state}'
         detail = f'{percent}% · {stage or state}' if running and percent is not None else stage
         body = escape(title) + ('\n' + escape(detail) if detail else '')
         actions = ['default', 'Show jobs']
+        if report:
+            actions.extend(['organization-report', 'Open organization report'])
         replaces_id = entry.desktop_id
         entry.pending = True
         def posted(reply):
@@ -160,4 +168,4 @@ class DesktopNotifications(QObject):
                 entry.desktop_id = reply[0]
             self.send(key, entry)
         self.call(NOTIFY, NOTIFY_PATH, NOTIFY, 'Notify', '(susssasa{sv}i)',
-                  ('Prompt Director', replaces_id, ENTRY, heading, body, actions, hints, -1), posted)
+                  ('Prompt Director', replaces_id, ENTRY, heading, body, actions, hints, 0 if running else -1), posted)

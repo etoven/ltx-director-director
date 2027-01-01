@@ -31,6 +31,22 @@ class Segment:
     subtitle: str = ""
     upscale_original_path: str = ""
     upscale_factor: int = 0
+    pending_prompt_change: dict | None = None
+    crop_original_path: str = ""
+    crop_box: list[int] | None = None  # oriented original pixels, right and bottom exclusive
+    image_edit_state: dict | None = None
+    image_original_path: str = ""
+
+    def original_image(self) -> str:
+        """First unedited still, including projects saved before this field existed."""
+        if self.kind != 'image':
+            return ''
+        edit = self.image_edit_state or {}
+        saved = None if edit.get('draft_only') else edit.get('editor_source_path')
+        for path in (self.image_original_path, saved, self.upscale_original_path):
+            if path and path != self.media_path:
+                return path
+        return ''
 
     def __post_init__(self) -> None:
         self.id = self.id or str(uuid4())
@@ -41,7 +57,15 @@ class Segment:
         return Path(self.media_path).exists()
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        value = asdict(self)
+        value.pop('pending_prompt_change', None)
+        return value
+
+    def to_project_dict(self) -> dict:
+        value = self.to_dict()
+        if self.pending_prompt_change:
+            value['pending_prompt_change'] = copy.deepcopy(self.pending_prompt_change)
+        return value
 
     @classmethod
     def from_dict(cls, value: dict) -> "Segment":
@@ -70,6 +94,7 @@ def split_segment(segment: Segment, offset: float, fps: int = 24) -> tuple[Segme
     left, right = copy.deepcopy(segment), copy.deepcopy(segment)
     left.duration, right.duration = left_duration, right_duration
     right.id = str(uuid4())
+    left.pending_prompt_change = right.pending_prompt_change = None
     if segment.kind == "video":
         left.trim_start = segment.trim_start or 0
         right.trim_start = left.trim_start + frames

@@ -39,6 +39,8 @@ def file_identity(path):
 def block_signature(request,segments,previous_token='',*,media_root=None):
     profile=request.get('profile',{})
     selected={key:value for key,value in profile.items() if key.startswith('video_') and not key.startswith('video_preview') and key not in {'video_duration','video_max_frames','video_width','video_height'}}
+    if profile.get('video_variant') == 'ref2va':
+        selected['project_window_frames'] = round(request['duration'] * 24)
     # Older signatures included these two profile fields as the actual render size.
     for axis in ('width', 'height'):
         if axis in request and 'video_' + axis in profile:
@@ -51,7 +53,7 @@ def block_signature(request,segments,previous_token='',*,media_root=None):
             # Bundled originals live under content-hash directories. Their job
             # ID and copy timestamps do not describe the generation input.
             return Path(path).relative_to(media_root).as_posix()
-        if request.get('job_dir') and Path(path).parent == Path(request['job_dir']) / 'inputs/keyframes':
+        if request.get('job_dir') and Path(path).parent in {Path(request['job_dir']) / sub / 'keyframes' for sub in ('Inputs','inputs')}:
             with Path(path).open('rb') as frame:
                 return 'keyframe/' + hashlib.sha256(frame.read()).hexdigest()
         media.append([path,file_identity(path)])
@@ -92,6 +94,12 @@ def block_signature(request,segments,previous_token='',*,media_root=None):
     if profile.get('video_variant') == 'fl2va' or (profile.get('video_variant') == 'ref2va'
             and any(ref.get('kind', 'image') == 'image' for ref in conditioning)):
         value['keyframe_encoding'] = 'pixel-lanczos-before-vae-v1'
+    if profile.get('video_variant') == 'ref2va' and any(
+            ref.get('kind', 'image') == 'image' or ref.get('boundary') == 'incoming' for ref in conditioning):
+        value['ref2va_image_position'] = 'timed-image-anchors-v3'
+    if profile.get('video_variant') == 'ref2va' and any(
+            ref.get('kind', 'image') in ('image', 'video') for ref in conditioning):
+        value['conditioning_geometry'] = 'ref2va-center-fit-sampler-grid-v1'
     if profile.get('video_variant') == 'fl2va' and conditioning:
         value['conditioning_geometry'] = 'native-crop-to-output-aspect'
         if any(ref.get('boundary') == 'outgoing' and ref.get('kind') == 'video' for ref in conditioning):
@@ -99,7 +107,7 @@ def block_signature(request,segments,previous_token='',*,media_root=None):
     if (profile.get('video_variant') == 'ref2va'
             and any(ref.get('kind') == 'video' and ref.get('boundary') in {'incoming', 'outgoing'}
                     for ref in conditioning)):
-        value['av_blend_window'] = 'group-half'
+        value['av_blend_window'] = 'shared-h3-edge-window-v3'
         if any(ref.get('blend_clip') for ref in conditioning):
             value['conditioning_artifacts'] = 'packed-blend-clip'
     def canonical(item):
@@ -122,7 +130,10 @@ def cached_render(cache,group,request,segments,render,cancel,previous_token='',*
         if media_root is None:
             return {**result,'reused':True,'_cache_record':entry}
         source = Path(path).parent
-        if (source / 'starting-latent.safetensors').is_file() and (source / 'conditioning-frames' / 'index.json').is_file():
+        if source.name == 'Outputs':
+            source = source.parent
+        if (source / 'starting-latent.safetensors').is_file() and any(
+                (source / folder / 'index.json').is_file() for folder in ('Conditioning','conditioning-frames')):
             return {**result,'reused':True,'_cache_record':entry}
     if cancel.is_set():raise RuntimeError('Video render cancelled.')
     result=render()

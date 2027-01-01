@@ -43,9 +43,9 @@ The source movies' audio follows the same joins. Blends crossfade the two soundt
 
 ## Watch continuously, in RAM
 
-Adding or editing shots automatically starts a background preview update. Use the player's Play/Pause button to watch the assembled movie with source audio. The timeline scrubhead and player position stay linked in both directions. Scrubbing auditions the mixed sequence audio even while paused, then returns to the selected position; playback resumes only if it was already playing. During playback, a zoomed timeline scrolls to keep the playhead in view. Fullscreen, frame export and clipboard frame capture remain available.
+Adding or editing shots automatically starts a background preview update. Preview caching uses up to 1280 × 720 (720 × 1280 for portrait), while Bake uses your selected output size. Use the player's Play/Pause button to watch the assembled movie with source audio. The timeline scrubhead and player position stay linked in both directions. Scrubbing auditions the mixed sequence audio even while paused, then returns to the selected position; playback resumes only if it was already playing. During playback, a zoomed timeline scrolls to keep the playhead in view. Fullscreen, frame export and clipboard frame capture remain available.
 
-Preview progress appears directly on the timeline. The thin coverage line above the strips shows **green** for completed cached regions and **red** for regions waiting to rebuild. As the worker completes more footage, the playable prefix grows. Scrubbing into unfinished footage keeps that position pending until it is ready.
+Preview progress appears directly on the timeline. The thin coverage line above the strips shows **green** for completed cached regions and **red** for regions waiting to rebuild. As the worker completes more footage, the playable prefix grows. During playback, the playhead keeps moving through uncached footage. Director skips unavailable frames and resumes at the current playhead position when a frame is ready. The cache prioritizes the current position and prepares the next region while you play or scrub. A paused scrub stays at the selected position.
 
 ![Cached clip bodies stay green while changed overlap regions wait to rebuild](images/shot-sequence-cache.png)
 

@@ -10,9 +10,9 @@ The right rail adds media or text, rewrites from the combined prompt, re-times t
 
 ![Three native 15-second groups with one-second blends](images/studio-v3-groups.png)
 
-Groups retain their own settings, source prompts and render caches. The brackets show each block's duration. The blend panel shows the crossing curves, duration, blend mode and overlap side.
+Groups retain their own settings, source prompts and render caches. Each group bar shows its duration. Overlapping groups sit on separate rows. The brighter part of both bars marks the same frames, with the fade curves directly below.
 
-![Blend controls between adjacent groups](images/group-blend-controls.png)
+![Overlapping timeline groups with an editable frame count and blend menu](images/shared-overlap.png)
 
 Each continuation receives the preceding video's trailing clip as a video conditioning segment at time zero, with its length set by the blend duration. This render input is prepared automatically. FL2VA uses its video conditioning lane. Hard cuts start without the inherited clip.
 
@@ -22,9 +22,11 @@ The local video preview keeps the last valid frame visible while the next previe
 
 ### Dragging and matching existing joins
 
-Drag the blend strip itself, or either blend edge, to set the overlap. The timeline’s snap settings apply. Drag a group’s bracket header to move that complete group; the right edge continues to resize its duration.
+In Keyframes and Reference, drag the frame count left to increase the overlap or right to shorten it. Click the count to enter an exact number of frames. Open the adjacent menu to change blend mode or side. The timeline’s snap settings apply. Drag the body of an upper group bar horizontally over its neighbour to create a blend. Slide the bars apart to shorten it or return to a hard cut. The left grip adjusts the incoming overlap. The right grip resizes the group. Drag the six dots to reorder groups.
 
-The NLA toolbar’s **Align matching clip frames** button compares neighboring attached videos in the background, allowing small compression differences. It checks every frame within the current clip In/Out bounds and finds the longest complete shared source-tail/incoming-head window. It never changes either clip’s In or Out point to force a match. Unmatched joins retain their timing.
+**Source side** places the divider below the outgoing group’s end. **Destination side** places it below the incoming group’s start. Both settings show the same shared frames in the upper bars.
+
+The NLA toolbar’s **Align matching clip frames** button compares neighboring attached videos in the background, allowing small compression differences. It compares complete tail and head windows using both image detail and motion. If several offsets look alike, it keeps your existing timing. It never changes either clip’s In or Out point to force a match. Unmatched joins retain their timing.
 
 In **Shot Sequence / segments mode**, drag the body of a video or its linked audio strip horizontally to move it against the previous clip. The resulting overlap is the blend duration, snapped using the timeline settings. Drag the title header to reorder; edge handles still trim source media.
 
@@ -36,13 +38,13 @@ Recovered joins use the same number of matched frames on both sides. The blend c
 
 Ctrl-click toggles whole groups in the selection, from a group header or strip body. Every selected group is highlighted; a normal click selects only its group. Alignment retains the selected groups after updating the timeline.
 
-The blend editor shows the two-sided span: **6 trailing source frames + 6 leading destination frames = 12 frames total**, straddling the join. Playback blends the corresponding shared frame pairs. Resizing a group keeps the timeline viewport fixed throughout the handle drag.
+All three views show the full shared interval. For example, **11f** beginning at frame 1312 runs through frame 1322 inclusive. Both clips contribute to those 11 frames. The assembled timeline counts the interval once. In Keyframes and Reference, click either bar in the highlighted area to select that group. Keyframes retains its own conditioning limits. Model padding stays outside the timeline. Resizing a group keeps the timeline viewport fixed throughout the handle drag.
 
 The shaded overlap window in Shot Sequence shows its frame count directly over the filmstrip. This count updates live while dragging the strip, including before releasing the mouse. Switching between Keyframes, Reference, and Shot Sequence preserves the current zoom and the timeline time at the left edge of the viewport. Auto fit remains available when you want to fit the new representation to the panel.
 
 While sliding an NLA strip, the player updates the frame under the current playhead first. The remaining preview rebuilds after the edit; newer drag positions replace stale requests without moving the playhead.
 
-Selecting **Cut** keeps the blend editor at its previous width, including after the controls rebuild. Playback still uses a hard cut with no overlap.
+Selecting **Hard cut** removes the shared area and displays **0f**. The menu stays available so you can switch back to a blend.
 
 Audio waveforms are centered in their strips. Open a strip’s properties from its track controls to edit timing, track, gain, mute/dim, speaker routing and room placement. Drag the source waveform handles to trim; click the waveform to choose where Preview Audio begins. The preview auditions up to ten seconds with the current mix settings. Normalize targets −1 dBFS using the selected waveform peaks; Boost and Trim adjust gain by 3 dB.
 
@@ -67,3 +69,29 @@ recognize speech enclosed in `<d>...</d>` and preserve the tags when editing it.
 Right-click a group header and choose **Export…** to save that group as a portable `.ltxd` project, including its prompts, media, attached render and overlapping audio. Choose **Replace…** to load a project file into that group as editable contents. Other groups and the existing boundary blend remain in place; the imported contents are independent of the source file.
 
 Right-clicking a group selects it before opening the menu. In grouped Sequence view, choosing or dropping a video in Video Preview attaches it to that group and displays the new clip, preserving the group’s authored prompts and boundary blend.
+
+### Split uploaded footage by shot
+
+In **Shot Sequence**, right-click an uploaded video strip and choose **Split into groups by shot** beside **Split at playhead**.
+
+![Shot Sequence menu with Split into groups by shot highlighted](images/shot-detection.png)
+
+Director scans the trimmed range in the background. Each detected cut starts a new group that uses the same source file. The new groups meet at hard cuts. Existing blends with neighboring clips stay in place, and Director skips cuts inside those overlaps. Linked groups are read-only.
+
+Gradual dissolves can be hard to detect. To add a missed cut, position the playhead on the first frame of the next shot and use **Split at playhead**.
+
+### Crop a sequence video
+
+Use the crop button at the lower right of the track controls to frame **all groups and segments**. This works before any video has been uploaded or rendered. The global editor starts at the beginning of the sequence and shows the first non-black video frame within the trims. It skips black clips and leaves the playhead in place. If no picture is available, it shows the project canvas.
+
+![Global crop on the project canvas with no uploaded video](images/sequence-global-crop.png)
+
+Right-click a video strip and choose **Crop video…** to adjust that strip independently. **Crop sequence track…** opens the same global control as the track button.
+
+![Video strip menu with crop actions](images/sequence-crop-menu.png)
+
+The individual strip editor opens the original video at the playhead, or near the middle of the strip when the playhead is elsewhere. Drag inside the frame to reposition it, or drag a handle to resize it at the project aspect ratio. The frame snaps to center and edges. When Director finds black bars, choose **Fit inside black bars** to leave a small margin inside the picture and exclude the softened border.
+
+![Shared crop editor showing a video framed inside its black bars](images/sequence-crop.png)
+
+**Apply crop** updates the timeline, blends, and baked video without rewriting the original file. The sequence crop applies after the individual strip crops. **Clear track crop** restores each strip’s own framing. **Clear strip crop** removes only the individual adjustment. **Export original segment…** exports the source interval without either effect.

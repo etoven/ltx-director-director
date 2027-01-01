@@ -144,6 +144,8 @@ class PromptTextEdit(MarkdownEdit):
     def toPlainText(self):
         if self.inline_cue_mode:
             return inline_prompt(self)
+        if not self.document().rootFrame().childFrames():
+            return super().toPlainText()
         block = self.document().firstBlock()
         while block.isValid():
             table = _cursor_at(self.document(), block.position()).currentTable()
@@ -155,6 +157,8 @@ class PromptTextEdit(MarkdownEdit):
     def paintEvent(self, event):
         super().paintEvent(event)
         document = self.document()
+        if not document.rootFrame().childFrames():
+            return
         seen = set()
         block = document.firstBlock()
         painter = QPainter(self.viewport())

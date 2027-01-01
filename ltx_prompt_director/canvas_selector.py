@@ -191,9 +191,11 @@ class CanvasSelector(QWidget):
         else:
             self.custom_ratio = self.current_size
 
+    canvas_size = staticmethod(canvas_for_mp)
+
     def choose_size(self, value):
         ratio = self.aspect.currentData() or self.custom_ratio
-        width, height = canvas_for_mp(ratio, value)
+        width, height = self.canvas_size(ratio, value)
         self.applying = True
         try:
             if (width, height) != self.current_size:
@@ -205,12 +207,15 @@ class CanvasSelector(QWidget):
         with QSignalBlocker(self.slider):
             self.slider.setValue(round(self.current_size[0] * self.current_size[1] / 10_000))
 
-    def set_gpu(self, gib, name):
+    def set_gpu(self, gib, name, *, h3_image=False):
         self.vram = float(gib or 0)
-        if self.vram > 0:
+        limit = self.slider.maximum() / 100
+        if h3_image or self.vram > 0:
             # User calibration: 0.579824 megapixels at 12 GiB. Interpolate
             # across the visible range even when a threshold is off the scale.
-            budget = .579824 * self.vram / 12
+            # Fixed H3 guide from the 1024x576 two-picture edit:
+            # 0.590 MP x 9.15 GiB ceiling / 3.42 GiB peak ≈ 1.58 MP.
+            budget = 1.58 if h3_image else .579824 * self.vram / 12
             colors = ((.70, (57, 174, 109)), (1., (237, 192, 67)), (1.25, (220, 80, 75)))
             def color(mp):
                 load = mp / budget
@@ -219,10 +224,14 @@ class CanvasSelector(QWidget):
                         f = max(0., (load-lo)/(hi-lo))
                         return '#%02x%02x%02x' % tuple(round(x+(y-x)*f) for x,y in zip(left,right))
                 return '#dc504b'
-            stops = sorted({.30, 1., *(budget * v for v, _ in colors if .30 < budget * v < 1.)})
-            gradient = ', '.join(f'stop:{(mp-.30)/.70:.5f} {color(mp)}' for mp in stops)
+            stops = sorted({.30, limit, *(budget * v for v, _ in colors if .30 < budget * v < limit)})
+            gradient = ', '.join(f'stop:{(mp-.30)/(limit-.30):.5f} {color(mp)}' for mp in stops)
             track = f'qlineargradient(x1:0, y1:0, x2:1, y2:0, {gradient})'
             tip = f'{name} · {self.vram:g} GiB VRAM\nEstimated pressure rises from green to yellow near {budget:.6f} MP, then red. Duration and conditioning also affect memory use.'
+            if h3_image:
+                tip = ('H3-Image · fixed 12 GiB guide · yellow at 1.58 MP, red near 1.98 MP. '
+                       'Based on a 1024 × 576 edit with two pictures and disk offload. '
+                       'Larger inputs or more references can use more memory.')
         else:
             track = '#777d86'
             tip = f'{name} · GPU memory unavailable'
@@ -231,4 +240,4 @@ class CanvasSelector(QWidget):
             f'QSlider::groove:horizontal {{height:14px; margin:0 6px 12px 6px; border:0; border-radius:3px; background:{track};}}'
             'QSlider::sub-page:horizontal, QSlider::add-page:horizontal {background:transparent;border:0;}'
             'QSlider::handle:horizontal {width:12px; margin:-4px 0; border:1px solid #507889; border-radius:6px; background:#e0eef4;}')
-        self.slider.setToolTip(f'0.30–1.00 MP · snaps near standard resolutions\nClick the dimensions to type, Enter to apply, Escape to cancel.\n{tip}')
+        self.slider.setToolTip(f'0.30–{limit:.2f} MP · snaps near standard resolutions\nClick the dimensions to type, Enter to apply, Escape to cancel.\n{tip}')

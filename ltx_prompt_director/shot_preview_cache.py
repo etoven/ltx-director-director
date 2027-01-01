@@ -21,7 +21,6 @@ import av
 import numpy as np
 from PIL import Image
 
-from .blend_timing import matched_blend_span
 from .project_archive import materialize_source
 from .shot_sequence import FPS, RATE, settings, overlaps, transitions, _frames, _audio, blend_frame
 from .shot_workfiles import Workfiles, DEFAULT_ROOT
@@ -70,6 +69,7 @@ class Plan:
     missing: frozenset
     audio_frames: tuple=()
     audio_settings: dict=field(default_factory=dict)
+    shot_sources: dict=field(default_factory=dict)
 
     def part_index(self, frame):
         return max(0, bisect_right(self.starts, frame) - 1)
@@ -88,19 +88,24 @@ class Plan:
 
 
 class PreviewPriority:
-    """Only the newest scrub target needs the next cache slot."""
+    """A fresh scrub or playback request replaces queued work near the old position."""
     def __init__(self):
         self._lock = threading.Lock()
-        self._frame = None
+        self._targets = ()
 
-    def request(self, frame):
+    def request(self, frame=None, ahead=None):
         with self._lock:
-            self._frame = frame
+            exact = ((frame, True),) if frame is not None else ()
+            nearby = ((ahead, False),) if ahead is not None else ()
+            self._targets = exact + nearby
 
     def take(self):
         with self._lock:
-            frame, self._frame = self._frame, None
-            return frame
+            if self._targets:
+                target, *remaining = self._targets
+                self._targets = tuple(remaining)
+                return target
+            return None
 
 
 def _shape(frame):
@@ -109,37 +114,62 @@ def _shape(frame):
 
 
 def make_plan(shots,options):
+    from .local_sequence_crop import crop_for
     opts=settings(options)
     width, height = opts['width'], opts['height']
-    sources={};clips=[]
+    # Limit the working preview to a 1280×720 landscape canvas or its
+    # portrait equivalent. The bake and project dimensions are independent.
+    max_width, max_height = (1280, 720) if width >= height else (720, 1280)
+    scale = min(1.0, max_width / width, max_height / height)
+    width, height = (max(2, round(size * scale / 2) * 2) for size in (width, height))
+    sources={};clips=[];missing=set()
     for shot in shots:
         count=max(1,round(shot.duration*FPS))
         start=max(0,int(shot.trim_start or 0))
         full_count=max(start+count,int(shot.media_duration_frames or 0))
-        key=_hash((source_identity(shot),full_count,width,height))
+        identity=source_identity(shot)
+        key=_hash((identity,full_count,width,height))
         source=copy.copy(shot);source.duration=full_count/FPS;source.trim_start=0
+        source._video_crop = crop_for(opts, shot.id)
+        if source._video_crop:
+            key = _hash(('crop-v1', key, source._video_crop))
         sources[key]=source
-        clips.append({'frames':count,'key':key,'start':start,'shot_id':shot.id})
+        if identity[0]=='placeholder':missing.add(key)
+        clips.append({'frames':count,'key':key,'trim_start':start,'source_frames':full_count,'shot_id':shot.id})
     join_options=transitions([shot.id for shot in shots],opts)
     joins,count=overlaps(clips,join_options)
+    from .source_audio import shifted_strips
+    mixes = [opts.get('source_audio', {}).get(clip['shot_id'], {}) for clip in clips]
+    shifted = dict(shifted_strips(clips, joins, mixes))
     def recipes(audio=False):
         frames=[]
         for index,clip in enumerate(clips):
-            destination=[('source',clip['key'],clip['start']+i)+((clip['shot_id'],) if audio else ()) for i in range(clip['frames'])]
+            destination=[('source',clip['key'],clip['trim_start']+i)+((clip['shot_id'],) if audio else ()) for i in range(clip['frames'])]
+            if audio and index in shifted:
+                destination = [('silence',)] * clip['frames']
             amount=joins[index-1] if index else 0
             join=join_options[index-1] if index else None
             if not amount:frames+=destination
             elif join['blend']=='cut':
-                frames=frames+destination[amount:] if join['side']=='destination' else frames[:-amount]+destination
+                if join['side']=='destination':
+                    frames.extend(destination[amount:])
+                else:
+                    frames[-amount:] = destination
             else:
-                start, stop = (0, amount) if 'playback_frames' in join else matched_blend_span(amount, join['side'])
                 tail = frames[-amount:]
-                mixed = [('blend', join['blend'], 'source', i - start + 1, stop - start + 1,
-                          tail[i], destination[i]) for i in range(start, stop)]
-                frames = frames[:-amount] + tail[:start] + mixed + destination[stop:]
+                mixed = [('blend', join['blend'], 'source', i + 1, amount + 1,
+                          tail[i], destination[i]) for i in range(amount)]
+                frames[-amount:] = mixed
+                frames.extend(destination[amount:])
         return frames
     frames=recipes()
-    audio_frames=tuple(recipes(True))
+    audio_frames = recipes(True)
+    for index, (start, first, length) in shifted.items():
+        clip = clips[index]
+        for offset in range(min(length, count - start)):
+            frame = ('source', clip['key'], first + offset, clip['shot_id'])
+            audio_frames[start + offset] = ('mix', audio_frames[start + offset], frame)
+    audio_frames = tuple(audio_frames)
     parts=[];start=0
     while start<len(frames):
         first=frames[start];shape=_shape(first)
@@ -152,10 +182,15 @@ def make_plan(shots,options):
     audio_settings=copy.deepcopy(opts.get('source_audio',{}))
     if opts.get('source_audio_solo'):audio_settings['__solo__']=True
     signature=tuple((part.key,len(part.frames)) for part in parts)
-    if audio_settings:signature+=(('source-audio',_hash(audio_settings)),)
+    if audio_settings:
+        # Audio settings belong to shot IDs. The same video may appear twice
+        # with different gain, mute or solo assignments.
+        signature += (('source-audio', _hash((audio_settings, tuple(
+            (clip['shot_id'], clip['frames']) for clip in clips)))),)
     return Plan(sources, parts, count, width, height, signature,
                 tuple(part.start for part in parts),
-                frozenset(key for key, shot in sources.items() if source_identity(shot)[0] == 'placeholder'),audio_frames,audio_settings)
+                frozenset(missing),audio_frames,audio_settings,
+                {clip['shot_id']:clip['key'] for clip in clips})
 
 
 def _encode(images,width,height,cancel):
@@ -163,6 +198,7 @@ def _encode(images,width,height,cancel):
     with av.open(memory,'w',format='webm') as container:
         video=container.add_stream('libvpx-vp9',rate=FPS)
         video.width=width;video.height=height;video.pix_fmt='yuv420p';video.bit_rate=0
+        video.codec_context.thread_count = 2
         video.options={'crf':'30','deadline':'realtime','cpu-used':'8'}
         for index,image in enumerate(images):
             _check(cancel)
@@ -252,6 +288,7 @@ class PreviewCache:
                 first=next(container.decode(video=0),None)
                 if first is None:raise ValueError(f'{shot.name} has no decodable video frames.')
                 info=dict(path=path,frames=max(1,round(shot.duration*FPS)),audio=bool(container.streams.audio),start_time=first.time or 0)
+        info['video_crop'] = shot._video_crop
         blocks=[];batch=[];thumbs=[]
         for image in _frames(info,plan.width,plan.height,cancel):
             batch.append(image)
@@ -305,7 +342,7 @@ class PreviewCache:
                 pixels=self.memory_get(identity)
                 if pixels is None:
                     if key not in paths:paths[key]=materialize_source(plan.sources[key])
-                    pixels=next(_frames(dict(path=paths[key],trim_start=offset,frames=1),
+                    pixels=next(_frames(dict(path=paths[key],trim_start=offset,frames=1,video_crop=plan.sources[key]._video_crop),
                         plan.width,plan.height,cancel,seek=True))
                     self._remember(identity,pixels,pixels.nbytes)
                 return pixels
@@ -320,16 +357,34 @@ class PreviewCache:
         local_sources = OrderedDict()
         videos = []
         priority_regions = {}
-        last_publish = 0
+        last_publish = time.monotonic()
+        focused_index = None
+        published_frames = 0
+
+        def native_block(part):
+            first = part.frames[0]
+            if first[0] != 'source' or first[2] % BLOCK:
+                return None
+            _, key, offset = first
+            length = round(plan.sources[key].duration * FPS)
+            if len(part.frames) != min(BLOCK, length - offset):
+                return None
+            if all(entry == ('source', key, offset + i) for i, entry in enumerate(part.frames)):
+                return key, offset // BLOCK
+
         def service_priority():
-            if priority is None or (frame := priority.take()) is None:
+            nonlocal focused_index
+            if priority is None or (target := priority.take()) is None:
                 return
+            frame, present = target
             _check(cancel)
             index = plan.part_index(frame)
             part = plan.parts[index]
-            if plan.pending_frame(frame):
+            if (present and index == focused_index) or plan.pending_frame(frame):
                 return
-            data = self.get(('region', part.key))
+            data = videos[index] if index < len(videos) else priority_regions.get(index)
+            if data is None:
+                data = self.get(('region', part.key))
             if data is None:
                 blocks = {}
                 paths = {}
@@ -344,7 +399,7 @@ class PreviewCache:
                                 paths[key] = materialize_source(shot)
                             start = block * BLOCK
                             count = min(BLOCK, max(1, round(shot.duration * FPS) - start))
-                            info = dict(path=paths[key], frames=count, trim_start=start)
+                            info = dict(path=paths[key], frames=count, trim_start=start, video_crop=shot._video_crop)
                             blocks[key, block] = list(_frames(info, plan.width, plan.height, cancel, seek=True))
                         return blocks[key, block][offset % BLOCK]
                     _, mode, side, numerator, denominator, left, right = entry
@@ -354,18 +409,27 @@ class PreviewCache:
                 # Leave those for the normal placeholder path.
                 if any(plan.pending_frame(part.start + i) for i in range(len(part.frames))):
                     return
-                data = _encode((direct(entry) for entry in part.frames), plan.width, plan.height, cancel)
+                native = native_block(part)
+                if native:
+                    key, block = native
+                    cached = local_sources.get(key) or self.memory_get(('source', key))
+                    data = cached['blocks'][block] if cached else self.get(('source-block', key, block))
+                if data is None:
+                    data = _encode((direct(entry) for entry in part.frames), plan.width, plan.height, cancel)
+                    self.stats['region_builds'] += 1
+                    if native:
+                        self.put(('source-block', *native), data, len(data))
                 self.put(('region', part.key), data, len(data))
-                self.stats['region_builds'] += 1
             if index >= len(videos):
                 priority_regions[index] = data
                 if len(priority_regions) > 8:
                     del priority_regions[next(iter(priority_regions))]
             if region_ready:
                 region_ready(index)
-            if focused:
+            if focused and present:
                 with av.open(io.BytesIO(data)) as media:
                     frames = tuple(f.to_ndarray(format='rgb24').tobytes() for f in media.decode(video=0))
+                focused_index = index
                 focused(part.start, plan.width, plan.height, frames)
 
         def source(key):
@@ -389,18 +453,22 @@ class PreviewCache:
         try:
             _check(cancel)
             if not plan.parts:raise ValueError('Add at least one completed shot.')
+            assembled_key = ('assembled', plan.signature)
+            cached = self.memory_get(assembled_key)
+            if cached is not None:
+                report(100, 'Ready')
+                return cached
             report(0,'Updating cached sequence')
             for index,part in enumerate(plan.parts):
                 _check(cancel)
                 service_priority()
                 data = priority_regions.pop(index, None) or self.get(('region',part.key))
                 if data is None:
-                    local_sources.clear()
-                    first=part.frames[0]
-                    if first[0]=='source' and first[2]%BLOCK==0:
-                        block=source(first[1])['blocks'][first[2]//BLOCK]
-                        # An entire native source block can be reused as-is.
-                        if len(part.frames)==min(BLOCK,source(first[1])['frames']-first[2]):data=block
+                    native = native_block(part)
+                    if native:
+                        key, block = native
+                        data = source(key)['blocks'][block]
+                        priority_regions.pop(index, None)
                     if data is None:
                         decoded={}
                         data=_encode((get_image(f,decoded) for f in part.frames),plan.width,plan.height,cancel)
@@ -411,12 +479,21 @@ class PreviewCache:
                 if region_ready:region_ready(index)
                 report(round(95*(index+1)/max(1,len(plan.parts))),'Updating cached sequence')
                 now=time.monotonic()
-                if partial and index<len(plan.parts)-1 and now-last_publish>=1.5:
-                    # Publish a playable growing prefix, including source audio.
-                    partial(self.assemble(plan,videos,cancel,source),part.start+len(part.frames))
-                    last_publish=now
+                end_frame = part.start + len(part.frames)
+                if (partial and index < len(plan.parts) - 1 and now - last_publish >= 1.5
+                        and end_frame >= max(FPS, published_frames * 2)):
+                    # Each prefix remuxes all earlier packets and encodes their
+                    # audio again. Grow geometrically to bound that extra work.
+                    partial(self.assemble(plan, videos, cancel, source), end_frame)
+                    published_frames = end_frame
+                    last_publish = time.monotonic()
             report(99,'Linking cached video and audio')
             data=self.assemble(plan,videos,cancel,source)
+            _check(cancel)
+            # Share the existing bounded LRU rather than retaining an
+            # unbounded second copy of large player buffers.
+            if len(data) <= self.max_bytes // 4:
+                self._remember(assembled_key, data, len(data))
             report(100,'Ready')
             return data
         except RuntimeError:
@@ -427,6 +504,10 @@ class PreviewCache:
         """Remux video without re-encoding; encode cached PCM as continuous Opus."""
         memory=io.BytesIO();audio_arrays=OrderedDict()
         def samples(frame):
+            if frame[0] == 'silence':
+                return np.zeros((2, SAMPLES), dtype=np.float32)
+            if frame[0] == 'mix':
+                return samples(frame[1]) + samples(frame[2])
             if frame[0]=='source':
                 _,key,index,*ident=frame
                 if key not in audio_arrays:

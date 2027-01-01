@@ -1,4 +1,5 @@
 """A resumable first-run guide using the same account and model controls as Settings."""
+from .director_controls import ActionButton, DirectorComboBox, DirectorButtonBox
 from pathlib import Path
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QPixmap, QDesktopServices, QFont, QFontDatabase
@@ -53,7 +54,7 @@ class OnboardingWizard(QDialog):
         main = GridSurface(); right = QVBoxLayout(main); right.setContentsMargins(0,0,0,0); right.setSpacing(0)
         heading = QWidget(); top = QVBoxLayout(heading); top.setContentsMargins(40,30,40,20); top.setSpacing(8)
         title_row = QHBoxLayout(); self.title = label('', 'pageTitle'); title_row.addWidget(self.title,1)
-        self.donate = QPushButton('♥ Support & Donate'); self.donate.setEnabled(False)
+        self.donate = ActionButton('♥ Support & Donate'); self.donate.setEnabled(False)
         self.donate.setToolTip('The donation link will be added later.'); title_row.addWidget(self.donate)
         top.addLayout(title_row); self.subtitle = label('', 'muted'); top.addWidget(self.subtitle)
         self.header = QLabel(); self.header.setFixedHeight(105); self.header.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -64,9 +65,9 @@ class OnboardingWizard(QDialog):
         bottom = QVBoxLayout(footer); bottom.setContentsMargins(24,10,24,20); bottom.setSpacing(10)
         self.hint = label('', 'muted'); self.hint.setAlignment(Qt.AlignmentFlag.AlignRight); bottom.addWidget(self.hint)
         buttons = QHBoxLayout()
-        self.later = QPushButton('Set up later'); self.later.clicked.connect(self.setup_later); buttons.addWidget(self.later)
-        buttons.addStretch(); self.back = QPushButton('Back'); self.back.clicked.connect(lambda:self.advance(-1)); buttons.addWidget(self.back)
-        self.next = primary(QPushButton('Continue')); self.next.clicked.connect(lambda:self.advance(1)); buttons.addWidget(self.next)
+        self.later = ActionButton('Set up later'); self.later.clicked.connect(self.setup_later); buttons.addWidget(self.later)
+        buttons.addStretch(); self.back = ActionButton('Back'); self.back.clicked.connect(lambda:self.advance(-1)); buttons.addWidget(self.back)
+        self.next = primary(ActionButton('Continue')); self.next.clicked.connect(lambda:self.advance(1)); buttons.addWidget(self.next)
         bottom.addLayout(buttons); right.addWidget(footer); outer.addWidget(main,1)
         self.steps.currentRowChanged.connect(self.go)
         self.steps.localSectionChanged.connect(self.local.tabs.setCurrentIndex)
@@ -96,12 +97,12 @@ class OnboardingWizard(QDialog):
 
     def build_writing(self):
         layout = self.page(); form = QFormLayout()
-        self.provider = QComboBox()
+        self.provider = DirectorComboBox()
         for label, key in [('Google Gemini · recommended starting point', 'gemini'), ('ChatGPT account', 'chatgpt'),
                            ('OpenAI API key', 'openai'), ('Local instruction model', 'local')]: self.provider.addItem(label, key)
         self.provider.setCurrentIndex(max(0, self.provider.findData(self.settings.value('provider', 'gemini'))))
         form.addRow('Writing companion', self.provider)
-        self.text_model = QComboBox(); self.text_model.setEditable(True); form.addRow('Model', self.text_model)
+        self.text_model = DirectorComboBox(); self.text_model.setEditable(True); form.addRow('Model', self.text_model)
         self.text_key = QLineEdit(); self.text_key.setEchoMode(QLineEdit.EchoMode.Password); form.addRow('API key', self.text_key)
         layout.addLayout(form)
         self.text_info = text_label(''); layout.addWidget(self.text_info)
@@ -123,7 +124,10 @@ class OnboardingWizard(QDialog):
         self.text_model.clear()
         self.text_model.addItems(GEMINI_MODELS if provider == 'gemini' else ['gpt-6', 'gpt-6-mini', 'gpt-5.4-mini'] if provider == 'openai' else [])
         if provider in ('gemini', 'openai'):
-            self.text_model.setCurrentText(str(self.settings.value(provider + '_model', 'gemini-3.5-flash-lite' if provider == 'gemini' else 'gpt-5.4-mini')))
+            saved = str(self.settings.value(provider + '_model', 'gemini-3.5-flash-lite' if provider == 'gemini' else 'gpt-5.4-mini'))
+            if provider == 'gemini' and saved and saved not in GEMINI_MODELS:
+                self.text_model.addItem(saved)
+            self.text_model.setCurrentText(saved)
             self.text_key.setText(self._text_keys[provider])
         else: self.text_key.clear()
         self.text_key.setVisible(provider in ('gemini', 'openai')); self.text_model.setVisible(provider in ('gemini', 'openai'))
@@ -150,7 +154,7 @@ class OnboardingWizard(QDialog):
 
     def build_images(self):
         layout = self.page(); form = QFormLayout()
-        self.image_model = QComboBox()
+        self.image_model = DirectorComboBox()
         choices = [(label, key) for label, key in IMAGE_MODEL_CHOICES if key != 'auto']
         for label, key in choices: self.image_model.addItem(label, key)
         selected = str(self.settings.value('artwork/default_model', 'gemini:gemini-3.1-flash-lite-image'))
@@ -170,6 +174,8 @@ class OnboardingWizard(QDialog):
         previous = self._last_image_provider
         if previous in ('gemini', 'openai'): self._image_keys[previous] = self.image_key.text().strip()
         provider = self.image_model.currentData().split(':', 1)[0]; self._last_image_provider = provider
+        if hasattr(self,'local') and provider == 'local':
+            self.local.image_family.setCurrentIndex(max(0,self.local.image_family.findData(self.image_model.currentData().split(':')[1])))
         self.image_key.setVisible(provider != 'local')
         self.image_key.setText(self.text_key.text() if provider == self.provider.currentData() and provider in ('gemini', 'openai')
                                else self._image_keys.get(provider, '') or self._text_keys.get(provider, ''))
@@ -181,8 +187,8 @@ class OnboardingWizard(QDialog):
             'openai': '<b>GPT Image supports generation and reference-based edits.</b> '
                 'Use an <a href="https://platform.openai.com/api-keys">OpenAI API key</a> with image-model access and billing. '
                 'It uses separate API usage; the ChatGPT sign-in source above is for eligible prompt work.',
-            'local': '<b>Make images with your own Flux 2 Klein and Qwen encoder.</b> '
-                'Choose 4B or 9B and the matching encoder and VAE in Local setup. The lower-memory option is suggested from '
+            'local': '<b>Generate locally with Flux 2 Klein or Pony Realism SDXL.</b> '
+                'Choose Pony Realism or Klein 4B / 9B and download its matching files in Local setup. The lower-memory option is suggested from '
                 'detected VRAM; fit also depends on system RAM and image size. Local generation has no API token charges '
                 'and may take longer. Model licenses and available hardware still apply.'}
         self.image_info.setText(messages[provider])
@@ -190,6 +196,8 @@ class OnboardingWizard(QDialog):
     def build_local(self):
         layout = self.page()
         self.local = WizardLocalModelsPanel(self.owner, self.local_tasks)
+        if self.image_model.currentData().startswith('local:'):
+            self.local.image_family.setCurrentIndex(max(0,self.local.image_family.findData(self.image_model.currentData().split(':')[1])))
         sections = QTabWidget()
         sections.addTab(self.local, 'Video, images and writing')
         from .audio_widgets import AudioModelsPanel
@@ -200,7 +208,9 @@ class OnboardingWizard(QDialog):
     def local_tasks(self):
         tasks = []
         if self.local_video.isChecked(): tasks.append('video')
-        if self.image_model.currentData().startswith('local:'): tasks.append('image')
+        if self.image_model.currentData().startswith('local:'):
+            tasks.append({'local:pony':'pony','local:h3_image':'h3_image'}.get(self.image_model.currentData(),'image'))
+
         if self.provider.currentData() == 'local': tasks.append('text')
         return tasks
 
@@ -209,13 +219,13 @@ class OnboardingWizard(QDialog):
         if self.steps.currentRow() == 3:self.update_local_title()
 
     def update_local_title(self):
-        self.title.setText('Local model setup — ' + ('Engine','Video · H3','Images · Flux','Writing · local')[self.local.tabs.currentIndex()])
+        self.title.setText('Local model setup — ' + ('Engine','Video · H3','Images · Flux','Images · Pony','Writing · local','Image upscaler','Images · H3')[self.local.tabs.currentIndex()])
 
     def update_readiness(self):
         states = self.local.readiness()
         for index,(state,explanation) in enumerate(states):self.steps.status(index,state,explanation)
         if hasattr(self,'progress_checks'):
-            tasks = self.local_tasks(); indexes = {'video':1,'image':2,'text':3}
+            tasks = self.local_tasks(); indexes = {'video':1,'image':2,'pony':3,'text':4,'h3_image':6}
             self.progress_checks[0].setChecked(bool(tasks) and all(states[indexes[k]][0]=='ready' for k in tasks))
             self.progress_checks[1].setChecked(states[0][0]=='ready')
 
@@ -241,11 +251,11 @@ class OnboardingWizard(QDialog):
             if index==2:heading.setStyleSheet('font-size:22px;font-weight:bold');heading.setWordWrap(False)
             tile_layout.addWidget(heading)
             tile_layout.addWidget(label(body)); tile_layout.addStretch()
-            button = QPushButton(button_text)
+            button = ActionButton(button_text)
             if index==0:primary(button)
             button.clicked.connect(action); tile_layout.addWidget(button); self.guide_buttons.append(button)
             if index==2:
-                manual = QPushButton('Browse Features'); manual.clicked.connect(lambda:open_manual()); tile_layout.addWidget(manual)
+                manual = ActionButton('Browse Features'); manual.clicked.connect(lambda:open_manual()); tile_layout.addWidget(manual)
             row.addWidget(tile,1)
         content.addLayout(row)
         content.addWidget(label('Onboarding Progress', 'cardTitle'))
@@ -265,9 +275,10 @@ class OnboardingWizard(QDialog):
         self.tutorial = QDialog(self); self.tutorial.setObjectName('onboardingWizard'); self.tutorial.setStyleSheet(STYLE)
         self.tutorial.setWindowTitle('Director · illustrated tutorials'); self.tutorial.resize(820,650)
         layout = QVBoxLayout(self.tutorial)
+        layout.setContentsMargins(24, 24, 24, 24)
         self.tutorial_slides = Showcase([(title,body,image) for title,body,_,image in TOUR]); layout.addWidget(self.tutorial_slides)
-        manual = QPushButton('Open the full interactive illustrated manual'); manual.clicked.connect(lambda:open_manual()); layout.addWidget(manual)
-        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close); close.rejected.connect(self.tutorial.reject); layout.addWidget(close)
+        manual = ActionButton('Open the full interactive illustrated manual'); manual.clicked.connect(lambda:open_manual()); layout.addWidget(manual)
+        close = DirectorButtonBox(QDialogButtonBox.StandardButton.Close); close.rejected.connect(self.tutorial.reject); layout.addWidget(close)
         self.tutorial.show()
 
     def go_to_workspace(self):
@@ -283,7 +294,7 @@ class OnboardingWizard(QDialog):
             ('Make your next story','Preview finished work, organize shots and export a production handoff. The full illustrated guide is always in Help.','welcome.png')])
         self.showcase.setMinimumHeight(500); frame.setMinimumHeight(600)
         content.addWidget(self.showcase)
-        self.summary_toggle = QPushButton('Review source choices and pending setup'); self.summary_toggle.setCheckable(True)
+        self.summary_toggle = ActionButton('Review source choices and pending setup'); self.summary_toggle.setCheckable(True)
         content.addWidget(self.summary_toggle)
         self.summary = text_label(''); content.addWidget(self.summary); self.summary.hide()
         self.summary_toggle.toggled.connect(self.summary.setVisible)

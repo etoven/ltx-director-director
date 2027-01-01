@@ -25,6 +25,8 @@ Open **Projects** from the toolbar. Select a saved project to return to it, or u
 
 ![The native library with search, view buttons and Status/Tags filters](images/project-browser.png)
 
+Project names and controls appear before their cover images. Covers load as their cards come into view, so you can scroll, filter or open a project while the gallery fills in.
+
 ## Arrange the library around your work
 
 Assign a **Collection** to group related projects. Collections appear as gallery tiles, with covers assembled from member thumbnails. Open a collection or choose it from the breadcrumb menu. **Back**, **Forward** and **Home** navigate the library without opening or changing a project.
@@ -58,6 +60,8 @@ Add dated tasks and notes, edit their text or date, check them off when complete
 ## Switch ideas without losing the working draft
 
 Several saved projects can remain open as in-memory workspaces. Switching restores each project’s timeline, prompts, options and view. Use **Save to Library** to write creative edits to disk; closing the app saves dirty library projects with visible progress. Give a new unsaved project an initial library save or portable export to establish its destination.
+
+The current workspace stays visible while the next project opens. The timeline and prompt panels blend into the incoming project once it is ready. If **Edit loading prompts…** appears in the status bar, use it to start editing a prompt while the media loads.
 
 LTX and MiniMax retain their prompt drafts across workspace changes. Projects also retain their attached review video and workflow JSON files, so you can return to the prompt and its production context together.
 

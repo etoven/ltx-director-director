@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import hashlib
 import math
 import re
@@ -13,9 +14,64 @@ from PySide6.QtCore import QStandardPaths
 from .timing_limits import sequence_limit, shot_limit
 
 SCHEMA_VERSION = 1
-FACTORY_IDS = frozenset({'shot_sequence', 'minimax_official_skill_base', 'ltx', 'minimax_base_guide', 'flux_klein_i2i'})
+FACTORY_IDS = frozenset({'shot_sequence', 'minimax_official_skill_base', 'ltx', 'minimax_official_skill_reference', 'flux_klein_i2i'})
 PREVIOUS_REFINEMENT_DIGEST = 'b2c4c7c9c53dd41c5cf3440742c9effcb7de352b63d945b8d73171807fe09977'
 KINDS = {"image", "video", "start", "end", "identity", "style", "scene", "object", "composition", "wardrobe", "voice", "sound", "motion"}
+
+
+def resolve_project_workflows(payload, definitions):
+    """Resolve missing workflow IDs in memory, independently for each group."""
+    states = dict(payload.get('promptTemplateStates') or {})
+
+    def resolve(context, group):
+        saved = context.get('workspaceDefinition') or {}
+        requested = context.get('projectType') or saved.get('id')
+        if requested in definitions:
+            return context
+        production = context.get('minimaxH3') or {}
+        if not isinstance(production, dict):
+            production = {}
+        engine = saved.get('engine') or context.get('engine')
+        if not engine:
+            legacy = {'minimax_base_guide': 'minimax_frames',
+                      'minimax_full_reference_guide': 'minimax_references',
+                      'minimax_official_skill_base': 'minimax_frames',
+                      'minimax_official_skill_reference': 'minimax_references'}
+            engine = legacy.get(requested, requested)
+            if requested and production.get('mode') in ('frames', 'references') and not any(
+                    d.get('engine') == engine for d in definitions.values()):
+                engine = 'minimax_' + production['mode']
+        if not engine:
+            return context
+        target = next((key for key, definition in definitions.items()
+                       if definition.get('engine') == engine), None)
+        if target is None:
+            return context
+        result = {**context, 'projectType': target, 'workspaceDefinition': definitions[target]}
+        old = f'{requested}:{group}'
+        if old in states:
+            states.setdefault(f'{target}:{group}', copy.deepcopy(states[old]))
+        for container, field in ((context, 'minimaxDrafts'), (production, 'drafts')):
+            drafts = container.get(field)
+            if isinstance(drafts, dict) and requested in drafts and target not in drafts:
+                mapped = {**drafts, target: drafts[requested]}
+                if container is context:
+                    result[field] = mapped
+                else:
+                    result['minimaxH3'] = {**production, field: mapped}
+        return result
+
+    result = dict(payload)
+    groups = dict(payload.get('renderGroupOptions') or {})
+    for group, options in groups.items():
+        if isinstance(options, dict) and isinstance(options.get('context'), dict):
+            groups[group] = {**options, 'context': resolve(options['context'], group)}
+    result = resolve(result, payload.get('activeRenderGroup', 0))
+    if groups:
+        result['renderGroupOptions'] = groups
+    if states:
+        result['promptTemplateStates'] = states
+    return result
 
 
 def is_obsolete_stock_definition(value: dict) -> bool:
@@ -70,6 +126,9 @@ def validate_definition(value: dict) -> dict:
     prompts = value.get("generation_prompts")
     if not isinstance(prompts, dict) or not isinstance(prompts.get("generate"), str) or not prompts["generate"].strip():
         raise ValueError("A generation instruction is required.")
+    for field in ("reference_definitions", "reference_reassessment"):
+        if not isinstance(prompts.get(field, ""), str):
+            raise ValueError("Reference instructions must be text.")
     if not isinstance(prompts.get("refine", ""), str):
         raise ValueError("Refinement instruction must be text.")
     from .prompt_templates import MARKDOWN_GUIDANCE, stock_prompt
@@ -116,6 +175,21 @@ def upgrade_h3_instructions(value):
     for kind, source in value.get('generation_prompts', {}).items():
         if hashlib.sha256(source.encode()).hexdigest() in legacy[engine].get(kind, []):
             value['generation_prompts'][kind] = stock_prompt(engine, kind)
+    if value.get('id') == 'minimax_official_skill_reference':
+        factory = json.loads(files('ltx_prompt_director').joinpath(
+            'workspace_templates/minimax_official_skill_reference.json').read_text(encoding='utf-8'))
+        previous = {
+            'generate': '4522273dee21f0db03ecbae1d2aee79ccf76961ad269ff08a06f9fe6520c8f2d',
+            'refine': '3c9be40d8e6c57460064cf3da6685715295df006a3a1e38b78c60c8d05f606ed',
+        }
+        for kind, digest in previous.items():
+            source = value['generation_prompts'].get(kind, '')
+            if hashlib.sha256(source.encode()).hexdigest() == digest:
+                value['generation_prompts'][kind] = factory['generation_prompts'][kind]
+        layout = value.get('output_template')
+        if isinstance(layout, str) and hashlib.sha256(layout.encode()).hexdigest() == (
+                'de7f032f23c5da73dbb2046a3c9fc2a01227cbcee4b728a182b5b7aaf2bc7531'):
+            value['output_template'] = factory['output_template']
     if value.get('output_template') == legacy['layouts'][engine]:
         value['output_template'] = default_layout(engine)
 
@@ -233,7 +307,32 @@ class WorkspaceStore:
         curated=self.root/'.curated-defaults-a338'
         if not curated.exists():
             self.restore_stock(overwrite=False);curated.touch()
+        defaults_marker = self.root / '.model-defaults-a402'
+        if not defaults_marker.exists():
+            self.upgrade_model_defaults()
+            defaults_marker.touch()
         self.errors: list[str] = []
+
+    def upgrade_model_defaults(self) -> None:
+        """Replace known stock templates and the promoted Reference draft."""
+        stock = files('ltx_prompt_director').joinpath('workspace_templates')
+        previous = json.loads(stock.joinpath('defaults_a363_previous.json').read_text(encoding='utf-8'))
+        for workspace_id, digests in previous.items():
+            path = self.root / f'{workspace_id}.json'
+            if path.exists():
+                try:
+                    value = json.loads(path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    continue
+                digest = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+                if digest not in digests:
+                    continue
+                if workspace_id not in FACTORY_IDS:
+                    path.unlink()
+                    continue
+            elif workspace_id != 'minimax_official_skill_reference':
+                continue
+            self.save(json.loads(stock.joinpath(path.name).read_text(encoding='utf-8')))
 
     def load(self) -> dict[str, dict]:
         result = {}

@@ -1,4 +1,5 @@
 """Saved routed render destinations, independent of multicast discovery."""
+from .director_controls import ActionButton
 import ipaddress
 import json
 
@@ -52,8 +53,8 @@ class NetworkSettingsPanel(QWidget):
             self.add_host(row)
         layout.addWidget(self.hosts)
         buttons = QHBoxLayout()
-        add = QPushButton('Add host'); add.clicked.connect(lambda: self.add_host())
-        remove = QPushButton('Remove selected'); remove.clicked.connect(self.remove_selected)
+        add = ActionButton('Add host'); add.clicked.connect(lambda: self.add_host())
+        remove = ActionButton('Remove selected'); remove.clicked.connect(self.remove_selected)
         buttons.addWidget(add); buttons.addWidget(remove); buttons.addStretch()
         layout.addLayout(buttons)
         hint = QLabel(f'The destination must run Director on the entered TCP port (default {DEFAULT_PORT}). '

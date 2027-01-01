@@ -25,6 +25,44 @@ def sections(text):
     return result, text[:matches[0].start()].strip() if matches else ''
 
 
+def structured_fallback(text, definition, segments, subjects):
+    """Recover H3 sections when a different layout cannot round-trip exactly."""
+    if definition.get('engine') not in ('minimax_frames', 'minimax_references'):
+        return None
+    parts, preamble = sections(text)
+    if len(parts) < 2:
+        return None
+    values = {}
+    if 'summary' in parts or preamble:
+        values['global'] = '\n\n'.join(filter(None, (preamble, parts.get('summary'))))
+    layout = layout_for(definition)
+    fields = root_fields(layout)
+    for name, short in [('overall_soundscape', 'sound'), ('non_diegetic_music', 'music'),
+                        ('retention_analysis', 'retention'), ('subject_definitions', 'reference_definitions')]:
+        if name == 'subject_definitions' and subjects:
+            # Existing subject rows already render their definitions.
+            continue
+        if name in parts:
+            key = short if short in fields else name
+            if key in fields:
+                values['field:' + key] = parts[name]
+    detail = parts.get('detailed_description') or parts.get('integrated_multimodal_description')
+    if detail and segments:
+        markers = list(SHOTS.finditer(detail))
+        if not markers and len(segments) == 1:
+            values[segments[0].id] = detail
+        for i, marker in enumerate(markers):
+            index = int(marker[1]) - 1
+            if 0 <= index < len(segments):
+                stop = markers[i+1].start() if i+1 < len(markers) else len(detail)
+                start = marker.end() if '[Shot ${index}]' in layout else marker.start()
+                body = detail[start:stop].strip()
+                if not i and detail[:marker.start()].strip():
+                    body = detail[:marker.start()].strip() + '\n\n' + body
+                values[segments[index].id] = body
+    return values
+
+
 def migrate_state(text, frames, references, definition, previous=None):
     old = copy.deepcopy(previous or {})
     original = old.get('original_draft') or text

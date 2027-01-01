@@ -8,6 +8,24 @@ import requests
 
 from .ai_stream import send_stream
 
+def model_name(model):
+    name = str(model).strip().removeprefix("gemini:").removeprefix("models/")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+        raise ValueError("Invalid Gemini model ID")
+    # Only mirror Google's automatic redirects. Never change paid tiers on failure.
+    return {
+        "gemini-3.7-flash": "gemini-3.8-flash",
+        "gemini-3.5-flash": "gemini-3.6-flash",
+        "gemini-2.5-pro": "gemini-3.8-flash",
+        "gemini-2.5-flash": "gemini-3.5-flash-lite",
+        "gemini-4-argon": "gemini-4-carbon",
+    }.get(name, name)
+
+
+def model_url(model):
+    return "https://generativelanguage.googleapis.com/v1beta/models/" + model_name(model)
+
+
 _lock = threading.Lock()
 _next_call = 0.0
 

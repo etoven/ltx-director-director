@@ -6,6 +6,10 @@ Director’s timeline gives your prompt a visual structure. Each card has a dura
 
 ![A visual opening, a written walking beat and a finishing image on the timeline](images/timeline-and-magic-build.png)
 
+Click the timeline ruler or a strip, then press **Left** or **Right** to pause and move one frame. Hold a key to keep stepping. While previews load, the playhead continues across missing frames. At the end of a sequence it holds on the final frame. Use **Stop** to return to the start.
+
+Segment cards keep their place while previews load. Scroll the timeline to load previews for the clips in view. Incoming images gently open from the center when interface animations are enabled.
+
 ## Bring in the right material
 
 | Segment | Use it for | Add it with |
@@ -174,3 +178,73 @@ Director matches the actions to existing segments in order, preserves their medi
 Start at zero and keep ranges continuous, ascending and nonempty. The final two digits are frames from 00 to 23. If a range is missing or invalid, unmatched cards turn gray while their media remains intact. Correct the timed block or refine the prompt to reconnect the plan.
 
 **Continue:** [Prompt workflows](unified-workflows.md) · [Exports](workspace-definitions-and-exports.md) · [Complete feature guide](usage.md)
+
+### Move a finished group to another project
+
+Right-click the group header and choose **Export → Project group (.ltxd)**. Save the `.ltxd` file.
+The file carries the editable segments, group audio and attached video with its trim.
+Drop the file on another timeline to insert the group, or import it into the
+library to use the finished video as the project preview. Groups without an
+attached render can still be exported for editing.
+
+### Add an empty group between two shots
+
+Right-click the group header and choose **Add empty project group after**. In
+Sequence view, right-click the shot. The new group starts with one blank
+13-second segment in **MiniMax · Reference**. Its incoming **Perceptual
+crossfade** overlaps the preceding group by 11 frames, or less if the preceding
+clip is shorter.
+
+Open **Settings → Application → Group Defaults** to change the
+workspace, total duration, segment count, blend and overlap. Multiple segments
+share the duration evenly to the nearest frame. Changes apply to future
+insertions only.
+
+![Application defaults for empty groups](images/empty-group-defaults.png)
+
+### Select and edit audio
+
+Click an audio strip to highlight its track and outline the selected waveform.
+Right-click the strip to open properties, mute or solo it, or change the whole
+track. **Duplicate strip** places a copy immediately after the original.
+Duplicate and remove are available for independent audio. Audio belonging to a
+video stays with its source.
+
+### Split a group and customize hotkeys
+
+Place the playhead inside a group, clear of the blends at either end. Right-click
+the group header or Sequence shot and choose **Split group at playhead**. The
+two groups meet at a cut, so the sequence keeps its duration. A segment that
+crosses the playhead keeps its prompt on both sides.
+
+| With the timeline focused | Default key |
+| --- | --- |
+| Split group at playhead | Ctrl+Shift+S |
+| Split the selected strip | S |
+| Add empty project group after | Shift+G |
+| Crop selected media | C |
+| Mute or solo selected audio | M or Shift+S |
+
+**Ctrl+Shift+S** still runs **Save All** outside the video timeline.
+Open **Settings → Application → Hotkeys**, click a field and press a new
+combination. Clear the field to unbind it, or choose **Restore default hotkeys**
+to reset all bindings. Click **Save** to apply.
+
+![Timeline, project and editor hotkeys](images/application-hotkeys.png)
+
+## Assign keyboard shortcuts
+
+Open **Settings → Application → Hotkeys**. Search for a command, select its row, then click the shortcut field below the list and press the new combination. Clear the field to unbind it. Save Settings to apply the changes.
+
+![Filtering the shortcut list for render commands](images/render-hotkeys.png)
+
+| Command | Default | Target |
+|---|---|---|
+| Queue Group | Ctrl+Enter | Active group |
+| Render Next | Ctrl+Shift+Enter | Active group or selected queue job |
+| Render Now | Ctrl+Alt+Enter | Active group or selected queue job |
+| Render Again | Ctrl+Shift+R | Selected queue job |
+
+Use the main Enter key, shown as Return in Settings. Focus the render queue to target a job. With a group menu open, the shortcuts apply to that group. Each status label you add in **Status Tags** gets its own shortcut row. Use the shortcut with the library, timeline, shot or queue selection you want to change.
+
+Open a menu or dialog once to discover its context-specific commands. Shortcuts work in the open menu, including its submenus. For buttons, show the relevant panel first. If several identical buttons are visible, focus the one you want. New shortcuts stay inactive while you type in a text field.

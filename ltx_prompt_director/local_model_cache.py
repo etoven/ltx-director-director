@@ -24,7 +24,7 @@ def file_identity(value):
         if path.is_dir():
             files=set()
             for pattern in ('*.json','*.yaml','*.safetensors','*.pth','*.pt','*.bin'):files.update(path.glob(pattern))
-            for relative in ('transformer/config.json','text_encoder/config.json','vae/config.json','tokenizer/tokenizer_config.json'):
+            for relative in ('transformer/config.json','unet/config.json','text_encoder/config.json','text_encoder_2/config.json','vae/config.json','scheduler/scheduler_config.json','tokenizer/tokenizer_config.json','tokenizer_2/tokenizer_config.json'):
                 child=path/relative
                 if child.is_file():files.add(child)
             for child in sorted(files):
@@ -38,11 +38,26 @@ def runtime_key(request):
     kind=request['kind'];profile=request.get('profile',{})
     config=request.get('audio_config',{}) if kind=='audio' else profile
     fields=('source','model','encoder','vae','device') if kind=='audio' else FIELDS.get(kind,())
+    upscale=kind=='image' and request.get('operation')=='upscale'
+    if kind == 'image' and not upscale and profile.get('image_variant') == 'h3_image':
+        from .local_h3_image import encoder, processor
+        values = {key: file_identity(profile.get(key)) for key in
+                  ('h3_image_model', 'h3_image_vae', 'h3_image_reserve', 'device', 'offload')}
+        values.update(encoder=file_identity(encoder(profile)), processor=file_identity(str(processor(profile))))
+        return json.dumps(['h3_image', profile.get('python'), values], sort_keys=True)
+    pony=kind=='image' and profile.get('image_variant')=='pony' and not upscale
+    if upscale:
+        fields=('upscale_model','device')
+    elif pony:
+        fields=('pony_model','pony_assets','image_variant','device','offload')
     values={key:(str(Path(config[key]).expanduser().absolute()) if key=='source' and config.get(key) else file_identity(config.get(key))) for key in fields}
     if kind=='audio':values['execution_device']=profile.get('device',config.get('device','cuda'))
-    if kind=='image':values['inpaint_pipeline']=request.get('operation')=='image_edit' and bool(request.get('mask'))
-    if kind in ('image','video'):
-        values['loras']=[(file_identity(row.get('path')),row.get('weight',1)) for row in profile.get(kind+'_loras',[])
+    if upscale:
+        values['operation']='upscale'
+    elif kind=='image' and not pony:
+        values['inpaint_pipeline']=request.get('operation')=='image_edit' and bool(request.get('mask'))
+    if kind in ('image','video') and not upscale:
+        values['loras']=[(file_identity(row.get('path')),row.get('weight',1)) for row in profile.get(('pony' if pony else kind)+'_loras',[])
                          if row.get('enabled',True) and float(row.get('weight',1))!=0]
     return json.dumps([kind,request.get('audio_kind'),profile.get('python'),values],sort_keys=True)
 
@@ -76,7 +91,11 @@ def model(request,loader):
         _MODEL=loader();_KEY=key
     else:
         from .local_protocol import progress
-        progress('Reusing loaded '+request.get('audio_kind',request['kind'])+' model…')
+        label='Pony Realism SDXL' if request['kind']=='image' and request.get('profile',{}).get('image_variant')=='pony' else request.get('audio_kind',request['kind'])+' model'
+        if request.get('profile', {}).get('image_variant') == 'h3_image' and request['kind'] == 'image':
+            progress('Reusing H3-Image pipeline…')
+        else:
+            progress('Reusing loaded '+label+'…')
     return _MODEL
 
 

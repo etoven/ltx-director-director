@@ -1,5 +1,6 @@
 """Native code-kit template canvas: pill images, nested sockets and movable groups."""
 from __future__ import annotations
+from .menu_strings import MENU_TEXT
 import json
 import re
 from pathlib import Path
@@ -102,7 +103,7 @@ class DragHandle(QLabel):
     def mouseMoveEvent(self,event):
         if event.buttons() & Qt.MouseButton.LeftButton and (event.position().toPoint()-self.press).manhattanLength()>=QApplication.startDragDistance():self.block.canvas.start_move(self.block)
     def contextMenuEvent(self,event):
-        menu=QMenu(self);menu.addAction('Remove block',lambda:self.block.canvas.remove_block(self.block));menu.exec(event.globalPos())
+        menu=QMenu(self);menu.addAction(MENU_TEXT['draghandle_remove_block'],lambda:self.block.canvas.remove_block(self.block));menu.exec(event.globalPos())
 
 
 class TemplateText(QTextEdit):
@@ -197,7 +198,7 @@ class TemplateText(QTextEdit):
         token=cursor.charFormat().property(TOKEN_PROPERTY) if cursor is not None else None
         menu=self.createStandardContextMenu()
         if token and str(token)[2:-1] not in META|{'prompt','global_prompt'}:
-            action=menu.addAction('Rename field…')
+            action=menu.addAction(MENU_TEXT['templatetext_rename_field'])
             def rename():
                 old=str(token)[2:-1];name,ok=QInputDialog.getText(self,'Name this field','Field name:',text=old.replace('_',' '))
                 if ok:
@@ -231,8 +232,8 @@ class ContainerBlock(QFrame):
             self.heading.textChanged.connect(canvas.changed);row.addWidget(self.heading,1)
         else:row.addStretch()
         menu_button=QPushButton('⋮');menu_button.setFixedSize(22,25);menu_button.setStyleSheet('QPushButton{background:transparent;border:0;padding:0;min-height:0;font-size:16px;}')
-        menu=QMenu(menu_button);menu.addAction('Add text',lambda:self.zone.add_text());menu.addAction('Add nested section',lambda:canvas.apply_drop({'palette':'section'},self.zone))
-        menu.addSeparator();menu.addAction('Remove block',lambda:canvas.remove_block(self));menu_button.setMenu(menu);row.addWidget(menu_button);layout.addWidget(head)
+        menu=QMenu(menu_button);menu.addAction(MENU_TEXT['containerblock_add_text'],lambda:self.zone.add_text());menu.addAction(MENU_TEXT['containerblock_add_nested_section'],lambda:canvas.apply_drop({'palette':'section'},self.zone))
+        menu.addSeparator();menu.addAction(MENU_TEXT['containerblock_remove_block'],lambda:canvas.remove_block(self));menu_button.setMenu(menu);row.addWidget(menu_button);layout.addWidget(head)
         self.zone=DropZone(canvas,self);layout.addWidget(self.zone);self.zone.load(node.get('children',[]));canvas.registry[self.id]=self
     def to_node(self):return dict(type=self.kind,heading=self.heading.text() if self.kind=='section' else '',children=self.zone.to_nodes())
     def paintEvent(self,event):

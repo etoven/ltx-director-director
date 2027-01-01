@@ -9,10 +9,10 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Callable
 
-STREAM_SINK: ContextVar[Callable[[str, str], None] | None] = ContextVar("stream_sink", default=None)
+STREAM_SINK: ContextVar[Callable[[str, object], None] | None] = ContextVar("stream_sink", default=None)
 
 
-def send_stream(kind: str, content: str) -> None:
+def send_stream(kind: str, content: object) -> None:
     callback = STREAM_SINK.get()
     if callback is not None and content:
         callback(kind, content)

@@ -55,8 +55,8 @@ def paragraph_changes(before: str, after: str) -> list[ParagraphChange]:
     return pieces
 
 
-def reviewed_text(parts: list[ParagraphChange]) -> str:
-    return "".join(piece.old if piece.decision == "rejected" else piece.new
+def reviewed_text(parts: list[ParagraphChange], *, staged=False) -> str:
+    return "".join(piece.old if piece.decision == "rejected" or staged and piece.decision == "pending" else piece.new
                    for piece in parts)
 
 
@@ -100,6 +100,7 @@ class ParagraphDiffReview(QObject):
     """
 
     decisionMade = Signal(object,bool)
+    stagedDecision = Signal(object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -115,20 +116,23 @@ class ParagraphDiffReview(QObject):
         self.preview_document = None
         self._original_read_only = False
         self._applying = False
+        self.staged = False
 
     @property
     def pending_count(self) -> int:
         return sum(part.decision == "pending" for part in self.parts)
 
-    def begin(self, editor: QTextEdit, before: str, after: str, *, changes=None) -> bool:
+    def begin(self, editor: QTextEdit, before: str, after: str, *, changes=None, staged=False) -> bool:
         self.finish()
-        if before == after or editor.toPlainText() != after:
+        if before == after or editor.toPlainText() != (before if staged else after):
             return False
         parts = paragraph_changes(before, after) if changes is None else changes
         if not any(part.decision == "pending" for part in parts):
             return False
+        scroll = editor.verticalScrollBar().value()
         self.editor = editor
         self.parts = parts
+        self.staged = staged
         self._original_read_only = editor.isReadOnly()
         # Retain the original document (including its undo stack) while only
         # the transient, colored projection is visible to the user.
@@ -177,6 +181,7 @@ class ParagraphDiffReview(QObject):
         editor.horizontalScrollBar().valueChanged.connect(self.reposition)
         editor.textChanged.connect(self._editor_changed)
         self._refresh()
+        editor.verticalScrollBar().setValue(scroll)
         QTimer.singleShot(0, self.reposition)
         return True
 
@@ -198,7 +203,7 @@ class ParagraphDiffReview(QObject):
         editor=self.editor
         for part in self.parts:
             if part.decision == 'pending':part.decision='approved' if approve else 'rejected'
-        self._apply()
+        self.apply_decisions()
         self.finish(plain=True)
         self.decisionMade.emit(editor,approve)
 
@@ -208,17 +213,22 @@ class ParagraphDiffReview(QObject):
         if part.decision!='pending':return
         editor=self.editor
         part.decision='approved' if approve else 'rejected'
-        self._apply()
+        self.apply_decisions()
         if not self.pending_count:self.finish(plain=True)
         else:self._refresh()
         self.decisionMade.emit(editor,approve)
+
+    def apply_decisions(self):
+        self._apply()
+        if self.staged:
+            self.stagedDecision.emit(self.editor, self.parts)
 
     def _apply(self):
         """Commit decisions to the actual document, never the colored view."""
         editor = self.editor
         if editor is None or self.source_document is None:
             return
-        updated = reviewed_text(self.parts)
+        updated = reviewed_text(self.parts, staged=self.staged)
         if self.source_document.toPlainText() == updated:
             return
         scrollbar = editor.verticalScrollBar()
@@ -242,6 +252,7 @@ class ParagraphDiffReview(QObject):
         editor = self.editor
         if editor is None or self.preview_document is None:
             return
+        scroll = editor.verticalScrollBar().value()
         for approve, reject, _pos in self.buttons:
             approve.hide()
             reject.hide()
@@ -298,6 +309,7 @@ class ParagraphDiffReview(QObject):
                 approve.clicked.connect(lambda checked=False, i=index: self.decide(i, True))
                 reject.clicked.connect(lambda checked=False, i=index: self.decide(i, False))
                 self.buttons.append((approve, reject, offset))
+        editor.verticalScrollBar().setValue(scroll)
         self.reposition()
 
     def eventFilter(self, watched, event):
@@ -355,6 +367,7 @@ class ParagraphDiffReview(QObject):
         if editor is None:
             self.parts = []
             return
+        scroll = editor.verticalScrollBar().value()
         # Clear state first: restoring the document must not recursively
         # trigger _editor_changed / _refresh.
         self.editor = None
@@ -390,9 +403,10 @@ class ParagraphDiffReview(QObject):
             self.preview_document = None
         editor.setViewportMargins(0, 0, 0, 0)
         if plain:
-            reset_plain_review_text(editor, reviewed_text(self.parts))
+            reset_plain_review_text(editor, reviewed_text(self.parts, staged=self.staged))
         else:
             refresh_spellcheck(editor)
+        editor.verticalScrollBar().setValue(scroll)
         editor.viewport().update()
         self.removed_labels = []
         self.parts = []

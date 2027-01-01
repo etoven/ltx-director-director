@@ -42,3 +42,44 @@ just because its video VAE uses FP16. The NVFP4/AWQ text encoder retains its
 packed checkpoint and BF16 per-layer computation. Codec encode and decode calls
 both force their own input/compute dtype: FP16 video, FP32 audio. Attention
 backend choice does not override any of these precision boundaries.
+
+### Ref2VA outgoing video alignment (a378)
+
+Start the outgoing clip at the output VAE cycle phase. Repeat its first
+pixel frame for the phase prefix before encoding and exclude padding from
+the saved real-frame window. Map each overlapping output token once, including
+the one spanning the start. For a 311-frame output with 11 outgoing frames,
+output tokens 88–91 receive encoded tokens 3–6. Never interpolate latents.
+This corrects a timing mismatch. Visual verification requires a fresh render.
+
+### Ref2VA timed image anchors (a400)
+
+The 311-frame diagnostic showed two brightness drops at V29 (F98–101)
+and V52 (F175–178). On both saved images, replacing a four-frame temporal
+slot in a static video with a standalone image latent reproduced a dark flash
+in VAE decoding alone. The single-frame phase did not show that drop.
+
+Use the native keyframe encoder for timed stills and each real incoming
+blend frame. Prepend these visual rows to the panel anchors in the same
+order as the packed visual positions. Offset timestamps by the target
+origin after untimed reference blocks, without creating new prompt tokens.
+Keep the video retake mask for outgoing video and ordinary video segments.
+Retain the separate audio VAE and mask at the same source trim and timeline
+offset. Only generated audiovisual samples reach their respective final decoders.
+
+In latent-timing.log, I identifies a timed image anchor, V a video slot
+and A an audio slot. One image anchor per incoming frame increases attention
+length. Count these at the full aligned resolution in the memory estimate.
+
+### Ref2VA projection memory (a401)
+
+On CUDA, project 2,048 rows at a time and apply Q/K normalization and rotary
+positions before storing each batch. Keep full-sequence attention and the
+original row order. Converted Comfy checkpoints have a separate per-instance
+forward with Q/K/V-major layout. Unknown adapters retain their native path.
+
+With the pruned int8 Ref2VA checkpoint on CUDA 13 and 62,400 synthetic BF16
+rows, block one matched exactly. Block two peaked at 6,237 MiB allocated
+versus 8,165 MiB before. This measures isolated blocks without LoRAs, not
+a full render. The 311-frame job used 19 source audio slots for its 11-frame
+lead. Its 518-slot target timeline includes the generated audio.

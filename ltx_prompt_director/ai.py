@@ -22,13 +22,17 @@ from .minimax_reference import reference_image_for_provider, reference_inventory
 
 
 GEMINI_MODELS = [
-    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "gemini-flash-latest",
+    "gemini-pro-latest",
     "gemini-3.6-flash",
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
-    "gemini-2.5-flash-lite",
 ]
 MAX_INLINE_VIDEO_BYTES = 12 * 1024 * 1024
 class AIResponseFormatError(ValueError):
@@ -416,9 +420,8 @@ def refine_segment_prompt(segments: list[Segment], selected_index: int, provider
     if not selected.prompt.strip():
         raise ValueError("The selected segment needs an existing prompt before it can be refined.")
     images = _refinement_images(segments, selected_index)
-    rules = _prompt_refinement_rules(segments, selected_index, intent, requested_total)
-    rules += '\n\nRequired response schema: {"prompt":"refined selected prompt","imagePrompt":"","duration":5.0}. Return only the selected segment, with a positive finite duration. Use an empty imagePrompt when no visual update is needed.'
-    raw = _structured_raw(images, provider, model, api_key, rules, timeout, schema=response_schemas.SEGMENT)
+    raw = _segment_edit_request(segments, selected_index, intent, requested_total, images,
+                                provider, model, api_key, timeout, WORKSPACE_ENGINE.get() or 'ltx', response_schemas.SEGMENT)
     result = _parse_json(raw)
     if not isinstance(result, dict):
         raise AIResponseFormatError("The AI returned an invalid prompt-refinement response. The operation will retry.")
@@ -773,6 +776,8 @@ def _minimax_reference_inputs(segments: list[Segment], provider: str, reference_
 
 
 def _minimax_reference_header(item: dict) -> str:
+    if item.get('segment_caption'):
+        return item['segment_caption']
     if item.get('group_start_anchor') or item.get('group_end_anchor'):
         return (item['name']+' — '+item['context_label']+' — READ-ONLY CONTEXT\n'+
                 json.dumps(dict(source_group=item.get('source_group_number',item['source_group']),source=item['anchor_source'],
@@ -855,16 +860,11 @@ ORDERED EXISTING PLAN:
 Return strict JSON containing only: {{"duration": 5.0}}""" + FRAME_MOTION_GUIDANCE
 
 
-def _prompt_refinement_rules(segments: list[Segment], selected_index: int, intent: str, requested_total: float) -> str:
-    duration_instruction = _refinement_duration_instruction(requested_total)
-    return render_workspace_prompt('ltx', 'refine', {
-        'current_prompt': segments[selected_index].prompt,
-        'refinement_instructions': f'Refine only segment {selected_index + 1}. ' + intent,
-        'selected_segment': selected_index + 1,
-        'duration_instruction': duration_instruction,
-        'director_intent': intent.strip() or 'No additional intent supplied.',
-        'ordered_plan': _segment_context(segments, selected_index),
-    }, domain='segment')
+def _segment_edit_request(segments, index, intent, requested_total, inputs, provider, model, key, timeout, engine, schema):
+    from .segment_refinement import snapshot
+    rules = snapshot(segments, index, intent, requested_total, inputs, engine)
+    with response_schemas.using(schema):
+        return _provider_raw(inputs, provider, model, key, rules, timeout)
 
 
 def _strict_duration(value: object) -> float:
@@ -960,18 +960,41 @@ def _provider_raw(images: list[dict], provider: str, model: str, key: str, rules
     naming=ACTIVE_NAME.get()
     if naming is None:return _provider_raw_impl(images,provider,model,key,rules,timeout)
     contract=schema_with_name(response_schemas.current())
-    rules += '\nAlso return projectName metadata for the WHOLE project below. Keep the requested prompt editing scope unchanged.\n'+naming['context']
+    if any(item.get('_segment_edit') for item in images):
+        rules += '\nReturn null for projectName unless the supplied context clearly identifies the entire project.'
+    else:
+        rules += '\nAlso return projectName metadata for the WHOLE project below. Keep the requested prompt editing scope unchanged.\n'+naming['context']
     with response_schemas.using(contract):
         raw=_provider_raw_impl(images,provider,model,key,rules,timeout)
     return extract(raw)
 
 
+def active_guidance():
+    guidance = (WORKSPACE_INSTRUCTIONS.get() or {}).get('_active')
+    return ('\n\nACTIVE SYSTEM INSTRUCTIONS (within the current editing scope and schema)\n' + guidance) if guidance else ''
+
+
+_STANDALONE_SCHEMAS = {'effect_instruction', 'reference_definitions', 'reference_reassessment',
+                      'timeline_context_selection', 'timeline_context_refinement'}
+
+
+def _prepare_inputs(images, rules, provider):
+    if response_schemas.current().get('title') in _STANDALONE_SCHEMAS:
+        return images, rules
+    from .group_prompt_context import augment, GROUP_PROMPT_CONTEXT
+    from .prompt_templates import TEMPLATE_OWNERSHIP
+    edit = any(item.get('_segment_edit') for item in images)
+    images, rules = augment(images, rules, provider, _mixed_reference_input, compact=edit)
+    if edit:
+        from .segment_refinement import compact_media
+        images, rules = compact_media(images, GROUP_PROMPT_CONTEXT.get() or [], rules, provider)
+        return images, rules
+    return images, rules + TEMPLATE_OWNERSHIP + active_guidance()
+
+
 def _provider_raw_impl(images: list[dict], provider: str, model: str, key: str, rules: str, timeout: int) -> str:
     if provider == "local":
-        from .group_prompt_context import augment
-        images,rules=augment(images,rules,provider,_mixed_reference_input)
-        from .prompt_templates import TEMPLATE_OWNERSHIP
-        rules += TEMPLATE_OWNERSHIP
+        images, rules = _prepare_inputs(images, rules, provider)
         from .local_generation import generate_text
         return _checked_response(generate_text(images, rules, key, response_schemas.current(), timeout))
     if provider == "openai":
@@ -981,8 +1004,43 @@ def _provider_raw_impl(images: list[dict], provider: str, model: str, key: str, 
     return _gemini_raw(images, key, model, rules, timeout)
 
 
+def refine_editor_text(provider, model, key, draft, timeout, scope, intent=""):
+    """Refine a single draft. Keep template identities and media local."""
+    from .output_templates import ACTIVE_OUTPUT, template_contract, render_response
+    rules = (f"Refine only the current {scope} text for clarity and precision. "
+             "Follow inline refinement requests. Preserve meaning, timing, order, labels, "
+             "placeholders and formatting. Do not invent details or add commentary.")
+    context = ACTIVE_OUTPUT.get() if scope == "unified" else None
+    contract = response_schemas.PROMPT
+    if context is not None:
+        contract = template_contract(context)
+        for group in ("subjects", "segments"):
+            item = contract["properties"][group]["items"]
+            del item["properties"]["id"]
+            item["required"].remove("id")
+        rules += (" Return only editable field values in document order, without template "
+                  "headings or fixed time prefixes. Leave empty fields empty.")
+    if intent.strip():
+        rules += "\n\nRequested edits (apply to this draft only):\n" + intent.strip()
+    rules += "\n\nCurrent text:\n" + draft
+    with response_schemas.using(contract):
+        raw = _provider_raw_impl([], provider, model, key, rules, timeout)
+        response_schemas.validate(raw)
+    value = _parse_json(raw)
+    if context is not None:
+        for group in ("subjects", "segments"):
+            for field, source in zip(value[group], context[group], strict=True):
+                field["id"] = source["id"]
+        value = json.loads(render_response(json.dumps(value), context))
+    return value if scope == "segment" else value["prompt"]
+
+
 def _structured_raw(images, provider, model, key, rules, timeout, *, schema):
     """Bind an explicit operation contract for this worker's entire request."""
+    if schema.get('title') in _STANDALONE_SCHEMAS:
+        # Standalone editors supply their own instructions and schema.
+        with response_schemas.using(schema):
+            return _provider_raw_impl(images, provider, model, key, rules, timeout)
     from .output_templates import ACTIVE_OUTPUT, template_contract, render_response
     from .prompt_templates import MARKDOWN_GUIDANCE
     if MARKDOWN_GUIDANCE not in rules:
@@ -1061,10 +1119,7 @@ def _checked_response(raw: str) -> str:
 
 
 def _gemini_raw(images: list[dict], key: str, model: str, rules: str, timeout: int) -> str:
-    from .group_prompt_context import augment
-    images,rules=augment(images,rules,'gemini',_mixed_reference_input)
-    from .prompt_templates import TEMPLATE_OWNERSHIP
-    rules += TEMPLATE_OWNERSHIP
+    images, rules = _prepare_inputs(images, rules, 'gemini')
     parts: list[dict] = [{"text": rules}]
     for index, item in enumerate(images, 1):
         label = (
@@ -1104,12 +1159,17 @@ def _gemini_raw(images: list[dict], key: str, model: str, rules: str, timeout: i
             parts.append({"text": f"{authority}:\n{item.get('prompt') or '[empty]'}"})
         if item.get("image_prompt"):
             parts.append({"text": f"AUDIO-FREE VISUAL CONTEXT FOR THIS SEGMENT:\n{item['image_prompt']}"})
+    from .activity_inputs import report_inputs
+    report_inputs(parts, response_schemas.gemini_config(gemini_transport.model_name(model))['responseJsonSchema'])
+    if rules.startswith('CONTEXT SNAPSHOT'):
+        from .segment_refinement import check_large_gemini_request
+        check_large_gemini_request(parts, model, key, timeout)
     if streaming_enabled():
         return _checked_response(_gemini_stream(parts, key, model, timeout))
     response = gemini_transport.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        gemini_transport.model_url(model) + ":generateContent",
         headers={"x-goog-api-key": key, "content-type": "application/json"},
-        json={"contents": [{"role": "user", "parts": parts}], "generationConfig": response_schemas.gemini_config()},
+        json={"contents": [{"role": "user", "parts": parts}], "generationConfig": response_schemas.gemini_config(gemini_transport.model_name(model))},
         timeout=timeout,
     )
     response.raise_for_status()
@@ -1120,9 +1180,9 @@ def _gemini_raw(images: list[dict], key: str, model: str, rules: str, timeout: i
 
 def _gemini_stream(parts: list[dict], key: str, model: str, timeout: int) -> str:
     """Stream public Gemini text and opt-in thought summaries when supported."""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
+    url = gemini_transport.model_url(model) + ":streamGenerateContent?alt=sse"
     base = {"contents": [{"role": "user", "parts": parts}],
-            "generationConfig": response_schemas.gemini_config()}
+            "generationConfig": response_schemas.gemini_config(gemini_transport.model_name(model))}
     payload = json.loads(json.dumps(base))
     payload["generationConfig"]["thinkingConfig"] = {"includeThoughts": True}
     chunks: list[str] = []
@@ -1157,6 +1217,9 @@ def _gemini_stream(parts: list[dict], key: str, model: str, timeout: int) -> str
                     continue
                 if isinstance(data.get("error"), dict):
                     raise AIResponseFormatError("Gemini stream failed: " + str(data["error"].get("message", "unknown error")))
+                usage = data.get('usageMetadata') or {}
+                if usage.get('promptTokenCount'):
+                    send_stream('usage', str(usage['promptTokenCount']))
                 feedback = data.get("promptFeedback") or {}
                 if isinstance(feedback, dict) and feedback.get("blockReason"):
                     raise AIResponseFormatError("Gemini blocked this request: " + str(feedback["blockReason"]))
@@ -1228,10 +1291,7 @@ def _openai(images: list[dict], key: str, rules: str, timeout: int, sfx: bool, s
 
 def _openai_raw(images: list[dict], key: str, rules: str, timeout: int, *,
                 model: str = "gpt-5.4-mini", chatgpt: bool = False) -> str:
-    from .group_prompt_context import augment
-    images,rules=augment(images,rules,'chatgpt' if chatgpt else 'openai',_mixed_reference_input)
-    from .prompt_templates import TEMPLATE_OWNERSHIP
-    rules += TEMPLATE_OWNERSHIP
+    images, rules = _prepare_inputs(images, rules, 'chatgpt' if chatgpt else 'openai')
     content: list[dict] = [{"type": "input_text", "text": rules}]
     for index, item in enumerate(images, 1):
         label = (
@@ -1265,6 +1325,8 @@ def _openai_raw(images: list[dict], key: str, rules: str, timeout: int, *,
             content.append({"type": "input_text", "text": f"AUDIO-FREE VISUAL CONTEXT FOR THIS SEGMENT:\n{item['image_prompt']}"})
     payload = {"model": model, "input": [{"role": "user", "content": content}],
                "text": {"format": response_schemas.openai_format()}}
+    from .activity_inputs import report_inputs
+    report_inputs(content, payload['text']['format'])
     if chatgpt or streaming_enabled():
         # Plan OAuth requires streaming and store=false; API-key mode streams too.
         payload.update({"stream": True, "reasoning": {"summary": "auto"}})
@@ -1340,6 +1402,9 @@ def _chatgpt_stream(token: str, payload: dict, timeout: int) -> str:
                 send_stream("reasoning", event.get("text", ""))
             elif kind == "response.completed":
                 _check_openai_refusal(event.get("response", {}))
+                usage = event.get('response', {}).get('usage') or {}
+                if usage.get('input_tokens'):
+                    send_stream('usage', str(usage['input_tokens']))
                 completed = True
                 # Some clients send a complete output object without text deltas.
                 if not chunks:
@@ -1475,6 +1540,11 @@ def provider_error_message(error: Exception) -> str:
                 detail = " ".join(str(provider_error.get("message") or "").split())
         except (ValueError, requests.JSONDecodeError):
             detail = ""
+        if status in (403, 404) and "generativelanguage.googleapis.com" in str(response.url):
+            model = str(response.url).split("/models/")[-1].split(":")[0].split("?")[0]
+            message = (f"Gemini could not access {model} (HTTP {status}). Check the API project's "
+                       "model access or choose another model in Settings.")
+            return message + ("\n\nGoogle response: " + detail if detail else "")
         if status == 503 and "generativelanguage.googleapis.com" in str(response.url):
             message = (
                 "Google Gemini is temporarily overloaded for the selected model. This is a provider-capacity issue, "

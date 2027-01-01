@@ -1,4 +1,4 @@
-"""Text-only provider contract for refining Flux image edit instructions."""
+"""Text-only provider contract for Flux and Pony image prompt refinement."""
 
 
 from importlib.resources import files
@@ -15,7 +15,19 @@ DEFAULT_REFINEMENT = (
     + '\n\nReturn only the JSON transport requested by the application, containing the complete revised edit instruction.'
 )
 
-def refine_instruction(instruction,template,credentials,timeout,layout=None):
+PONY_REFINEMENT = (
+    'Write a positive Pony Realism SDXL prompt for the requested image edit. '
+    'Use compact, comma-separated visual descriptions and conventional Pony or booru tags when useful. '
+    'Describe the intended visible result in the painted area, including the subject, action, appearance, lighting and style only where supplied or necessary. '
+    'Preserve the requested changes, specific details, and relevant existing tags. '
+    'Avoid conversational editing commands, instructions to the renderer, shot directions, explanations, timecodes, and unsupported visual assumptions. '
+    'The input is text only; do not claim to inspect the image or mask. '
+    'Include the standard Pony quality, source and rating preamble once, followed by the positive prompt. '
+    'Return only the JSON transport requested by the application.'
+)
+
+
+def refine_instruction(instruction,template,credentials,timeout,layout=None,model_family="flux"):
     from string import Template
     from .ai import _provider_raw_impl,_parse_json
     from .response_schemas import using
@@ -23,7 +35,7 @@ def refine_instruction(instruction,template,credentials,timeout,layout=None):
     template=Template(template).safe_substitute(current_prompt=instruction,image_edit_instruction=instruction)
     rules=(template+'\n\nCurrent edit instruction:\n'+instruction+
            '\nRefine only the supplied text; do not infer visual details.')
-    schema=dict(type='object',title='flux_image_edit_instruction',properties={'prompt':{'type':'string'}},required=['prompt'],additionalProperties=False)
+    schema=dict(type='object',title=f'{model_family}_image_edit_instruction',properties={'prompt':{'type':'string'}},required=['prompt'],additionalProperties=False)
     context=None
     if layout:
         from .output_templates import template_contract,validate_layout
@@ -43,4 +55,7 @@ def refine_instruction(instruction,template,credentials,timeout,layout=None):
         raw=render_response(raw,context)
     value=_parse_json(raw);prompt=value.get('prompt') if isinstance(value,dict) else None
     if not isinstance(prompt,str) or not prompt.strip():raise ValueError('The AI returned an empty image-edit instruction. Your original text is unchanged.')
+    if model_family=='pony':
+        from .pony_image import with_preamble
+        return with_preamble(prompt)
     return prompt.strip()

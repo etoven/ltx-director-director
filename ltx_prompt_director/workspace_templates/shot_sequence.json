@@ -18,5 +18,6 @@
     "generate": "Assemble completed shots in order.",
     "refine": ""
   },
-  "max_sequence_duration": null
+  "max_sequence_duration": null,
+  "output_template": "{{#section \"## GLOBAL\"}}${global_prompt}{{/section}}{{#section \"## SUBJECTS\"}}{{#subjects}}[Subject ${index}: ${name}]\n${prompt}\n\n{{/subjects}}{{/section}}{{#section \"## TIMELINE\"}}{{#segments}}[Segment ${index}] ${start} – ${end}\n${prompt}\n\n{{/segments}}{{/section}}"
 }

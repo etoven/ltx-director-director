@@ -1,8 +1,8 @@
 """One plain-text document with template-owned, immutable structure."""
 from difflib import SequenceMatcher
 
-from PySide6.QtCore import Qt, QSignalBlocker
-from PySide6.QtGui import QColor, QKeySequence, QTextCursor
+from PySide6.QtCore import Qt, QSignalBlocker, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QTextCursor
 from PySide6.QtWidgets import QTextEdit
 
 
@@ -18,15 +18,34 @@ from .markdown_editor import MarkdownEdit
 
 
 class ContinuousPromptEditor(MarkdownEdit):
+    sectionClicked = Signal()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if (event.button() == Qt.MouseButton.LeftButton and not self.textCursor().hasSelection()
+                and not self.review_active() and self.viewport().rect().contains(event.position().toPoint())):
+            self.sectionClicked.emit()
+
+    def scroll_to_section(self, field, heading):
+        # Moving a temporary cursor keeps the insertion point and undo stack intact.
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(max(0, field['start'] - length(heading.lstrip())))
+        top = self.cursorRect(cursor).top() - 4
+        bottom = self.cursorRect().bottom() + 4 - self.viewport().height()
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.value() + max(top, bottom))
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptRichText(False)
         self.setAccessibleName('Unified prompt text')
         self.highlight_timeline_timecodes = True
         self.ranges = []
+        self.changed_key = None
         self._text = ''
         self._internal = False
         self.review_applying = lambda: False
+        self.review_active = lambda: False
         self.writable = lambda: True
         self.textChanged.connect(self._validate_change)
 
@@ -98,6 +117,7 @@ class ContinuousPromptEditor(MarkdownEdit):
     def _validate_change(self):
         if self._internal:
             return
+        self.changed_key = None
         new = self.toPlainText()
         old = self._text
         if new == old:
@@ -108,14 +128,20 @@ class ContinuousPromptEditor(MarkdownEdit):
         # Match unchanged text OUTSIDE a field, rather than a minimal diff.
         # A newline inserted at a field's end can match the first character
         # of a protected separator; it still belongs to the editable field.
-        field = None
-        for candidate in self.ranges:
-            prefix = passage(old, 0, candidate['start'])
-            suffix = passage(old, candidate['end'], length(old))
-            if (len(new) >= len(prefix) + len(suffix)
-                    and new.startswith(prefix) and new.endswith(suffix)):
-                field = candidate
-                break
+        # Most edits are in the cursor field. Validate its boundaries first.
+        active = self.section_for_cursor()
+        # Qt offsets count UTF-16 units. Encode each document once, even
+        # when a paste or deletion moves the cursor into another section.
+        before = old.encode('utf-16-le')
+        after = new.encode('utf-16-le')
+
+        def matches(candidate):
+            start, end = candidate['start'] * 2, candidate['end'] * 2
+            return (len(after) >= start + len(before) - end
+                    and after.startswith(before[:start]) and after.endswith(before[end:]))
+
+        field = active if active and matches(active) else next(
+            (candidate for candidate in self.ranges if matches(candidate)), None)
         if field is None or not self.writable() or self.isReadOnly():
             # Covers native context-menu slots, accessibility and QTextCursor
             # mutations as well as keyboard/paste/input-method entry points.
@@ -128,7 +154,8 @@ class ContinuousPromptEditor(MarkdownEdit):
                 finally:
                     self._internal = False
             return
-        delta = length(new) - length(old)
+        self.changed_key = field['key']
+        delta = (len(after) - len(before)) // 2
         passed = False
         for r in self.ranges:
             if r is field:
@@ -139,28 +166,55 @@ class ContinuousPromptEditor(MarkdownEdit):
                 r['end'] += delta
         self._text = new
 
+    def mirror_field(self, key, text):
+        field = next((r for r in self.ranges if r['key'] == key), None)
+        if field is None or self.field_text(key) == text:
+            return
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(field['start'])
+        cursor.setPosition(field['end'], QTextCursor.MoveMode.KeepAnchor)
+        scroll = self.verticalScrollBar()
+        top = scroll.value()
+        with QSignalBlocker(self):
+            cursor.insertText(text)
+            scroll.setValue(top)
+        delta = length(text) - (field['end'] - field['start'])
+        field['end'] += delta
+        for following in self.ranges[self.ranges.index(field) + 1:]:
+            following['start'] += delta
+            following['end'] += delta
+        self._text = self.toPlainText()
+        self.viewport().update()
+
     def set_parts(self, parts):
         text = ''.join(part['text'] for part in parts)
-        old = self.toPlainText()
-        if old != text:
+        if self.toPlainText() != text:
             scroll = self.verticalScrollBar().value()
             saved = self.textCursor()
+            # Restore selection relative to the field even when earlier
+            # sections changed length. Template refreshes need no text diff.
+            starts = {}
+            pos = 0
+            for part in parts:
+                end = pos + length(part['text'])
+                if part['kind'] == 'field':
+                    starts[part['key']] = (pos, end)
+                pos = end
+
+            def relocate(offset):
+                field = self.section_at(offset)
+                if field and field['key'] in starts:
+                    start, end = starts[field['key']]
+                    return min(end, start + offset - field['start'])
+                return min(pos, offset)
+
+            anchor, position = relocate(saved.anchor()), relocate(saved.position())
             with QSignalBlocker(self):
-                self._internal = True
-                try:
-                    cursor = QTextCursor(self.document())
-                    cursor.beginEditBlock()
-                    for tag, a, b, c, d in reversed(SequenceMatcher(None, old, text, autojunk=False).get_opcodes()):
-                        if tag != 'equal':
-                            cursor.setPosition(length(old[:a]))
-                            cursor.setPosition(length(old[:b]), QTextCursor.MoveMode.KeepAnchor)
-                            cursor.insertText(text[c:d])
-                    cursor.endEditBlock()
-                    if not old:
-                        self.document().clearUndoRedoStacks()
-                    self.setTextCursor(saved)
-                finally:
-                    self._internal = False
+                self.setPlainText(text)
+                saved = self.textCursor()
+                saved.setPosition(anchor)
+                saved.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
+                self.setTextCursor(saved)
             self.verticalScrollBar().setValue(scroll)
         self._text = text
         self.ranges = []
@@ -171,12 +225,37 @@ class ContinuousPromptEditor(MarkdownEdit):
                 self.ranges.append({**part, 'start': position, 'end': end})
             position = end
 
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.review_active():
+            return
+        painter = QPainter(self.viewport())
+        color = self.palette().placeholderText().color()
+        painter.setPen(color)
+        metrics = painter.fontMetrics()
+        for field in self.ranges:
+            # A shorter approved draft can paint before the next section refresh.
+            if (field['start'] != field['end'] or not field.get('example')
+                    or field['start'] >= self.document().characterCount()):
+                continue
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(field['start'])
+            rect = self.cursorRect(cursor)
+            if not event.rect().intersects(rect.adjusted(0, 0, self.viewport().width(), 0)):
+                continue
+            x = rect.left() + 3
+            hint = metrics.elidedText(field['example'], Qt.TextElideMode.ElideRight,
+                                      max(0, self.viewport().width() - x - 5 - getattr(self, "action_width", 0)))
+            painter.drawText(x, rect.top() + metrics.ascent(), hint)
+
     def field_text(self, key):
         r = next(r for r in self.ranges if r['key'] == key)
         return passage(self._text, r['start'], r['end'])
 
     def view_position(self, position):
         """Map source offsets into the temporary red/green review document."""
+        if not self.review_active():
+            return position
         shown = self.document().toPlainText()
         if shown == self._text:
             return position
@@ -191,26 +270,18 @@ class ContinuousPromptEditor(MarkdownEdit):
         if r is None:
             self.setExtraSelections([])
             return
-        first, last = self.view_position(r['start']), self.view_position(r['end'])
-        selections = []
-        block = self.document().findBlock(first)
-        while block.isValid() and block.position() <= last:
-            fragments = block.begin()
-            while not fragments.atEnd():
-                fragment = fragments.fragment()
-                a, b = max(first, fragment.position()), min(last, fragment.position() + fragment.length())
-                # Keep the review's red/green backgrounds visible.
-                if a < b and fragment.charFormat().background().style() == Qt.BrushStyle.NoBrush:
-                    selected = QTextEdit.ExtraSelection()
-                    selected.cursor = QTextCursor(self.document())
-                    selected.cursor.setPosition(a)
-                    selected.cursor.setPosition(b, QTextCursor.MoveMode.KeepAnchor)
-                    selected.format.setBackground(QColor('#263e50'))
-                    selections.append(selected)
-                fragments += 1
-            block = block.next()
-        self.setExtraSelections(selections)
+        if not self.review_active():
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = QTextCursor(self.document())
+            limit = self.document().characterCount() - 1
+            selection.cursor.setPosition(min(limit, r['start']))
+            selection.cursor.setPosition(min(limit, r['end']), QTextCursor.MoveMode.KeepAnchor)
+            selection.format.setBackground(QColor(91, 169, 224, 42))
+            self.setExtraSelections([selection])
         if reveal:
+            # cursorPositionChanged can precede textChanged. A stale source
+            # during typing is not a diff projection.
+            first = self.view_position(r['start'])
             cursor = QTextCursor(self.document())
             cursor.setPosition(first)
             self.setTextCursor(cursor)

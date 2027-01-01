@@ -83,7 +83,8 @@ def _combine_rendered_projects(records, root, ident, name, snapshots=None):
             os.replace(pending,meta_path)
         except Exception:
             target.unlink(missing_ok=True);meta_path.unlink(missing_ok=True);raise
-    return meta
+    from .revision_store import adopt
+    return adopt(root,meta)
 
 
 def import_collection_projects(records, directory, snapshots=None):
@@ -168,4 +169,5 @@ def combine_projects(records,root,ident,name,snapshots=None):
             pending=temporary/'metadata.json';pending.write_text(json.dumps(meta,indent=2));os.replace(pending,meta_path)
         except Exception:
             target.unlink(missing_ok=True);meta_path.unlink(missing_ok=True);raise
-    return meta
+    from .revision_store import adopt
+    return adopt(root,meta)

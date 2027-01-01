@@ -1,10 +1,11 @@
 """Compact native panel surfaces based on the supplied panel references."""
 from __future__ import annotations
 
+from .menu_strings import MENU_TEXT
 import copy
 from pathlib import Path
 from PySide6.QtCore import Qt, QSize, QRect, QRectF, QTimer
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QLinearGradient
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QPixmapCache, QLinearGradient
 from PySide6.QtWidgets import (QApplication, QAbstractItemView, QCheckBox, QComboBox, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QMenu, QMessageBox, QPushButton,
     QSizePolicy, QStackedWidget, QStyle, QStyledItemDelegate, QToolButton,
@@ -73,6 +74,8 @@ class ProjectCardDelegate(QStyledItemDelegate):
     def __init__(self, owner, parent):
         super().__init__(parent); self.owner = owner
         self.render_phase=0
+        self.project_jobs = {}
+        self.waiting_positions = {}
         self.render_timer=QTimer(self);self.render_timer.setInterval(80)
         self.render_timer.timeout.connect(self.advance_render_spinner)
         if hasattr(owner,'render_queue'):owner.render_queue.changed.connect(self.sync_render_spinner)
@@ -81,7 +84,16 @@ class ProjectCardDelegate(QStyledItemDelegate):
         self.render_phase=(self.render_phase+1)%12;self.parent().viewport().update()
 
     def sync_render_spinner(self):
-        busy=any(j.state in {'Waiting','Rendering','Cancelling'} for j in self.owner.render_queue.jobs)
+        queue = self.owner.render_queue
+        self.project_jobs = {}
+        for job in queue.jobs:
+            if not job.project_id or job.state not in {'Waiting', 'Rendering', 'Cancelling'}:
+                continue
+            previous = self.project_jobs.get(job.project_id)
+            if previous is None or previous.state == 'Waiting' and job.state != 'Waiting':
+                self.project_jobs[job.project_id] = job
+        self.waiting_positions = queue.waiting_positions() if self.project_jobs else {}
+        busy = bool(self.project_jobs)
         if busy and not self.render_timer.isActive():self.render_timer.start()
         elif not busy:self.render_timer.stop()
         self.parent().viewport().update()
@@ -140,16 +152,24 @@ class ProjectCardDelegate(QStyledItemDelegate):
             text = card.adjusted(s(9), image.bottom()-card.top()+s(7), -s(7), -s(6))
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         if isinstance(icon, QIcon):
-            pixmap = icon.pixmap(QSize(480, 280))
+            cache_key = f"director-cover:{icon.cacheKey()}:{image.width()}x{image.height()}"
+            pixmap = QPixmapCache.find(cache_key)
+            if pixmap is None:
+                pixmap = icon.pixmap(QSize(480, 280))
+                if not pixmap.isNull():
+                    pixmap = pixmap.scaled(image.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                           Qt.TransformationMode.SmoothTransformation)
+                    QPixmapCache.insert(cache_key, pixmap)
             if not pixmap.isNull():
-                pixmap = pixmap.scaled(image.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-                painter.save(); painter.setClipRect(image)
-                painter.drawPixmap(image.center()-pixmap.rect().center(), pixmap); painter.restore()
-        queue=getattr(self.owner,'render_queue',None)
-        job=queue.for_project(meta.get('id')) if queue else None
+                painter.save()
+                painter.setClipRect(image)
+                painter.drawPixmap(image.center() - pixmap.rect().center(), pixmap)
+                painter.restore()
+        job = self.project_jobs.get(str(meta.get('id') or ''))
         if job:
             from .render_widgets import paint_render_overlay
-            paint_render_overlay(painter,image,job,queue.position(job),self.render_phase,option.font,scale)
+            paint_render_overlay(painter, image, job, self.waiting_positions.get(job.id, 0),
+                                 self.render_phase, option.font, scale)
         font = QFont(option.font); font.setPixelSize(s(14)); painter.setFont(font)
         painter.setPen(QColor('#edf0ed'))
         fm = painter.fontMetrics(); line = max(s(17), fm.height())
@@ -219,7 +239,7 @@ class ProjectLibrarySurface:
         menu.addAction(owner.open_project_action)
         self.new.setMenu(menu); self.new.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.rename = self.button('Rename', 'Rename selected project or collection', self.rename_selected, actions, 'rename')
-        self.rename_action=QAction('Rename',owner.project_list)
+        self.rename_action=QAction(MENU_TEXT['projectlibrarysurface_rename'],owner.project_list)
         self.rename_action.setShortcut(QKeySequence('F2'))
         self.rename_action.setShortcutVisibleInContextMenu(True)
         self.rename_action.setToolTip('Rename (' + self.rename_action.shortcut().toString() + ')')
@@ -227,7 +247,7 @@ class ProjectLibrarySurface:
         self.rename_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.rename_action.triggered.connect(self.rename_selected)
         owner.project_list.addAction(self.rename_action)
-        self.shot_take_action = QAction('Combine as Shot Take', owner.project_list)
+        self.shot_take_action = QAction(MENU_TEXT['projectlibrarysurface_combine_as_shot_take'], owner.project_list)
         self.shot_take_action.setShortcut(QKeySequence('Ctrl+G'))
         self.shot_take_action.setShortcutVisibleInContextMenu(True)
         self.shot_take_action.setToolTip('Combine as Shot Take (' + self.shot_take_action.shortcut().toString() + ')')
@@ -244,9 +264,9 @@ class ProjectLibrarySurface:
         more.setToolTipsVisible(True)
         owner.add_project_save_actions(more)
         more.addSeparator()
-        self.duplicate_action=more.addAction('Duplicate project',owner.duplicate_library_project)
-        self.details_action=more.addAction('Project details…',owner.edit_library_project)
-        self.archive_action=more.addAction('Archive / restore selection',owner.toggle_archive_selected)
+        self.duplicate_action=more.addAction(MENU_TEXT['projectlibrarysurface_duplicate_project'],owner.duplicate_library_project)
+        self.details_action=more.addAction(MENU_TEXT['projectlibrarysurface_project_details'],owner.edit_library_project)
+        self.archive_action=more.addAction(MENU_TEXT['projectlibrarysurface_archive_restore_selection'],owner.toggle_archive_selected)
         sort_action = QWidgetAction(more); sort_action.setDefaultWidget(owner.project_sort); more.addAction(sort_action)
         owner.project_icon_button.menu().setTitle('Thumbnail size')
         more.addMenu(owner.project_icon_button.menu())
@@ -255,6 +275,8 @@ class ProjectLibrarySurface:
         self.browser = QFrame(); self.browser.setObjectName('projectBrowser')
         browser = QVBoxLayout(self.browser); browser.setContentsMargins(6,6,6,6); browser.setSpacing(6)
         search = QHBoxLayout(); search.setSpacing(4); search.addWidget(owner.project_search,1)
+        self.cleanup = self.button('', 'Project cleanup · Check for related projects',
+                                   lambda: owner.check_project_cleanup(),search,'cleanup')
         self.grid = self.button('', 'Grid view', lambda: self.set_view('grid'),search,'grid')
         self.list = self.button('', 'List view', lambda: self.set_view('list'),search,'list')
         for button in (self.grid,self.list):button.setCheckable(True)
@@ -469,7 +491,7 @@ class PromptSurface(QFrame):
         self.scope.setToolTip('Segment edits one beat. Global directs the whole sequence. Unified edits the production draft.')
         self.scope.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed)
         header.addWidget(self.scope,1)
-        self.collapse=QAction('Collapse prompt editor',self.scope);self.collapse.setCheckable(True)
+        self.collapse=QAction(MENU_TEXT['promptsurface_collapse_prompt_editor'],self.scope);self.collapse.setCheckable(True)
         self.scope.addAction(self.collapse)
         self.scope.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
         layout.addLayout(header)
@@ -634,7 +656,7 @@ class PromptSurface(QFrame):
             for preset in presets:
                 action=self.quick_menu.addAction(preset['name']);action.setEnabled(not owner.ai_busy and bool(owner.segments))
                 action.triggered.connect(lambda checked=False,p=preset:self.global_quick_fix(p))
-        self.quick_menu.addSeparator();self.quick_menu.addAction('Effects Library…',lambda:owner.open_effects_library('segment'))
+        self.quick_menu.addSeparator();self.quick_menu.addAction(MENU_TEXT['promptsurface_instructions_effects'],lambda:owner.open_effects_library('segment'))
 
     def global_quick_fix(self,preset):
         from .prompt_tags import insert_note

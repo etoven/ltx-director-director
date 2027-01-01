@@ -21,14 +21,18 @@ def duration(path):
         return float(media.duration / av.time_base)
 
 
-def continuation_reference(path, marked_duration=None, overlap=OVERLAP_SECONDS, trim_start=0, *, frame_limit=None):
+def continuation_reference(path, marked_duration=None, overlap=OVERLAP_SECONDS, trim_start=0, *, frame_limit=None, incoming_side=None):
     from .blend_timing import blend_seconds
     length = duration(path) - trim_start/24
     if marked_duration is not None:length=min(length,float(marked_duration))
     if frame_limit is not None:
         available_frames = math.floor(length * 24 + 1e-4)
         window_frames = min(round(overlap * 24), available_frames)
-        frames = min(frame_limit, window_frames)
+        if incoming_side is not None:
+            # Split after clamping the join to the available trimmed media.
+            _, frames = blend_frame_halves(window_frames / 24, incoming_side)
+        else:
+            frames = min(frame_limit, window_frames)
         if frames <= 0:
             return None
         # The next group begins at the start of the full visual join. Keep its

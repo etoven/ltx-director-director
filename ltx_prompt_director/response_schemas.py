@@ -39,6 +39,7 @@ def named(name: str, schema: dict) -> dict:
     return {"title": name, **schema}
 
 
+EFFECT_INSTRUCTION = named("effect_instruction", record(prompt=text("The complete reusable instruction, ready to apply later.")))
 PROMPT = named("production_prompt", record(prompt=text("Complete editable production prompt; preserve all details.")))
 GLOBAL = named("global_direction", record(globalPrompt=text("Complete global direction.")))
 TIMING = named("selected_timing", record(duration=duration()))
@@ -116,7 +117,7 @@ def openai_format() -> dict:
     return {"type": "json_schema", "name": schema.pop("title"), "strict": True, "schema": schema}
 
 
-def gemini_config() -> dict:
+def gemini_config(model="") -> dict:
     schema = copy.deepcopy(current())
     # GenerateContent's JSON Schema subset does not constrain string length;
     # keep that check locally and retain the field's descriptive instruction.
@@ -126,8 +127,10 @@ def gemini_config() -> dict:
         if isinstance(node, list):
             return [supported(value) for value in node]
         return node
-    return {"temperature": 0.25, "responseMimeType": "application/json",
-            "responseJsonSchema": supported(schema)}
+    config = {"responseMimeType": "application/json", "responseJsonSchema": supported(schema)}
+    if not model.startswith("gemini-4-") and model != "gemini-helium":
+        config["temperature"] = 0.25
+    return config
 
 
 def validate(raw: str) -> None:

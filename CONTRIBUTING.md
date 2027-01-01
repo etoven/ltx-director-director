@@ -26,3 +26,15 @@ Update the illustrated guide that describes the changed capability. Capture the 
 `scripts/capture_docs.py` reproduces the Aurora demonstration screenshots without provider calls. Run it with Qt available and isolated application directories. The demo prompts are locally authored examples, and the review clip is sample media rather than an AI-generated output claim.
 
 Include the user-visible result and relevant validation in the pull request description. For a package release, verify the installed wheel as well as the source checkout.
+
+## Dialog responsiveness
+
+Every dialog request must produce immediate visible feedback. Show the dialog
+shell immediately or show an opening indicator before starting any work that
+could delay it. This applies to every cause of delay, including queued work,
+disk and network access, initialization and shutdown. Keep the event loop
+responsive. Show the current operation and measurable progress where available,
+with animated activity and elapsed time during waits of unknown length.
+Never silently abandon a dialog request. If opening fails, explain the problem
+and leave a usable retry or recovery path. Check slow, failed and successful
+launches, including the interval before the dialog first appears.

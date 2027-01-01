@@ -1,5 +1,6 @@
 """Native presentation and navigation for Director's illustrated setup guide."""
 from pathlib import Path
+from .director_controls import ActionButton
 from PySide6.QtCore import Qt, Signal, QEvent, QRect
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (QWidget, QFrame, QLabel, QPushButton, QVBoxLayout,
@@ -137,7 +138,7 @@ class WizardNavigation(QWidget):
             button.clicked.connect(lambda _, n=index: self.setCurrentRow(n)); layout.addWidget(button); self.buttons.append(button)
             if index == 3:
                 self.substeps = QWidget(); self.substeps.setObjectName('localSubsteps'); sub = QVBoxLayout(self.substeps); sub.setContentsMargins(0, 0, 0, 4); sub.setSpacing(2)
-                for number, text in enumerate(('Engine', 'Video · H3', 'Images · Flux', 'Writing · local')):
+                for number, text in enumerate(('Engine', 'Video · H3', 'Images · Flux', 'Images · Pony', 'Writing · local', 'Image upscaler', 'Images · H3')):
                     item = QPushButton(text); item.setObjectName('navRow'); item.setProperty('substep', True)
                     item.clicked.connect(lambda _, n=number: self.select_local(n))
                     badge = StatusBadge(); badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -164,7 +165,7 @@ class WizardNavigation(QWidget):
             button.style().unpolish(button); button.style().polish(button)
 
     def status(self, index, state, explanation):
-        names = ('Engine', 'Video · H3', 'Images · Flux', 'Writing · local')
+        names = ('Engine', 'Video · H3', 'Images · Flux', 'Images · Pony', 'Writing · local', 'Image upscaler', 'Images · H3')
         icon = {'ready': '✓', 'pending': '⚠', 'busy': '◷'}[state]
         button = self.subbuttons[index]
         self.badges[index].state = state; self.badges[index].update()
@@ -230,7 +231,7 @@ class WorkspaceTour(QDialog):
         self.title = label('', 'cardTitle'); layout.addWidget(self.title)
         self.body = label(''); layout.addWidget(self.body)
         self.hint = label('The highlighted control is in your workspace. This tour never starts a generation.', 'muted'); layout.addWidget(self.hint)
-        row = QHBoxLayout(); self.back = QPushButton('Back'); self.next = primary(QPushButton('Next'))
+        row = QHBoxLayout(); self.back = ActionButton('Back'); self.next = primary(ActionButton('Next', role='primary'))
         self.back.clicked.connect(lambda:self.show_step(self.index - 1)); self.next.clicked.connect(self.advance)
         row.addWidget(self.back); row.addStretch(); row.addWidget(self.next); layout.addLayout(row)
         self.show_step(0)

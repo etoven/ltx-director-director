@@ -67,8 +67,8 @@ def production_prompt(context):
 def queued_timeline_inputs(timeline, group, request, predecessors):
     """Resolve current media and joins for one job's original timeline group."""
     from types import SimpleNamespace
-    from .blend_conditioning import accepts_incoming_tail, outgoing_spec, stored_group_clip
-    from .blend_timing import DEFAULT_SECONDS, blend_seconds
+    from .blend_conditioning import accepts_incoming_tail, outgoing_spec, stored_group_clip, incoming_clip_duration
+    from .blend_timing import FPS, group_transition
     from .models import Segment
 
     segments = timeline['segments']
@@ -92,25 +92,32 @@ def queued_timeline_inputs(timeline, group, request, predecessors):
     def length(key):
         settings = options.get(str(key), {})
         authored = sum(segment.duration for segment in groups[key])
-        if settings.get('timelineLengthEdited') and authored:
-            return authored
-        return float(settings.get('requestedLength') or authored or request['duration'])
+        # The timeline already includes both edges of a blend. A stored
+        # requestedLength can survive deletion of an entire segment.
+        engine = settings.get('context', {}).get('workspaceDefinition', {}).get('engine')
+        reference = variant == 'ref2va' if key == group or not engine else engine == 'minimax_references'
+        if authored and (reference or settings.get('timelineLengthEdited')):
+            return round(authored * FPS) / FPS
+        return round(float(settings.get('requestedLength') or authored or request['duration']) * FPS) / FPS
 
     def transition(key):
-        settings = options.get(str(key), {})
         previous = order[order.index(key) - 1]
-        blend = settings.get('blend', 'perceptual_crossfade')
-        overlap = blend_seconds(settings.get('blendLength', DEFAULT_SECONDS), min(length(previous), length(key)),
-                                cut=blend == 'cut')
-        return dict(blend=blend, overlap=overlap, side=settings.get('blendSide', 'source'))
+        return group_transition(options.get(str(key), {}), options.get(str(previous), {}),
+                                previous, min(length(previous), length(key)))
 
     items = groups[group]
     variant = request['profile']['video_variant']
-    owner = SimpleNamespace(render_groups=lambda: groups, render_group_options=options,
+    owner = SimpleNamespace(shot_sequence_settings=timeline.get('shotSequence', {}), render_groups=lambda: groups, render_group_options=options,
                             render_group_duration=length, extension_transition=transition)
     outgoing = outgoing_spec(owner, group, items, variant)
     incoming = None
     position = order.index(group)
+    if variant == 'ref2va':
+        from .audio_tracks import group_audio_conditions
+        # Audio strips live on the assembled clock, where joins count once.
+        first = sum(round(length(key) * FPS) - round(transition(following)['overlap'] * FPS)
+                    for key, following in zip(order[:position], order[1:]))
+        request['_track_audio'] = group_audio_conditions(timeline.get('conditioningAudio', {}), first, round(length(group) * FPS))
     if position and accepts_incoming_tail(items):
         join = transition(group)
         if join['overlap']:
@@ -130,9 +137,13 @@ def queued_timeline_inputs(timeline, group, request, predecessors):
                              if str(key) == str(previous) and saved_revision == revision
                              and path and Path(path).is_file()), '')
             if path:
-                incoming = dict(path=path, duration=None, trim_start=0,
+                incoming = dict(path=path, duration=length(previous) if variant == 'ref2va' else None, trim_start=0,
                                 overlap=join['overlap'], side=join['side'])
             elif clip:
-                incoming = dict(path=clip['path'], duration=clip.get('duration') or length(previous),
+                incoming = dict(path=clip['path'], duration=incoming_clip_duration(clip, length(previous), variant),
                                 trim_start=clip.get('trim_start') or 0, overlap=join['overlap'], side=join['side'])
+    if incoming:
+        from .blend_conditioning import group_crop
+        if crop := group_crop(owner, previous):
+            incoming['video_crop'] = crop
     return items, length(group), incoming, outgoing, options.get(str(group), {}).get('attachmentRevision', 0)

@@ -136,8 +136,8 @@ def copy_legacy_data(mappings,progress=None):
     return copied
 
 
-def migrate_configuration(progress=None):
-    mappings,marker=migration_locations()
+def migrate_configuration(progress=None, *, locations=None):
+    mappings,marker=locations if locations is not None else migration_locations()
     if marker.is_file():return False
     copied=copy_legacy_data(mappings,progress)
     migrate_settings(mappings)

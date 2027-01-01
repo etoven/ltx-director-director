@@ -1,4 +1,6 @@
 """Library project actions on authored timeline groups."""
+from .director_controls import DirectorButtonBox
+from . import project_paths as storage_paths
 import copy
 import json
 from datetime import datetime, timezone
@@ -14,6 +16,19 @@ from .project_saves import payload_from_state
 
 CONTEXT = ('projectType', 'workspaceDefinition', 'directionOptions', 'minimaxH3',
            'globalPrompt', 'directorIntent', 'magicBuild')
+
+
+def remap_state(value, ids):
+    if isinstance(value, dict):
+        return {remap_state(k, ids): remap_state(v, ids) for k, v in value.items()}
+    if isinstance(value, list):
+        return [remap_state(item, ids) for item in value]
+    if isinstance(value, str):
+        prefix = 'subject:timeline:'
+        if value.startswith(prefix) and value[len(prefix):] in ids:
+            return prefix + ids[value[len(prefix):]]
+        return ids.get(value, value)
+    return value
 
 
 def group_window(owner, group):
@@ -35,6 +50,38 @@ def group_audio(records, start, end):
             clips.append(dict(clip, start_frame=left-start, trim_start=clip.get('trim_start', 0)+left-offset,
                               duration_frames=right-left))
     return clips
+
+
+def write_group_export(path, payload, segments, group, metadata_path):
+    """Choose the group's committed movie on the disk worker, never a neighbour's preview."""
+    from .project_archive import save_project_archive
+    options = payload['renderGroupOptions']['0']
+    if metadata_path and metadata_path.is_file():
+        metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+        entry = metadata.get('groupAttachments', {}).get(str(group), {})
+        revision = options.get('attachmentRevision', 0)
+        if (entry.get('revision', -1) > revision or
+                (entry.get('revision', -1) == revision and not (options.get('clip') or {}).get('path')
+                 and (entry.get('clip') or {}).get('path'))):
+            options.update(clip=entry['clip'], attachmentRevision=entry['revision'])
+    clip = options.get('clip') or {}
+    result = payload['videoRenderCache'].get('0', {}).get('result', {})
+    if result.get('path'):
+        same = (result['path'] == clip.get('path') or
+                (clip.get('mediaDigest') and clip['mediaDigest'] == result.get('render_token')))
+        if not same:
+            payload['videoRenderCache'] = {}
+        else:
+            if not Path(clip['path']).is_file():
+                clip['path'] = result['path']
+            result['path'] = clip['path']
+            for key in ('first_frame', 'last_frame'):
+                if not Path(result.get(key) or '').is_file():
+                    result.pop(key, None)
+    payload['groupExport'] = True
+    library = dict(name=Path(path).stem, segmentCount=len(segments),
+                   duration=sum(s.duration for s in segments))
+    save_project_archive(path, payload, segments, library_record=library)
 
 
 def write_group_project(meta, payload, segments, edge_paths, clip, linked_archive):
@@ -84,6 +131,7 @@ class ProjectPicker(QDialog):
         self.setWindowTitle('Replace group with linked project' if replacing else 'Add linked project group')
         self.resize(480, 420)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
         search = QLineEdit()
         search.setPlaceholderText('Search projects or collections')
         layout.addWidget(search)
@@ -94,7 +142,7 @@ class ProjectPicker(QDialog):
             item = QListWidgetItem(f"{record['name']}\n{collection}", self.projects)
             item.setData(Qt.ItemDataRole.UserRole, record['id'])
             item.setToolTip(record['projectPath'])
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons = DirectorButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         accept = buttons.button(QDialogButtonBox.StandardButton.Ok)
         accept.setText('Replace group' if replacing else 'Add group')
         layout.addWidget(buttons)
@@ -130,8 +178,7 @@ class TimelineGroups(QObject):
         offsets={key:group_window(o,key)[0]-starts[key] for key in groups}
         records=o.audio_panel.records()
         linked={ident:key for key in groups for ident in
-                (o.render_group_options.get(str(key),{}).get('projectLink',{}).get('audioIds',[]) +
-                 o.render_group_options.get(str(key),{}).get('importedAudioIds',[]))}
+                o.render_group_options.get(str(key),{}).get('projectLink',{}).get('audioIds',[])}
         if any(record['id'] in linked for record in records):
             for record in records:
                 if record['id'] in linked:record['start_frame']+=offsets[linked[record['id']]]
@@ -186,39 +233,47 @@ class TimelineGroups(QObject):
             segment.render_group = 0
             segment.source_project_id = ''
         payload.update({key: value for key, value in opts.get('context', {}).items() if key != 'output'})
-        opts.pop('sequenceId', None)
-        for field in ('blend', 'blendLength', 'blendSide', 'playbackAlignment', 'importedAudioIds'):
+        source = payload['groupedSequence'] if o.workspace_engine == 'shot_sequence' else {}
+        for field in ('blend', 'blendLength', 'blendSide', 'playbackAlignment', 'importedAudioIds', 'importedAuthoring'):
             opts.pop(field, None)
         states = {key.rsplit(':', 1)[0]+':0': value for key, value in payload['promptTemplateStates'].items()
                   if key.endswith(f':{group}')}
         cached = payload['videoRenderCache'].get(str(group))
-        if not opts.get('clip') and cached and cached.get('result', {}).get('path'):
+        if (not (opts.get('clip') or {}).get('path') and not opts.get('attachmentRevision')
+                and cached and cached.get('result', {}).get('path')):
             opts['clip'] = copy.deepcopy(cached['result'])
-        payload.update(frames=[s.to_dict() for s in segments], groupedSequence={}, combinedSources=[],
+        rows = [raw for raw in source.get('authoring', []) if raw.get('render_group', 0) == group]
+        if rows and payload.get('workspaceDefinition', {}).get('engine') != 'shot_sequence':
+            segments = [Segment.from_dict(raw) for raw in rows]
+            for segment, raw in zip(segments, rows):
+                segment.render_group = 0
+                segment.source_project_id = ''
+                if raw.get('archiveOriginal'):
+                    segment._archive_source = tuple(raw['archiveOriginal'])
+            rows = []
+        ids = {segment.id for segment in segments}
+        combined = [item for item in payload['combinedSources'] if item.get('shotId') in ids]
+        payload.update(frames=[s.to_project_dict() for s in segments], groupedSequence={}, combinedSources=combined,
                        activeRenderGroup=0, videoExtensions=0, renderGroupOptions={'0': opts},
                        videoRenderCache={'0': cached} if cached else {}, promptTemplateStates=states)
         audio = payload['conditioningAudio']
         audio['clips'] = group_audio(audio['clips'], start, end)
-        # project_payload has captured the current sequence projection already.
-        source = o.grouped_sequence.record()
-        rows = [copy.deepcopy(raw) for raw in source.get('authoring', [])
-                if raw.get('render_group', 0) == group]
         if rows:
             if o.workspace_engine == 'shot_sequence':
                 opts['sequenceId'] = segments[0].id
             for raw in rows:
                 raw['render_group'] = 0
             payload['groupedSequence'] = dict(authoring=rows, workspaceType=source.get('workspaceType'))
-        ids = {segment.id for segment in segments}
         settings = payload.get('shotSequence', {})
         settings['shot_transitions'] = {key: value for key, value in settings.get('shot_transitions', {}).items()
                                         if key in ids}
-        payload['projectNarrative'] = {}
+        settings['strip_crops'] = {k: v for k, v in settings.get('strip_crops', {}).items()
+                                   if k in ids or k == opts.get('sequenceId')}
         return payload, segments, opts, link, start, end, cached
 
     def export_group(self, group):
         from .file_dialogs import choose_document_save
-        from .project_archive import save_project_archive
+        from .ui import project_library_path
         from .media import safe_media_filename
         o = self.owner
         ordinal = list(o.render_groups()).index(group) + 1
@@ -231,9 +286,127 @@ class TimelineGroups(QObject):
         if Path(path).suffix.lower() != '.ltxd':
             path += '.ltxd'
         payload, segments, *_ = self.group_snapshot(group)
-        o.start_disk_job(save_project_archive, (path, payload, segments),
+        metadata = storage_paths.metadata(project_library_path(), o.current_project_id) if o.current_project_id else None
+        o.start_disk_job(write_group_export, (path, payload, segments, group, metadata),
                          lambda _: o.record_export(path), lambda message: o.export_failed(path, message),
                          serialized=True)
+
+    def insert_empty_after(self, group, shot_id=None):
+        from .blend_timing import FPS
+        from .empty_group import defaults
+
+        o = self.owner
+        sequence = o.workspace_engine == 'shot_sequence'
+        rows = [i for i, item in enumerate(o.segments)
+                if (item.id == shot_id if sequence and shot_id else item.render_group == group)]
+        if not rows:
+            return
+        models, key, mode, seconds, count, frames = defaults(o.settings, o.workspace_definitions)
+        if not key:
+            o.statusBar().showMessage('Enable a MiniMax workspace to add an empty project group.', 6000)
+            return
+        row = rows[-1] + 1
+        o.finish_prompt_reviews()
+        if sequence:
+            o.grouped_sequence.ensure_authoring()
+        else:
+            o.store_render_group()
+        # Group IDs also own attachments, renders and drafts. Only change display order.
+        new = max([*o.render_groups(), *map(int, o.render_group_options)]) + 1
+        total = seconds * FPS
+        length, extra = divmod(total, count)
+        segments = [Segment('Text segment', '', '', 'text', 'text', '',
+                            (length + (i < extra)) / FPS, render_group=new) for i in range(count)]
+        workspace = copy.deepcopy(models[key])
+        context = dict(projectType=key, workspaceDefinition=workspace, globalPrompt='', directorIntent='',
+                       directionOptions=dict(requestedLength=seconds),
+                       minimaxH3=dict(mode=workspace['engine'].removeprefix('minimax_'),
+                                     prompt='', drafts={}, referenceImages=[]))
+        overlap = 0 if mode == 'cut' else frames / FPS
+        options = dict(context=context, requestedLength=seconds, requestedFrames=total,
+                       blend=mode, blendLength=overlap, blendSide='source')
+        o.render_group_options[str(new)] = options
+        if sequence:
+            # The sequence stores outgoing joins, while authored groups own incoming joins.
+            previous = o.segments[row-1]
+            shot = Segment(f'Group {row+1}', '', '', 'text', 'start', '', seconds,
+                           render_group=new, shot_trimmed=True, media_duration_frames=total)
+            options['sequenceId'] = shot.id
+            joins = o.shot_sequence_settings.setdefault('shot_transitions', {})
+            if row < len(o.segments) and previous.id in joins:
+                joins[shot.id] = dict(joins[previous.id])
+                joins[shot.id].pop('playback_frames', None)
+            joins[previous.id] = dict(blend=mode, overlap=min(previous.duration, overlap), side='source')
+            o.grouped_sequence.data['authoring'].extend(s.to_dict() for s in segments)
+            o.segments.insert(row, shot)
+        else:
+            o.segments[row:row] = segments
+            o.video_extensions = len(o.render_groups()) - 1
+            o._active_render_group = new
+            o.apply_render_group(context)
+        o.refresh_timeline(row)
+        if sequence:
+            o.shot_sequence_panel.shots.setCurrentRow(row)
+        o.mark_dirty()
+
+    def insert_exports(self, projects, row):
+        """Keep one independent attachment and prompt state per dropped group."""
+        o = self.owner
+        first = max(o.render_groups()) + 1 if o.segments else 0
+        audio = o.audio_panel.records()
+        offset = round(sum(o.grouped_sequence.display_durations()[:row]) * 24)
+        inserted = []
+        for group, (payload, segments, clips) in enumerate(projects, first):
+            source, original = next(iter(payload['renderGroupOptions'].items()))
+            options = copy.deepcopy(original)
+            options.pop('projectLink', None)
+            ids = {segment.id: uuid4().hex for segment in segments}
+            for segment in segments:
+                segment.id = ids[segment.id]
+                segment.render_group = group
+                segment.source_project_id = ''
+            if o.workspace_engine == 'shot_sequence':
+                rows = o.grouped_sequence.data.setdefault('authoring', [])
+                for segment in segments:
+                    segment.render_group = group
+                    raw = segment.to_project_dict()
+                    if getattr(segment, '_archive_source', None):
+                        raw['archiveOriginal'] = segment._archive_source
+                    rows.append(raw)
+                clip = options.get('clip') or {}
+                segments = [Segment(f'Group {group+1}', clip.get('path', ''), clip.get('preview_path', ''),
+                                    'video' if clip.get('path') else 'text', render_group=group,
+                                    duration=clip.get('duration') or sum(s.duration for s in segments),
+                                    trim_start=clip.get('trim_start', 0), shot_trimmed=True,
+                                    id=uuid4().hex,
+                                    media_duration_frames=clip.get('media_duration_frames'))]
+                segments[0]._media_digest = clip.get('mediaDigest', '')
+            context = options.setdefault('context', o.capture_render_group())
+            for field in CONTEXT:
+                if field in payload:
+                    context[field] = copy.deepcopy(payload[field])
+            old = options.get('sequenceId')
+            options['sequenceId'] = segments[0].id if o.workspace_engine == 'shot_sequence' else ids.get(old, uuid4().hex)
+            o.combined_sources.extend(remap_state(payload.get('combinedSources', []), ids))
+            crop = payload.get('shotSequence', {}).get('strip_crops', {}).get(old)
+            if crop:
+                o.shot_sequence_settings.setdefault('strip_crops', {})[options['sequenceId']] = crop
+            o.render_group_options[str(group)] = options
+            for name, state in payload.get('promptTemplateStates', {}).items():
+                if name.endswith(f':{source}'):
+                    o.prompt_template_states[name.rsplit(':', 1)[0]+f':{group}'] = remap_state(state, ids)
+            cached = payload.get('videoRenderCache', {}).get(source)
+            if cached and payload.get('groupExport'):
+                o.video_render_cache[str(group)] = cached
+            audio.extend(dict(c, id=uuid4().hex, start_frame=offset+c['start_frame']) for c in clips)
+            offset += round(sum(s.duration for s in segments)*24)
+            inserted.extend(segments)
+        o.segments[row:row] = inserted
+        o.video_extensions = max(0, len(o.render_groups()) - 1)
+        o.audio_panel.set_project(audio, o.audio_panel.enabled.isChecked())
+        o.mark_dirty()
+        o.refresh_timeline(row)
+        o.statusBar().showMessage(f'Imported {len(projects)} project group(s)', 6000)
 
     def replace_group(self, group):
         from .file_dialogs import choose_document_open
@@ -252,8 +425,9 @@ class TimelineGroups(QObject):
         def read():
             payload = read_project(path, directory)
             segments = project_segments(payload, instance)
-            authoring = payload.get('groupedSequence', {}).get('authoring', [])
-            if authoring:
+            from .project_archive import opening_rows
+            authoring = opening_rows(payload)
+            if authoring is not payload['frames']:
                 segments = [Segment.from_dict(raw) for raw in authoring]
                 for segment, raw in zip(segments, authoring):
                     if raw.get('archiveOriginal'):
@@ -283,7 +457,7 @@ class TimelineGroups(QObject):
         name = f'{o.current_project_name} · Group {ordinal}'
         meta = dict(id=ident, name=name, collection=o.current_collection or '', projectType=payload['projectType'],
                     savedAt=datetime.now(timezone.utc).isoformat(),
-                    projectPath=str(root / f'{ident}.LTXD'), segmentCount=len(segments), duration=(end-start)/24)
+                    projectPath=str(storage_paths.archive(root, ident)), segmentCount=len(segments), duration=(end-start)/24)
         clip = opts.get('clip') or (cached or {}).get('result', {})
         if clip.get('path'):
             meta['previewVideoPath'] = clip['path']
@@ -310,7 +484,7 @@ class TimelineGroups(QObject):
             if key.endswith(f':{group}'):
                 del o.prompt_template_states[key]
         o.segments = [s for s in o.segments if s.render_group != group]
-        audio_ids = set(options.get('projectLink', {}).get('audioIds', ())) | set(options.get('importedAudioIds', ()))
+        audio_ids = set(options.get('projectLink', {}).get('audioIds', ()))
         if audio_ids:
             o.audio_panel.set_project([c for c in o.audio_panel.records() if c['id'] not in audio_ids],
                                       o.audio_panel.enabled.isChecked())
@@ -360,7 +534,7 @@ class TimelineGroups(QObject):
         session = o.project_sessions.get(link['id'], {})
         state = session.get('state') if session.get('dirty') else None
         from .ui import project_library_path
-        local_path = project_library_path() / f"{link['id']}.LTXD"
+        local_path = storage_paths.archive(project_library_path(), link['id'])
         source_path = local_path if local_path.is_file() else Path(link['path'])
         try:
             stat = source_path.stat()
@@ -425,7 +599,7 @@ class TimelineGroups(QObject):
             self.live_versions[token] = version
         o.start_disk_job(read, (), ready, failed, allow_close_on_error=True, activity=False)
 
-    def install(self, link, group, payload, segments, audio, ancestors, *, detached=False):
+    def install(self, link, group, payload, segments, audio, ancestors, *, detached=False, recovery=False):
         o = self.owner
         o.store_render_group()
         existing = group is not None
@@ -433,6 +607,14 @@ class TimelineGroups(QObject):
             group = max(o.render_groups())+1 if o.segments else 0
         key = str(group)
         options = o.render_group_options.setdefault(key, {})
+        if recovery:
+            # Retain the destination slot and its boundaries. Never import links,
+            # revision counters or audio ownership from a different project.
+            options = {name:options[name] for name in (
+                'projectLink','sequenceId','blend','blendLength','blendSide','context',
+                'attachmentRevision','dependencyRevision','recoveredAudioIds'
+            ) if name in options}
+            o.render_group_options[key] = options
         if detached:
             source_options = payload.get('renderGroupOptions', {})
             if len(source_options) == 1:
@@ -440,6 +622,9 @@ class TimelineGroups(QObject):
                 for name in ('projectLink', 'sequenceId', 'blend', 'blendLength', 'blendSide',
                              'playbackAlignment', 'importedAudioIds', 'context'):
                     incoming.pop(name, None)
+                if recovery:
+                    for name in ('attachmentRevision','dependencyRevision','recoveredAudioIds'):
+                        incoming.pop(name,None)
                 options.update(incoming)
         row = next((i for i,s in enumerate(o.segments) if s.render_group == group), len(o.segments))
         start = round(24*sum(s.duration for s in o.segments[:row]))
@@ -448,8 +633,9 @@ class TimelineGroups(QObject):
             return uuid5(NAMESPACE_URL, link['instance']+'/'+ident).hex
         if not segments:
             segments = [Segment('Empty linked project', '', '', 'text', duration=1/24, id='empty')]
+        ids = {segment.id: mapped(segment.id) for segment in segments}
         for segment in segments:
-            segment.id = mapped(segment.id)
+            segment.id = ids[segment.id]
             segment.render_group = group
             segment.source_project_id = '' if detached else link['id']
         sequence = o.workspace_engine == 'shot_sequence'
@@ -464,11 +650,22 @@ class TimelineGroups(QObject):
             o.segments[row:row] = segments
         if not detached:
             self.projections[link['instance']] = copy.deepcopy(segments)
-        old_ids = set(options.get('projectLink', {}).get('audioIds', ())) | set(options.get('importedAudioIds', ()))
+        old_ids = set(options.get('projectLink', {}).get('audioIds', ()))
+        if recovery:
+            old_ids.update(options.pop('recoveredAudioIds', ()))
         tracks = [c for c in o.audio_panel.records() if c['id'] not in old_ids]
+        if recovery:
+            # Independent timeline strips can span multiple groups. Leave them in place.
+            retained = {c['id'] for c in tracks}
+            audio = [c for c in audio if c['id'] not in retained]
         added = [dict(c, id=mapped(c['id']), start_frame=start+c['start_frame']) for c in audio]
+        if recovery and added:
+            options['recoveredAudioIds'] = [c['id'] for c in added]
         if added or old_ids:
-            o.audio_panel.set_project(tracks+added, o.audio_panel.enabled.isChecked())
+            if recovery:
+                o.audio_panel.set_project(tracks+added, o.audio_panel.enabled.isChecked(), o.audio_panel.track_modes.copy())
+            else:
+                o.audio_panel.set_project(tracks+added, o.audio_panel.enabled.isChecked())
         for name in list(o.prompt_template_states):
             if name.endswith(f':{group}'):
                 del o.prompt_template_states[name]
@@ -478,11 +675,15 @@ class TimelineGroups(QObject):
                 context[field] = copy.deepcopy(payload[field])
         length = sum(s.duration for s in segments)
         context['directionOptions']['requestedLength'] = length
-        options.update(projectLink=dict(link, ancestors=sorted(ancestors), audioIds=[c['id'] for c in added]),
-                       context=context, requestedLength=length, importedAuthoring=True, timelineLengthEdited=True)
-        if detached:
+        options.update(context=context, requestedLength=length, timelineLengthEdited=True)
+        # Copied rows and audio are ordinary timeline content. Only a live
+        # link owns a projection or follows the source project's audio.
+        for name in ('importedAuthoring', 'importedAudioIds', 'dismissedH3Frames'):
+            options.pop(name, None)
+        if not detached:
+            options['projectLink'] = dict(link, ancestors=sorted(ancestors), audioIds=[c['id'] for c in added])
+        else:
             options.pop('projectLink', None)
-            options['importedAudioIds'] = [c['id'] for c in added]
             for name in ('playbackAlignment', 'authoringOriginal', 'attachedVideoOnly'):
                 options.pop(name, None)
             source_groups = payload.get('renderGroupOptions', {})
@@ -491,7 +692,7 @@ class TimelineGroups(QObject):
                 source_key = next(iter(source_groups))
                 for name, value in payload.get('promptTemplateStates', {}).items():
                     if name.endswith(f':{source_key}'):
-                        o.prompt_template_states[name.rsplit(':', 1)[0]+f':{group}'] = copy.deepcopy(value)
+                        o.prompt_template_states[name.rsplit(':', 1)[0]+f':{group}'] = remap_state(value, ids)
         options['attachmentRevision'] = options.get('attachmentRevision', 0) + 1
         o.video_render_cache.pop(key, None)
         o._video_preview_cache.pop(o.video_preview_key(), None)
@@ -499,14 +700,17 @@ class TimelineGroups(QObject):
         clip = payload.get('library', {}).get('previewVideoPath')
         source_options = payload.get('renderGroupOptions', {})
         options['clip'] = {'path':clip, 'duration':length} if clip else {}
-        if not clip and len(source_options) == 1:
+        if len(source_options) == 1:
             source_group = next(iter(source_options.values()))
-            options['clip'] = copy.deepcopy(source_group.get('clip') or {})
+            if (source_group.get('clip') or {}).get('path'):
+                options['clip'] = copy.deepcopy(source_group['clip'])
         if sequence:
             shot = next((s for s in o.segments if s.render_group == group), None)
             if shot:
                 clip = options['clip']
-                shot.duration = length
+                shot.duration = clip.get('duration') or length
+                shot.trim_start = int(clip.get('trim_start') or 0)
+                shot._media_digest = clip.get('mediaDigest', '')
                 shot.media_path = clip.get('path', '')
                 shot.preview_path = clip.get('preview_path', '')
                 shot.kind = 'video' if shot.media_path else 'text'

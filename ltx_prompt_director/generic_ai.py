@@ -76,10 +76,9 @@ def refine_generic_segment(segments, selected_index, provider, model, api_key, i
     inputs = ai._refinement_images(segments, selected_index)
     inputs += [item for item in ai._minimax_reference_inputs([], provider, reference_images)
                if item.get("image")]
-    rules = _rules(segments, intent, "", False, False, False, reference_images,
-                   selected.prompt, f"Refine only segment {selected_index + 1}; preserve all other segments.", refine=True)
-    rules += '\nRequired transport: return only JSON with "prompt" and a positive "duration" for the selected segment.'
-    result = ai._parse_json(ai._structured_raw(inputs, provider, model, api_key, rules, timeout, schema=response_schemas.SEGMENT_TEXT))
+    result = ai._parse_json(ai._segment_edit_request(
+        segments, selected_index, intent, requested_total, inputs, provider, model, api_key,
+        timeout, 'generic', response_schemas.SEGMENT_TEXT))
     if not isinstance(result, dict) or not isinstance(result.get("prompt"), str) or not result["prompt"].strip():
         raise ai.AIResponseFormatError("The AI returned no refined segment prompt.")
     return {"prompt": result["prompt"].strip(), "imagePrompt": "",

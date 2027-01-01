@@ -21,9 +21,9 @@ def supports_structured_edit(provider, model):
     # Gemini Flash reasoning models support structured text/JSON output, but
     # Nano Banana image models don't support the segment-planning JSON schema.
     if provider == "gemini":
-        return (name == "gemini-flash-lite-latest" or bool(
+        return (name in {"gemini-flash-lite-latest", "gemini-flash-latest", "gemini-pro-latest", "gemini-helium"} or bool(
             re.match(r"^gemini-(?:[3-9]|[1-9]\d)(?:[.-]|$)", name))) and not (
-            "-image" in name or "-tts" in name or "-transcribe" in name
+            "-nano-banana-" in name or "-image" in name or "-tts" in name or "-transcribe" in name
         )
     return provider in {"openai", "chatgpt"} and bool(
         re.match(r"^gpt-(?:[6-9]|[1-9]\d)(?:[.-]|$)", name))

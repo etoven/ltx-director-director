@@ -134,22 +134,28 @@ def prepare_source(spec):
     from .models import Segment
     from .project_archive import materialize_source
     from PIL import Image,ImageOps
-    from .local_generation import data_root
-    from uuid import uuid4
+    from .project_paths import work_directory
     record=spec.get('input_segment') or spec['segment']
     segment=Segment.from_dict(record)
     archive=record.get('_archive_source') or (spec.get('archive_source') if not spec.get('input_segment') else None)
     if archive:segment._archive_source=tuple(archive)
     frozen=spec.get('editor_source_path')
-    original=frozen if frozen and Path(frozen).is_file() else materialize_source(segment)
-    if not spec.get('crop') and not spec.get('mask_path'):return original,original,None
+    original=frozen if isinstance(frozen,(str,Path)) and frozen and Path(frozen).is_file() else materialize_source(segment)
+    if not spec.get('crop') and not spec.get('mask_path'):
+        if spec.get('type')!='image_edit':
+            return original,original,None
+        import shutil
+        folder=work_directory('image')
+        retained=folder/('source-input'+Path(original).suffix.lower())
+        shutil.copy2(original,retained)
+        return str(retained),str(retained),None
     with Image.open(original) as source:
         image=ImageOps.exif_transpose(source)
         if spec.get('source_size') and tuple(spec['source_size'])!=image.size:raise ValueError('The image size changed. Reopen the image dialog to update the crop.')
         left,top,right,bottom=spec.get('crop') or (0,0,image.width,image.height)
         if not (0<=left<right<=image.width and 0<=top<bottom<=image.height):raise ValueError('The crop is outside the source image.')
         image=image.crop((left,top,right,bottom))
-        folder=data_root()/'jobs'/uuid4().hex;folder.mkdir(parents=True,exist_ok=True)
+        folder=work_directory('image')
         cropped=folder/'crop.png';image.save(cropped,format='PNG')
     import shutil
     retained=folder/('source-input'+Path(original).suffix.lower())
@@ -172,8 +178,7 @@ def run_image_edit(spec, profile, *, completed=None):
     from .local_generation import run_request
     from PIL import Image
     source,original,size=prepare_source(spec)
-    # The dialog's MP control sets the requested output; only the internal
-    # Flux canvas uses the 16-pixel grid. Source/crop resolution stays separate.
+    # Preserve the chosen export size separately from the internal model grid.
     if spec.get('output_size'):
         target_width,target_height=spec['output_size']
     elif spec.get('source_size'):
@@ -181,23 +186,30 @@ def run_image_edit(spec, profile, *, completed=None):
     else:
         from PIL import ImageOps
         with Image.open(original) as image:target_width,target_height=ImageOps.exif_transpose(image).size
-    width=((target_width+15)//16)*16;height=((target_height+15)//16)*16
+    h3 = profile.get('image_variant') == 'h3_image'
+    grid = 32 if h3 else 16
+    width = (target_width + grid - 1) // grid * grid
+    height = (target_height + grid - 1) // grid * grid
     request=dict(kind='image',operation='image_edit',profile=profile,
         source=source,prompt=spec['instruction'],references=[],width=width,height=height,
         steps=int(spec.get('steps') or profile.get('steps',30)))
     if spec.get('cfg') is not None:request['guidance_scale']=float(spec['cfg'])
-    # Keep reference pixels with this job and send them only to Flux, never to Refine.
-    import shutil
+    if h3:
+        request.update(steps=int(spec.get('steps') or profile.get('h3_image_steps', 6)), guidance_scale=1.0)
     references=[]
-    for index,ref in enumerate(spec.get('references') or []):
+    for ref in spec.get('references') or []:
         weight=max(0,min(1,float(ref.get('weight',.7))))
         if weight<=0:continue
         original_reference=Path(ref['path'])
         if not original_reference.is_file():raise ValueError('The selected reference image is no longer available.')
-        target=Path(source).with_name(f'edit-reference-{index}'+original_reference.suffix.lower())
-        if original_reference.resolve()!=target.resolve():shutil.copy2(original_reference,target)
-        references.append(dict(path=str(target)))
+        from .group_storage import copy_file
+        saved=Path(source).parent.parent/'Inputs'/('edit-reference-'+str(len(references))+original_reference.suffix.lower())
+        copy_file(original_reference,saved)
+        references.append(dict(path=str(saved)))
         role=ref.get('type','Style Reference')
+        if h3:
+            request['prompt'] += f'\nUse <Picture {len(references)+1}> as a {role.lower()} for <Picture 1> with {weight:.0%} influence.'
+            continue
         request['prompt']+=f'\nUse the additional reference image for {role.lower()} with {weight:.0%} influence; preserve the requested edits and source content otherwise.'
     request['references']=references
     mask_image=None
@@ -208,7 +220,7 @@ def run_image_edit(spec, profile, *, completed=None):
         if spec.get('crop'):mask_image=mask_image.crop(tuple(spec['crop']))
         if mask_image.getbbox() is None:raise ValueError('Paint an inpaint area before generating.')
         mask=Path(source).with_name('inpaint-mask.png');mask_image.save(mask,format='PNG');request['mask']=str(mask)
-    if spec.get('crop') or spec.get('mask_path'):request['job_dir']=str(Path(source).parent)
+    request['job_dir']=str(Path(source).parent)
     result=completed if completed is not None else run_request(request)
     with Image.open(result['path']) as output:
         if output.size!=(target_width,target_height):
@@ -216,11 +228,11 @@ def run_image_edit(spec, profile, *, completed=None):
             target=Path(result['path']).with_name('image-edit-output.png');output.save(target,format='PNG')
             result['path']=str(target)
     if mask_image is not None:
-        with Image.open(source) as original, Image.open(result['path']) as generated:
-            original=original.convert('RGBA').resize((target_width,target_height),Image.Resampling.LANCZOS)
+        with Image.open(source) as source_image, Image.open(result['path']) as generated:
+            original_pixels=source_image.convert('RGBA').resize((target_width,target_height),Image.Resampling.LANCZOS)
             generated=generated.convert('RGBA')
             coverage=mask_image.resize((target_width,target_height),Image.Resampling.LANCZOS)
-            composited=Image.composite(generated,original,coverage)
+            composited=Image.composite(generated,original_pixels,coverage)
             target=Path(result['path']).with_name('image-edit-masked.png');composited.save(target,format='PNG')
         result['path']=str(target)
     result.update(width=target_width,height=target_height,editor_source_path=original)

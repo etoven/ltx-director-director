@@ -62,7 +62,7 @@ def align_conditioning_timeline(conditioning, duration, *, frame_count=None):
     count=frame_count if frame_count is not None else align_h3_frames(duration)
     result=copy.deepcopy(conditioning)
     for ref in result:
-        if 'timeline_time' not in ref:continue
+        if 'timeline_time' not in ref or 'regeneration' in ref:continue
         time=float(ref['timeline_time'])
         if ref.get('kind', 'image') != 'image' and ref.get('boundary') == 'outgoing':
             from .blend_timing import blend_frames
@@ -79,6 +79,20 @@ def align_conditioning_timeline(conditioning, duration, *, frame_count=None):
         else:
             ref['timeline_time']=h3_checkpoint_frame(time*24,count)/24
     return result
+
+
+def ref2va_submission_grid(conditioning, duration, frame_count):
+    """Resolve each request from its authored times, including on remote replay."""
+    original = []
+    for item in conditioning:
+        if 'timeline_time' in item:
+            time = item.get('authored_time', item['timeline_time'])
+            item = dict(item, authored_time=time, timeline_time=time)
+        original.append(item)
+    # Model padding is disposable. End stills and both blend tracks belong
+    # to the last retained frame, even when replaying a packed request.
+    retained = min(frame_count, round(duration * 24))
+    return align_conditioning_timeline(original, duration, frame_count=retained)
 
 
 def keep_uncovered_images(images, clips):
@@ -128,18 +142,21 @@ def render_conditioning_inputs(conditioning, references, variant):
 
 
 def ref2va_video_window(ref):
-    """Trim each timed video reference to its group's share of the overlap."""
-    from .blend_timing import FPS, blend_frame_halves
+    """Split legacy full windows once, keeping source and target slots paired."""
+    from .blend_timing import FPS, blend_frames, conditioning_edge_frames
 
     boundary = ref.get('boundary')
-    if ref.get('blend_clip') or boundary not in {'incoming', 'outgoing'}:
+    if ref.get('blend_clip') or ref.get('edge_window') or boundary not in {'incoming', 'outgoing'}:
         return ref
-    outgoing, incoming = blend_frame_halves(ref['duration'], ref.get('blend_side', 'source'))
-    frames, offset = (outgoing, incoming / FPS) if boundary == 'outgoing' else (incoming, 0)
+    frames = conditioning_edge_frames(ref['duration'], boundary, ref.get('blend_side', 'source'),
+                                      variant='ref2va')
+    offset = (blend_frames(ref['duration']) - frames) / FPS if boundary == 'outgoing' else 0
     start = float(ref.get('timeline_time', 0)) + offset
+    source = float(ref.get('start', 0)) + offset
     return {
         **ref,
-        'start': float(ref.get('start', 0)) + offset,
+        'edge_window': True,
+        'start': source,
         'timeline_time': start,
         'timeline_start': start,
         'timeline_end': start + frames / FPS,
@@ -300,7 +317,7 @@ def configure_video_conditioning_encoder(pipe, references):
     encoder._trim_reference_video_length=trim
 
 
-def reference_token_budget(references,width,height,output_frames):
+def reference_token_budget(references,width,height,output_frames, *, incoming_images=False):
     """Conservative reference allowance, including full video temporal rows."""
     scale=min(1,480/min(width,height))
     rows=max(1,round(width*scale/32))*max(1,round(height*scale/32))
@@ -312,6 +329,9 @@ def reference_token_budget(references,width,height,output_frames):
             if 'timeline_time' in ref:frames=min(output_frames,frames)
             temporal=math.ceil((frames-5)/17)*5+2
             tokens=max(tokens,temporal*rows)
+            if incoming_images and ref.get('boundary') == 'incoming':
+                count = int(ref.get('blend_frames') or round(ref.get('duration', 0)*24))
+                tokens = max(tokens, count * math.ceil(width/32) * math.ceil(height/32))
         total+=tokens
     return total
 
@@ -351,12 +371,87 @@ def install_timeline_positions(pipe, references, emit):
     builder.process=process
 
 
-def install_ref2va_conditioning(pipe, clips, emit, *, image_conditions=(), audio_conditions=()):
-    """Condition the generated AV timeline through H3's native latent masks.
+def ref2va_conditioning_pixels(image, target):
+    """Center-crop and scale RGB pixels without stretching either axis."""
+    from PIL import Image, ImageOps
 
-    These inputs never enter ReferenceEncoder/ref_blocks. Reference-panel
-    anchors and token packing remain independent of the generated timeline.
-    """
+    if image.mode != 'RGB':
+        image = image.convert('RGB')
+    if image.size == target:
+        return image
+    return ImageOps.fit(image, target, method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+
+
+def _install_ref2va_images(pipe, builder, groups, emit, timing, preview_cache):
+    """Chain image anchors ahead of panel references, outside the decoded video."""
+    import torch
+    from .local_condition_grid import pack_conditions
+    keyframes = next(u for u in pipe.units if type(u).__name__ == 'MiniMaxH3Unit_KeyframeEncoder')
+    references = next(u for u in pipe.units if type(u).__name__ == 'MiniMaxH3Unit_ReferenceEncoder')
+    encode_refs, build = references.process, builder.process
+    grids, frames = [], []
+    anchors = []
+
+    def encode(pipe, video_latents, rand_device, seed, **kwargs):
+        grids.clear()
+        frames.clear()
+        anchors.clear()
+        for ref, images in groups:
+            first = round(ref.get('timeline_time', 0) * 24)
+            pairs = []
+            for offset, image in enumerate(images):
+                with conditioning_frame_window(0, 1, ref):
+                    result = encode_native_keyframes(pipe, [image], video_latents, rand_device, seed)
+                pairs.append((first + offset, len(frames)))
+                frames.append(first + offset)
+                grids.extend(result['keyframe_cond_grids'])
+                anchors.append(result['keyframe_cond_anchor'])
+            if timing is not None:
+                timing.append(('image', ref, pairs))
+            h, w = grids[-1]
+            emit('log', message=f"Ref2VA timeline image: {w*16} × {h*16} px before VAE · "
+                 f"{ref.get('boundary') or ref.get('role', 'still')} · {len(images)} independent image anchors "
+                 f"at F{first}–{frames[-1]}")
+            if preview_cache is not None:
+                try:
+                    from .conditioning_tracks import capture_image_anchors
+                    capture_image_anchors(anchors, pairs, h, w, ref, preview_cache)
+                except Exception as exc:
+                    emit('log', message=f'Image latent preview unavailable ({type(exc).__name__})')
+        return {}
+
+    def chain(pipe, *args, **kwargs):
+        result = encode_refs(pipe, *args, **kwargs)
+        panel = result.get('ref_visual_anchor')
+        if not anchors:
+            raise ValueError('Missing Ref2VA timeline image anchors.')
+        # H3 chooses one visual anchor input. Preserve the native panel block
+        # list for text embedding, and match the row order used below.
+        result['ref_visual_anchor'] = torch.cat(anchors + ([panel] if panel is not None else []), dim=0)
+        anchors.clear()
+        return result
+
+    def pack(pipe, prompt_embeds, video_latents, audio_latents, **kwargs):
+        result = build(pipe, prompt_embeds, video_latents, audio_latents, **kwargs)
+        packed = result['packed']
+        text = int(prompt_embeds.shape[0])
+        t, h, w = video_latents.shape[2:]
+        target = packed['img_pos'][-(t*(h//2)*(w//2))]
+        # The native target origin can follow untimed video, audio and image
+        # references. Keep their coordinates and put stills on the target clock.
+        origin = float(packed['img_position_ids'][0, target, 0])
+        times = [origin - text + f * builder._FRAME_RESCALE for f in frames]
+        result['packed'] = pack_conditions(builder, pipe, packed, grids, times,
+                                            [0]*len(times), text, video_latents)
+        return result
+
+    keyframes.process = encode
+    references.process = chain
+    builder.process = pack
+
+
+def install_ref2va_conditioning(pipe, clips, emit, *, image_conditions=(), audio_conditions=(), timing=None, preview_cache=None):
+    """Use timed image anchors, temporal video windows and independent audio masks."""
     if not clips and not image_conditions and not audio_conditions:return
     import torch
     builder=next(unit for unit in pipe.units if type(unit).__name__=='MiniMaxH3Unit_PackedSequenceBuilder')
@@ -364,37 +459,65 @@ def install_ref2va_conditioning(pipe, clips, emit, *, image_conditions=(), audio
     audio_unit=next(unit for unit in pipe.units if type(unit).__name__=='MiniMaxH3Unit_AudioRetakeEmbedder')
     original_video,original_audio=video_unit.process,audio_unit.process
 
+    stills = keep_uncovered_images(image_conditions, clips)
+    images = [(ref, values) for ref, values in clips if ref.get('boundary') == 'incoming' and values]
+    images.extend((ref, [image]) for ref, image in stills)
+    clips = [(ref, values) for ref, values in clips if ref.get('boundary') != 'incoming']
+    if images:
+        _install_ref2va_images(pipe, builder, images, emit, timing, preview_cache)
+
     def video(pipe,retake_video,frame_regions_to_retake,video_latents,height,width,num_frames,tiled,tile_size,tile_overlap):
         result=original_video(pipe,retake_video,frame_regions_to_retake,video_latents,height,width,num_frames,tiled,tile_size,tile_overlap)
-        if not clips and not image_conditions:return result
+        if not clips:return result
         anchor=result.get('input_latents_video',torch.zeros_like(video_latents))
         mask=result.get('denoise_mask_video',torch.ones_like(video_latents))
         times=builder._video_t_grid(video_latents.shape[2],0)/builder._FRAME_RESCALE/24
         pipe.load_models_to_device(video_unit.onload_model_names)
-        for ref,frames in [*clips,*[(ref,[image]) for ref,image in image_conditions]]:
-            is_image=ref.get('kind')=='image'
-            if is_image:
-                source_image=frames[0]
-                resized=resize_keyframe_pixels(source_image, video_latents)
-                emit('log', message=f"Ref2VA timeline image: {source_image.width} × {source_image.height} px cropped · {resized.width} × {resized.height} px before VAE")
-                tensor=pipe.preprocess_image(resized,torch_dtype=torch.float32,min_value=0)
-            else:
-                source_frames=pad_video_conditioning_frames(frames)
-                with conditioning_frame_window(0, len(frames), ref):
-                    tensor=pipe.preprocess_video(source_frames,torch_dtype=torch.float32,min_value=0,device=pipe.device)
-            encoded=pipe.video_vae.encode_video(tensor,dtype=pipe.torch_dtype,**({'process_image':True} if is_image else dict(tiled=True,tile_size=128,tile_overlap=64))).to(video_latents)
+        grid_size = (int(video_latents.shape[-1])*16, int(video_latents.shape[-2])*16)
+        for ref, frames in clips:
+            prefix = 0
+            if ref.get('boundary') == 'outgoing':
+                _, prefix = outgoing_conditioning_grid(ref)
+            pixels = [ref2va_conditioning_pixels(frame, grid_size) for frame in frames]
+            source_frames = pad_video_conditioning_frames([pixels[0]] * prefix + pixels)
+            with conditioning_frame_window(prefix, len(frames), ref):
+                tensor = pipe.preprocess_video(source_frames, torch_dtype=torch.float32, min_value=0, device=pipe.device)
+            encoded = pipe.video_vae.encode_video(tensor, dtype=pipe.torch_dtype, tiled=True,
+                                                  tile_size=128, tile_overlap=64).to(video_latents)
+            if encoded.shape[-2:] != video_latents.shape[-2:]:
+                raise ValueError(f'Ref2VA conditioning grid {tuple(encoded.shape[-2:])} does not match '
+                                 f'output grid {tuple(video_latents.shape[-2:])}. Check the pre-VAE pixel dimensions.')
             start=float(ref.get('timeline_time',0));length=float(ref.get('duration',len(frames)/24))
-            if ref.get('kind')=='image':
-                indices=torch.tensor([int(torch.argmin(abs(times-start)))],dtype=torch.long)
-            else:indices=torch.where((times>=start-1e-7)&(times<start+length-1e-7))[0]
-            source_times=builder._video_t_grid(encoded.shape[2],0)/builder._FRAME_RESCALE/24
-            for target in indices.tolist():
-                source=int(torch.argmin(abs(source_times-max(0,float(times[target])-start))))
+            if ref.get('boundary') in {'incoming', 'outgoing'}:
+                # Include the token spanning the first real frame. H3 tokens
+                # cover 1,4,4,4,4 frames per cycle, so nearest-time lookup on
+                # an unaligned clip can reuse one source token twice.
+                first = round(start * 24)
+                real = blend_token_window(times, first, len(frames), 1 / 24)
+                base = (first - prefix) // sum(builder._FRAME_PER_TOKEN) * len(builder._FRAME_PER_TOKEN)
+                pairs = [(target, target - base) for target in range(real.start, real.stop)]
+                if any(not 0 <= source < encoded.shape[2] for _, source in pairs):
+                    raise ValueError('Ref2VA boundary positions exceed the encoded video window.')
+            else:
+                indices=torch.where((times>=start-1e-7)&(times<start+length-1e-7))[0]
+                source_times=builder._video_t_grid(encoded.shape[2],0)/builder._FRAME_RESCALE/24
+                pairs = [(target, int(torch.argmin(abs(source_times-max(0,float(times[target])-start)))))
+                         for target in indices.tolist()]
+            if timing is not None:
+                timing.append(('video', ref, pairs))
+            for target, source in pairs:
                 anchor[:,:,target]=encoded[:,:,source]
                 mask[:,:,target]=0
-            emit('log',message=f'Conditional video latents: {ref.get("name","timeline")} · {len(indices)} temporal tokens')
+            emit('log',message=f'Conditional video latents: {ref.get("name","timeline")} · {len(pairs)} temporal tokens'
+                 f' · grid {encoded.shape[-1]} × {encoded.shape[-2]} · phase prefix {prefix}')
             del tensor,encoded
         result.update(input_latents_video=anchor,denoise_mask_video=mask)
+        if preview_cache is not None and timing:
+            try:
+                from .conditioning_tracks import capture_visual_slots
+                capture_visual_slots(anchor, timing, builder._FRAME_PER_TOKEN, preview_cache)
+            except Exception as exc:
+                emit('log', message=f'Conditioning latent preview unavailable ({type(exc).__name__})')
         return result
 
     def audio(pipe,retake_audio,seconds_regions_to_retake,audio_latents):
@@ -405,13 +528,27 @@ def install_ref2va_conditioning(pipe, clips, emit, *, image_conditions=(), audio
         mask=result.get('denoise_mask_audio',torch.ones_like(audio_latents))
         fps=pipe.audio_vae.sample_rate/pipe.audio_vae.hop_length
         pipe.load_models_to_device(audio_unit.onload_model_names)
-        for ref,waveform,rate in audio_conditions:
+        # Accumulate overlapping custom tracks independently of their lane order.
+        # Existing video audio and real blend windows retain their original priority.
+        weights = torch.zeros_like(mask, dtype=torch.float32)
+        for ref,waveform,rate in sorted(audio_conditions, key=lambda item: 'regeneration' not in item[0]):
             waveform=resample_waveform(convert_to_stereo(waveform).float(),rate,pipe.audio_vae.sample_rate)
             encoded=pipe.audio_vae.encode_audio(waveform[:2].to(pipe.device),dtype=pipe.torch_dtype).to(audio_latents)
             start=max(0,round(float(ref.get('timeline_time',0))*fps))
             count=min(encoded.shape[-1],max(0,math.ceil(float(ref.get('duration',waveform.shape[-1]/pipe.audio_vae.sample_rate))*fps)),audio_latents.shape[-1]-start)
+            if timing is not None:
+                timing.append(('audio', ref, range(start, start + count)))
             if count>0:
-                anchor[...,start:start+count]=encoded[...,:count];mask[...,start:start+count]=0
+                window = slice(start, start + count)
+                strength = 1 - ref.get('regeneration', 0) / 100
+                if 'regeneration' in ref:
+                    weights[..., window] += strength
+                    ratio = (strength / weights[..., window]).to(anchor)
+                    anchor[..., window].lerp_(encoded[..., :count], ratio)
+                    mask[..., window].clamp_(max=1-strength)
+                else:
+                    anchor[..., window] = encoded[..., :count]
+                    mask[..., window] = 0
             emit('log',message=f'Conditional audio latents: {ref.get("name","timeline")} · {max(0,count)} temporal tokens')
             del waveform,encoded
         result.update(input_latents_audio=anchor,denoise_mask_audio=mask)

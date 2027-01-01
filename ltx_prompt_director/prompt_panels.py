@@ -1,9 +1,13 @@
 """Independent dockable prompt documents, retaining existing AI action routes."""
+from .director_controls import DirectorButtonBox
+from .menu_strings import MENU_TEXT
 from PySide6.QtCore import Qt, QTimer, QEvent, QSize
 from PySide6.QtWidgets import (QDockWidget, QWidget, QWidgetAction, QVBoxLayout, QHBoxLayout, QPushButton,
     QStackedWidget, QApplication, QToolButton, QMenu, QFrame, QLabel,
-    QDialog, QDialogButtonBox, QPlainTextEdit)
+    QDialog, QDialogButtonBox, QPlainTextEdit, QStyle, QTextBrowser)
+from .prompt_find import PromptFind
 from .panel_design import PromptSurface
+from .prompt_writing_guide import guide_html
 from .structured_prompt_panel import StructuredPromptPanel
 from .responsive_layout import ControlRow, control_size
 from .studio_ui import icon
@@ -15,6 +19,9 @@ class DockPromptSurface(PromptSurface):
         self.scope.hide()
         self.docks = {}; self.actions = {}; self.panel_workspace = None
         self.prompt_rows = {}
+        self.find_rows = {}
+        self.guide_buttons = {}
+        self.guide_window = None
         self.panel_available = {}; self.panel_visibility = {'global': True, 'segment': True, 'unified': True}
         for editor in (owner.intent, owner.intent_segment_prompt, owner.segment_prompt,
                        owner.unified_prompt, owner.global_prompt):
@@ -32,6 +39,12 @@ class DockPromptSurface(PromptSurface):
             dock.setMinimumWidth(250); dock.setProperty('adobePanel', True)
             panel = QWidget(); layout = QVBoxLayout(panel); layout.setContentsMargins(7, 5, 7, 5)
             bar = QHBoxLayout(); bar.addStretch()
+            guide = QToolButton(panel)
+            guide.setIcon(guide.style().standardIcon(QStyle.StandardPixmap.SP_DialogHelpButton))
+            guide.setToolTip(f'{scope.title()} Prompt Writing Guide')
+            guide.setAccessibleName(guide.toolTip())
+            guide.clicked.connect(lambda _, key=scope: self.show_writing_guide(key))
+            self.guide_buttons[scope] = guide
             quick = QPushButton('Quick Fix'); quick_menu = QMenu(quick); quick.setMenu(quick_menu)
             quick_menu.aboutToShow.connect(lambda k=scope, m=quick_menu: self.populate_panel_quick(k, m))
             generate = QPushButton('Generate')
@@ -41,7 +54,9 @@ class DockPromptSurface(PromptSurface):
                 refine.setText('Refine')
                 refine.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
                 menu = QMenu(refine)
-                menu.addAction('Refine with intent…', lambda checked=False, k=scope: self.refine_with_intent(k))
+                menu.addAction(MENU_TEXT['dockpromptsurface_refine_with_intent'], lambda checked=False, k=scope: self.refine_with_intent(k))
+                menu.addAction(MENU_TEXT['dockpromptsurface_refine_text_only'], lambda checked=False, k=scope:
+                               self.refine_with_intent(k, text_only=True))
                 refine.setMenu(menu)
             else:
                 refine = QPushButton('Refine')
@@ -54,11 +69,37 @@ class DockPromptSurface(PromptSurface):
             if scope != 'segment':
                 bar.addWidget(copy)
             copy.clicked.connect(lambda _, k=scope: QApplication.clipboard().setText(self.panel_text(k)))
+            from .boilerplate import insert_button
+            models = [('video','Video · H3'), ('writing','Writing · local')]
+            if scope == 'segment':
+                models.extend([('flux','Images · Flux'), ('pony','Images · Pony')])
+            def target(key=scope):
+                if key == 'segment':
+                    return self.segment_stack.currentWidget()
+                if key == 'global':
+                    return owner.intent
+                return owner.unified_prompt if owner.prompt_only_workspace else self.structured.editor
+            snippets = insert_button(owner.settings, target, models, compact=True)
+            if scope != 'segment':
+                bar.insertWidget(1, snippets)
             self.prompt_rows[scope] = (layout, bar)
             if scope == 'segment':
                 layout.addWidget(owner.sequence_options_scroll)
-                self.set_segment_toolbar(quick, generate, refine, copy)
+                self.set_segment_toolbar(quick, generate, refine, copy, guide, snippets)
             else:
+                if scope == 'unified':
+                    self.clear_unified = QToolButton()
+                    self.clear_unified.clicked.connect(self.structured.clear_document)
+                    bar.addWidget(self.clear_unified)
+                    self.unified_tools = (quick, generate, refine, copy, self.clear_unified)
+                    for button, name, label in zip(self.unified_tools,
+                            ('quick', 'generate', 'refine', 'copy', 'delete'),
+                            ('Quick Fix', 'Generate', 'Refine', 'Copy', 'Clear all Unified sections')):
+                        button.setToolTip(label)
+                        button.setAccessibleName(label)
+                        button.setIcon(icon(name, 'toolbar' if name == 'delete' else 'action'))
+                        button.setText('')
+                bar.addWidget(guide)
                 layout.addLayout(bar)
             if scope == 'unified':
                 self.reference_flag = QFrame(); self.reference_flag.setObjectName('minimaxMessagePanel')
@@ -87,6 +128,8 @@ class DockPromptSurface(PromptSurface):
             marquee = {'global': owner.director_ai_marquee, 'segment': owner.segment_ai_marquee,
                        'unified': owner.minimax_panel.ai_marquee}[scope]
             layout.addWidget(marquee)
+            self.find_rows[scope] = PromptFind(panel, target)
+            layout.addWidget(self.find_rows[scope])
             if scope == 'segment':
                 editor_row=QHBoxLayout();self.segment_add=QPushButton('+');self.segment_add.setFixedWidth(30)
                 self.segment_add.setToolTip('Add a blank timeline entry');self.segment_add.clicked.connect(self.structured.add_segment)
@@ -106,16 +149,35 @@ class DockPromptSurface(PromptSurface):
         for editor in (owner.intent, owner.segment_prompt, owner.intent_segment_prompt, owner.unified_prompt):
             editor.installEventFilter(self)
 
-    def set_segment_toolbar(self, quick, generate, refine, copy):
+    def show_writing_guide(self, scope):
+        if self.guide_window is None:
+            self.guide_window = QDialog(self.owner)
+            self.guide_window.resize(460, 430)
+            layout = QVBoxLayout(self.guide_window)
+            layout.setContentsMargins(24, 24, 24, 24)
+            self.guide_text = QTextBrowser(self.guide_window)
+            self.guide_text.setAccessibleName('Prompt Writing Guide')
+            layout.addWidget(self.guide_text)
+            buttons = DirectorButtonBox(QDialogButtonBox.StandardButton.Close)
+            buttons.rejected.connect(self.guide_window.close)
+            layout.addWidget(buttons)
+        self.guide_window.setWindowTitle(f'{scope.title()} Prompt Writing Guide')
+        self.guide_text.setHtml(guide_html(scope))
+        self.guide_window.show()
+        self.guide_window.raise_()
+        self.guide_window.activateWindow()
+
+    def set_segment_toolbar(self, quick, generate, refine, copy, guide, snippets):
         owner = self.owner
-        self.segment_commands = (quick, generate, refine, copy)
+        self.segment_commands = (quick, generate, refine, copy, snippets)
         self.sequence_widgets = tuple(owner.sequence_controls.itemAt(index).widget()
                                       for index in range(owner.sequence_controls.count()))
-        self.segment_widgets = (*self.sequence_widgets, *self.segment_commands)
+        self.segment_widgets = (*self.sequence_widgets, *self.segment_commands, guide)
         for button in self.segment_commands:
             button.setAccessibleName(button.text())
             button.setToolTip(button.text())
             owner.sequence_controls.addWidget(button)
+        owner.sequence_controls.addWidget(guide)
         self.segment_more = QToolButton()
         self.segment_more.setObjectName('segmentMoreControls')
         self.segment_more.setIcon(icon('more'))
@@ -136,8 +198,8 @@ class DockPromptSurface(PromptSurface):
         self.segment_overflow.addAction(overflow_action)
         self.segment_overflow.aboutToShow.connect(self.fit_segment_overflow)
         self.segment_overflow.aboutToHide.connect(lambda: QTimer.singleShot(0, owner.fit_sequence_options))
-        self.primary_segment_widgets = (owner.requested_length, owner.segment_meta, generate,
-                                        owner.sfx, owner.spoken_dialog, refine)
+        self.primary_segment_widgets = (refine, generate, owner.requested_length, owner.segment_meta,
+                                        owner.sfx, owner.spoken_dialog, guide)
 
     def update_metrics(self, scale):
         self.ui_scale = scale
@@ -146,14 +208,23 @@ class DockPromptSurface(PromptSurface):
             layout.setContentsMargins(metric(7), metric(5), metric(7), metric(5))
             layout.setSpacing(metric(4))
             bar.setSpacing(metric(4))
+        for button in self.guide_buttons.values():
+            button.setFixedSize(metric(26), metric(26))
+            button.setIconSize(QSize(metric(16), metric(16)))
+        self.structured.section_actions.set_scale(scale)
+        for button in self.unified_tools:
+            button.setStyleSheet('padding:0')
+            button.setFixedSize(metric(40 if button.menu() else 28), metric(26))
+            button.setIconSize(QSize(metric(17), metric(17)))
         self.segment_add.setFixedSize(metric(28), metric(28))
         self.segment_more.setFixedSize(metric(26), metric(26))
         self.segment_more.setIconSize(QSize(metric(16), metric(16)))
         width = max(button.fontMetrics().horizontalAdvance(button.text()) for button in self.segment_commands)
         content_height = metric(26) - 2
         for button in self.segment_commands:
-            button.setStyleSheet(f'padding:0 {metric(6)}px;border-width:1px;'
-                                 f'min-height:{content_height}px;max-height:{content_height}px')
+            button.setStyleSheet('QToolButton, QPushButton {'
+                                 f'padding:0 {metric(6)}px;border-width:1px;'
+                                 f'min-height:{content_height}px;max-height:{content_height}px' + '}')
             button.setFixedSize(width + metric(24), metric(26))
         self.overflow_controls.setSpacing(metric(4))
         self.overflow_controls.setContentsMargins(metric(8), metric(8), metric(8), metric(8))
@@ -213,29 +284,91 @@ class DockPromptSurface(PromptSurface):
 
     def panel_text(self, scope):
         return (self.owner.intent.toPlainText() if scope == 'global' else
-                self.owner.unified_prompt.toPlainText() if scope == 'unified' else
-                self.owner.current_segment().prompt if self.owner.current_segment() else '')
+                (self.owner.unified_prompt if self.owner.unified_workspace else self.owner.global_prompt).toPlainText()
+                if scope == 'unified' else
+                self.segment_stack.currentWidget().toPlainText() if self.owner.current_segment() else '')
 
-    def refine_with_intent(self, scope='unified'):
+    def refine_text_only(self, scope, intent=""):
+        from .ai import refine_editor_text
+        owner = self.owner
+        if owner.ai_busy or owner.linked_group():
+            return
+        owner.finish_prompt_reviews()
+        owner.inline_typing.finish()
+        self.select(scope)
+        if scope == 'segment':
+            segment = owner.current_segment()
+            if not segment:
+                return
+            editor = owner.intent_segment_prompt if owner.unified_workspace else owner.segment_prompt
+        else:
+            if owner.unified_workspace and not owner.prompt_only_workspace:
+                self.structured.flush_sync()
+                self.structured.refresh()
+            editor = owner.unified_prompt if owner.unified_workspace else owner.global_prompt
+        before = editor.toPlainText()
+        if not before.strip():
+            owner.statusBar().showMessage('Write a prompt before refining text.', 5000)
+            return
+        if scope == 'segment':
+            segment.prompt = before
+        elif owner.unified_workspace:
+            owner.minimax_editor_changed()
+        credentials = owner.ai_credentials()
+        if not credentials:
+            return
+
+        def finished(result):
+            # Structured and segment changes go through the existing proposal review.
+            if editor.toPlainText() == before:
+                editor.setPlainText(result)
+            else:
+                owner.statusBar().showMessage('Draft changed. Discarded the earlier refinement.', 6000)
+            owner.set_ai_controls_enabled(True)
+            self.refresh_editor()
+
+        args = (*credentials, before, owner.settings.value('api_timeout', 400, int), scope, intent)
+        owner.start_ai_worker(refine_editor_text, args, 'Refining current text only…', finished,
+                              show_main_overlay=False, refinement_scope=scope, refinement_intent=intent,
+                              preserve_segment_timing=True)
+
+    def refine_with_intent(self, scope='unified', *, text_only=False, section=None, regenerate=False):
         dialog = QDialog(self.docks[scope])
-        dialog.setWindowTitle('Refine with intent')
+        verb = 'Regenerate' if regenerate else 'Refine'
+        dialog.setWindowTitle('Refine text only' if text_only else verb + ' with intent')
         dialog.resize(480, 260)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel(f'What would you like to change in the {scope} prompt?'))
+        layout.setContentsMargins(24, 24, 24, 24)
+        question = QLabel(f'What would you like to change in {section} only?' if section else
+                          f'What would you like to change in the {scope} prompt?')
+        question.setTextFormat(Qt.TextFormat.PlainText)
+        question.setWordWrap(True)
+        layout.addWidget(question)
+        if text_only:
+            layout.addWidget(QLabel('Only the current draft and instructions will be sent. No media.'))
         editor = QPlainTextEdit()
         editor.setAccessibleName('Refinement instructions')
         editor.setPlaceholderText('Describe the changes you want the model to make…')
         layout.addWidget(editor)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons = DirectorButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         submit = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        submit.setText('Refine')
-        submit.setEnabled(False)
-        editor.textChanged.connect(lambda: submit.setEnabled(bool(editor.toPlainText().strip())))
+        submit.setText(verb)
+        if not text_only:
+            submit.setEnabled(False)
+            editor.textChanged.connect(lambda: submit.setEnabled(bool(editor.toPlainText().strip())))
         buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         editor.setFocus()
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.run_panel(scope, True, editor.toPlainText().strip())
+            intent = editor.toPlainText().strip()
+            if section is not None:
+                dialog.deleteLater()
+                return intent
+            if text_only:
+                self.refine_text_only(scope, intent)
+            else:
+                self.run_panel(scope, True, intent)
+        dialog.deleteLater()
 
     def clear_refinement_feedback(self):
         for toast, _, retry, timer in self.refinement_toasts.values():
@@ -312,14 +445,18 @@ class DockPromptSurface(PromptSurface):
     def refresh_counter(self):
         self.refresh_actions()
 
-    def refresh_actions(self):
+    def refresh_actions(self, *, segment_text=None, global_text=None):
         if not hasattr(self, 'actions'):
             return
         owner = self.owner; enabled = not owner.ai_busy
+        if hasattr(self, 'clear_unified'):
+            self.clear_unified.setEnabled(enabled and not owner.linked_group())
         for scope, (quick, generate, refine) in self.actions.items():
             generate.setVisible(not owner.prompt_only_workspace)
             generate.setEnabled(enabled and bool(owner.segments))
-            refine.setEnabled(enabled and bool(self.panel_text(scope).strip()) and (bool(owner.segments) or owner.prompt_only_workspace))
+            text = segment_text if scope == 'segment' else global_text if scope == 'global' else None
+            available = enabled and (bool(owner.segments) or owner.prompt_only_workspace)
+            refine.setEnabled(available and bool((self.panel_text(scope) if text is None else text).strip()))
             quick.setEnabled(refine.isEnabled())
             self.refinement_toasts[scope][2].setEnabled(enabled)
         if hasattr(self, 'structured'):
@@ -334,9 +471,8 @@ class DockPromptSurface(PromptSurface):
         running = self.structured.definition_running
         error = state.get('reference_definition_error', '')
         self.reference_flag.setVisible(self.owner.unified_workspace and not self.owner.prompt_only_workspace and bool(needed or pending or running or error))
-        text = ('Generating reference definitions… Prompts will need reassessment.' if running else
+        text = ('Reassessing references…' if running else
                 'Definitions need attention. Reassess to retry and update the prompts.' if error else
-                'Reference definitions queued. Reassess to update the prompts.' if pending else
                 'References changed. Reassess the prompts to apply them.')
         self.reference_flag_message.setText(text); self.reference_flag_message.setToolTip(error or text)
         self.reference_flag_button.setEnabled(not self.owner.ai_busy and not running)

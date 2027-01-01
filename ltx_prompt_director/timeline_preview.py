@@ -113,14 +113,16 @@ class TimelinePreviewController(QObject):
         if self.owner.workspace_engine=='shot_sequence':return
         self.dragging=True
         if self.owner.grouped_sequence.enabled:
-            # The assembled sequence seeks its own decoder during this gesture.
             self.scrubber.cancel()
+            self.owner.shot_sequence_panel.begin_sequence_scrub()
             return
         if not self.panel._rendering and not self.owner.audio_panel.transport.playing:
             self.scrubber.begin()
 
     def end(self):
         self.dragging=False;self.scrubber.end()
+        if self.owner.grouped_sequence.enabled:
+            self.owner.shot_sequence_panel._audio_scrub.end()
 
     def cancel(self):
         self.serial+=1;self.epoch+=1;self.timer.stop();self.pending_seek=None;self.dragging=False;self.queued=False;self.scrubber.cancel()
@@ -206,7 +208,8 @@ class TimelinePreviewController(QObject):
         if grouped and grouped.enabled:
             self.owner.activate_editing_preview()
             self.from_audio = from_audio
-            grouped.activate_timeline(seconds, self.owner.audio_panel.transport.playing)
+            audible = self.audio_seek_audible if from_audio else not clock_tick
+            grouped.activate_timeline(seconds, self.owner.audio_panel.transport.playing, audible=audible)
             return
         self.owner.activate_editing_preview()
         cast = getattr(self.owner, 'cast_preview', None)

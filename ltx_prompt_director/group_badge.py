@@ -2,7 +2,9 @@
 from io import BytesIO
 import json
 from pathlib import Path
-from zipfile import ZipFile, BadZipFile
+from zipfile import BadZipFile
+from .revision_assets import ProjectZip as ZipFile
+from .revision_jobs import archive_for, input_dir
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -18,7 +20,8 @@ def _stamp(path):
 
 
 def _captured(directory):
-    root = directory / 'conditioning-frames'
+    root = directory / 'Conditioning'
+    if not (root / 'index.json').exists():root = directory/'conditioning-frames'
     index_file = root / 'index.json'
     batches = json.loads(index_file.read_text()) if index_file.is_file() else []
     frames = {}
@@ -79,7 +82,7 @@ def _queued_video(directory, row):
     if not member:
         return None
     frame_number = max(0, int(row.get('trim_start') or 0) + round(row['duration'] * 24) - 1)
-    with ZipFile(directory/'inputs/project.ltxd') as archive, archive.open(member) as source, av.open(source) as media:
+    with ZipFile(archive_for(input_dir(directory))) as archive, archive.open(member) as source, av.open(source) as media:
         stream = media.streams.video[0]
         origin = stream.start_time or 0
         timestamp = origin + int(frame_number / (24 * stream.time_base))
@@ -109,7 +112,7 @@ def _draw(directory, number, records):
         return b''
     captured = _captured(directory)
     elapsed = 0
-    root = directory/'inputs'
+    root = input_dir(directory)
     for index,(row,duration) in enumerate(zip(records, spans)):
         x = round(width*elapsed/total)
         elapsed += duration
@@ -130,7 +133,7 @@ def _draw(directory, number, records):
                 _paste_frame(image,picture or incoming,(x,y,right,bottom))
         elif row.get('kind') == 'image' and row.get('media_path'):
             try:
-                with ZipFile(root/'project.ltxd') as archive, archive.open(row['media_path']) as stream:
+                with ZipFile(archive_for(root)) as archive, archive.open(row['media_path']) as stream:
                     _paste_frame(image,stream,(x,y,right,bottom))
             except (KeyError, OSError, BadZipFile):
                 _paste_frame(image,root/row['media_path'],(x,y,right,bottom))
@@ -157,8 +160,8 @@ def updated_badges(entries):
     changes = []
     for ident,number,previous in entries:
         directory = job_directory(ident)
-        records = directory/'inputs/segments.json'
-        stamp = (number, _stamp(records), _stamp(directory/'conditioning-frames/index.json'),
+        records = input_dir(directory)/'segments.json'
+        stamp = (number, _stamp(records), _stamp(directory/'Conditioning/index.json'),
                  _stamp(directory/'render.json'))
         if stamp == previous:
             continue

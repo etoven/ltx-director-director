@@ -65,6 +65,10 @@ FRAME_MOTION_GUIDANCE = (
 )
 
 
+REF2VA_SKILL_BEGIN = '=== BEGIN OFFICIAL MINIMAX H3 REF2VA SKILL ==='
+REF2VA_SKILL_END = '=== END OFFICIAL MINIMAX H3 REF2VA SKILL ==='
+
+
 @lru_cache(maxsize=12)
 def stock_prompt(engine: str, kind: str) -> str:
     value = json.loads(files("ltx_prompt_director").joinpath(f"{'engine_templates' if engine in {'generic', 'minimax_frames', 'minimax_references'} else 'workspace_templates'}/{engine}.json").read_text(encoding="utf-8"))
@@ -75,12 +79,18 @@ def render_workspace_prompt(engine: str, kind: str, values: dict, *, domain='uni
     engine = WORKSPACE_ENGINE.get() or engine
     configured = WORKSPACE_PROMPTS.get()
     source = configured.get(kind, stock_prompt(engine, kind)) if isinstance(configured, dict) else stock_prompt(engine, kind)
+    if configured and configured.get('_skip_baseline'):
+        source = ''
     is_h3 = engine in {'minimax_frames', 'minimax_references'}
     scoped = is_h3 and domain != 'unified'
     if scoped and source == stock_prompt(engine, kind):
         # Factory instructions describe a complete production document. They are
         # not the instruction template for a segment or director-notes editor.
         source = f'{kind.capitalize()} the current {domain} target using the supplied edit requests and context.'
+    if scoped and engine == 'minimax_references':
+        before, start, block = source.partition(REF2VA_SKILL_BEGIN)
+        if start and REF2VA_SKILL_END in block:
+            source = before.rstrip() + '\n\n' + block.split(REF2VA_SKILL_END, 1)[1].lstrip()
     if is_h3:
         defaults = {name: 'Not supplied; use the current operation context.' for name in (
             'workflow_name', 'workflow_direction', 'total_duration', 'director_intent',
@@ -97,8 +107,8 @@ def render_workspace_prompt(engine: str, kind: str, values: dict, *, domain='uni
     if scoped:
         result = ('WORKSPACE SETTINGS — apply creative guidance only within the current work domain:\n'
                   + result + scoped_h3_rules(domain))
-    elif is_h3:
-        result += official_h3_rules(engine)
+    elif is_h3 and not (configured and configured.get("_skip_baseline")):
+        result += official_h3_rules(engine, result if engine == 'minimax_references' else '')
     if MARKDOWN_GUIDANCE not in result:
         result += '\n\n' + MARKDOWN_GUIDANCE
     return result + CONTENT_FIDELITY + ('' if engine == 'minimax_prompt_refinement' else FRAME_MOTION_GUIDANCE)
@@ -129,13 +139,18 @@ def scoped_h3_rules(domain):
             'a requested cut and <cutoff> for truncated speech. Follow current sound and dialogue controls.\n')
 
 
-@lru_cache(maxsize=2)
-def official_h3_rules(engine):
-    guides = json.loads(files('ltx_prompt_director').joinpath('engine_templates/h3_official_skill.json').read_text())
-    return ('\n\nOFFICIAL MINIMAX H3 SKILL — authoritative model conventions; supersedes conflicting legacy format instructions.\n'
-            + guides['skill'] + '\n' + guides['base']
-            + ('\n' + guides['reference'] if engine == 'minimax_references' else '')
-            + '\nAPPLICATION SCOPE: The operation below determines which fields may change and its JSON transport. '
+@lru_cache(maxsize=1)
+def official_h3_guides():
+    return json.loads(files('ltx_prompt_director').joinpath('engine_templates/h3_official_skill.json').read_text())
+
+
+def official_h3_rules(engine, included=''):
+    guides = official_h3_guides()
+    keys = ('skill', 'base', 'reference') if engine == 'minimax_references' else ('skill', 'base')
+    missing = [guides[key] for key in keys if guides[key] not in included]
+    return (('\n\nOFFICIAL MINIMAX H3 SKILL — authoritative model conventions; supersedes conflicting legacy format instructions.\n'
+             + '\n'.join(missing)) if missing else '') + (
+            '\nAPPLICATION SCOPE: The operation below determines which fields may change and its JSON transport. '
             'For a segment, global-direction or timing-only operation, apply the relevant H3 conventions only to '
             'that target; do not return an entire production document. Timeline beats are not automatically shots. '
             'Preserve media, identities, ordering and all fields outside the explicit operation scope.\n')
@@ -159,6 +174,7 @@ TEMPLATE_OWNERSHIP = (
     "The application templates supply shot headings and timeline timecode prefixes. "
     "Return production prose only in prompt/section content fields. Do not generate or copy "
     "[Shot N], Shot N headings, or leading At MM:SS.mmm labels from earlier drafts. "
+    "Inline shot references in Ref2VA retention analysis are allowed. "
     "Keep JSON IDs, durations and timing metadata intact; preserve action timing instructions, "
     "<Picture N>/<Video N> references, dialogue, lyrics and literal on-screen text. "
     "This content formatting rule takes precedence over older examples in workspace instructions."

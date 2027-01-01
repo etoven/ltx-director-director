@@ -1,6 +1,7 @@
 """Native popup export history with file-URL drag and drop."""
 from __future__ import annotations
 
+from .menu_strings import MENU_TEXT
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,8 +42,8 @@ class DownloadList(QListWidget):
             return
         path = Path(item.data(Qt.ItemDataRole.UserRole))
         menu = QMenu(self)
-        menu.addAction("Open", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))))
-        menu.addAction("Open folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))))
+        menu.addAction(MENU_TEXT['downloadlist_open'], lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))))
+        menu.addAction(MENU_TEXT['downloadlist_open_folder'], lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))))
         menu.exec(self.mapToGlobal(position))
 
 

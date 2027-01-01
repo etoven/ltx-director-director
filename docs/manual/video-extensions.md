@@ -4,11 +4,11 @@ Use **V＋** on the timeline rail to add a continuation. Each continuation group
 
 ![Two connected blocks with one shared mix box](images/video-extensions-timeline.png)
 
-One mix box connects each pair of blocks. Drag either edge to change its length; both edges move equally so the box stays centered on the join, inside the visible media area with 10 pixels of clearance at the top and bottom; its mode and side controls stay inside that same box. Choose **Hard cut**, **Linear blend**, **Filmic crossfade**, or **Perceptual crossfade**. The icon and curve show the selected type. Source-side or destination-side overlap controls determine which block contains the composited frames. Visual segments show edge images; text sequences show the curve alone. After rendering, visual segments can show the rendered block's edge frames.
+In Keyframes and Reference, the highlighted part of both group bars shows their shared playback time. Drag the frame count to adjust the overlap or click it to enter an exact value. Choose **Hard cut**, **Linear blend**, **Filmic crossfade**, or **Perceptual crossfade**. The icon and curve show the selected type. For odd lengths, the side control assigns the extra frame to one side of the seam.
 
-Blends are included in the marked durations. Two 15-second blocks make 30 seconds; blocks marked 10, 5, and 5 seconds make 20 seconds. Changing a blend does not rewrite the production prompt.
+Each overlap counts once in the assembled sequence. At 24 fps, two 15-second clips with a 24-frame blend play for 29 seconds. Changing a blend leaves the production prompt intact.
 
-Choose the **Ref2VA** checkpoint in local model settings. **Generate locally** renders the first block, then conditions each continuation at time zero using the preceding block's trailing second. The final assembly uses the chosen blends and the sequence editor's blend algorithms. Completed blocks are reused while their group, production settings, references and incoming video stay unchanged. Editing a later group keeps earlier completed blocks; changing a blend only rebuilds the final assembly. Block videos remain available until you clean them up.
+Choose the **Ref2VA** checkpoint in local model settings. **Generate locally** uses the selected overlap to take the previous clip’s tail or the following clip’s head, respecting the current trims. A hard cut uses no neighboring frames. For older footage, select the adjacent clips and use **Align matching clip frames** to match the existing takes. Render again to generate new footage with the edited overlap. Block videos remain available until you clean them up.
 
 ## Review and organize renders
 

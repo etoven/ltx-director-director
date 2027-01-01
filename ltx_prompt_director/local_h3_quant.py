@@ -277,3 +277,69 @@ def stream_h3_feed_forward(pipe):
     for module in pipe.video_vae.decoder.modules():
         if isinstance(module, H3VAEFeedForward):
             module.__class__ = FullSequenceVAEFeedForward
+
+
+from diffsynth.models.minimax_h3_dit import MiniMaxH3Attention, _apply_rope, _sdpa_varlen_attention
+
+
+class WindowedH3Projection(MiniMaxH3Attention):
+    """Limit projection and rotary scratch while retaining global attention."""
+
+    _native_forward = MiniMaxH3Attention.forward
+    _comfy_layout = False
+
+    def _project_rows(self, x, freqs, target):
+        raw = self.qkv_proj(x)
+        if self._comfy_layout:
+            raw = raw.view(len(x), 3, self.num_heads, self.head_dim).transpose(1, 2)
+        else:
+            raw = raw.view(len(x), self.num_heads, 3, self.head_dim)
+        for index, norm in enumerate((self.q_norm, self.k_norm)):
+            value = norm(raw[:, :, index])
+            if freqs is not None:
+                value = _apply_rope(value, freqs)
+            target[index].copy_(value)
+        target[2].copy_(raw[:, :, 2])
+
+    def forward(self, x, *, rope_freqs, cu_seqlens, max_seqlen=None):
+        rows = 2048
+        if len(x) <= rows or torch.is_grad_enabled():
+            return self._native_forward(x, rope_freqs=rope_freqs, cu_seqlens=cu_seqlens,
+                                   max_seqlen=max_seqlen)
+        # Keep each projection resident across slices, including disk-offloaded models.
+        staged = []
+        try:
+            for layer in (self.qkv_proj, self.q_norm, self.k_norm):
+                if hasattr(layer, 'preparing') and layer.state != 2:
+                    staged.append((layer, layer.state))
+                    layer.preparing()
+            buffers = [x.new_empty((len(x), self.num_heads, self.head_dim)) for _ in range(3)]
+            for start in range(0, len(x), rows):
+                span = slice(start, start + rows)
+                freqs = None if rope_freqs is None else rope_freqs[span]
+                self._project_rows(x[span], freqs, [buf[span] for buf in buffers])
+        finally:
+            for layer, state in staged:
+                layer.offload()
+                if state == 1:
+                    layer.onload()
+        out = _sdpa_varlen_attention(*buffers, cu_seqlens=cu_seqlens, softmax_scale=self.softmax_scale)
+        del buffers
+        return self.out_proj(out.reshape(len(x), -1))
+
+
+def stream_ref2va_projections(pipe):
+    for block in pipe.dit.blocks:
+        attn = block.attn
+        if type(attn) is not MiniMaxH3Attention:
+            continue
+        # Converted checkpoints bind a per-instance forward and store all Q
+        # heads before K and V. Preserve that order and any unknown adapters.
+        if 'forward' in vars(attn):
+            from diffsynth.models.minimax_h3_dit_comfy import _comfy_attention_forward
+            if getattr(attn.forward, '__func__', None) is not _comfy_attention_forward:
+                continue
+            attn._native_forward = attn.forward
+            attn._comfy_layout = True
+            del attn.forward
+        attn.__class__ = WindowedH3Projection

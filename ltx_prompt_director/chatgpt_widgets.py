@@ -1,6 +1,7 @@
 """Settings tab for ChatGPT plan sign-in and live model selection."""
 from __future__ import annotations
 
+from .director_controls import ActionButton, DirectorComboBox
 import threading
 import webbrowser
 
@@ -33,14 +34,14 @@ class ChatGPTSettingsPanel(QWidget):
         ))
         form = QFormLayout()
         root.addLayout(form)
-        self.account = QComboBox()
+        self.account = DirectorComboBox()
         self.account.currentIndexChanged.connect(self._select_account)
-        self.connect = QPushButton("Continue with ChatGPT")
+        self.connect = ActionButton("Continue with ChatGPT")
         self.connect.clicked.connect(lambda: self._start("signin", self.auth.sign_in,
                                                          self.account.currentData()))
-        self.add = QPushButton("Add account")
+        self.add = ActionButton("Add account")
         self.add.clicked.connect(lambda: self._start("signin", self.auth.sign_in, None))
-        self.logout = QPushButton("Sign out")
+        self.logout = ActionButton("Sign out")
         self.logout.clicked.connect(lambda: self._start("logout", self.auth.sign_out,
                                                        self.account.currentData()))
         account_row = QWidget()
@@ -49,9 +50,9 @@ class ChatGPTSettingsPanel(QWidget):
         for item in (self.account, self.connect, self.add, self.logout):
             row.addWidget(item, 1 if item is self.account else 0)
         form.addRow("ChatGPT account", account_row)
-        self.model = QComboBox()
+        self.model = DirectorComboBox()
         self.model.currentIndexChanged.connect(self._save_model)
-        self.refresh = QPushButton("Refresh models")
+        self.refresh = ActionButton("Refresh models")
         self.refresh.clicked.connect(self._refresh_models)
         model_row = QWidget()
         row = QHBoxLayout(model_row)
@@ -62,7 +63,7 @@ class ChatGPTSettingsPanel(QWidget):
         self.status = QLabel()
         self.status.setWordWrap(True)
         form.addRow("Connection", self.status)
-        manage = QPushButton("Manage ChatGPT plan usage")
+        manage = ActionButton("Manage ChatGPT plan usage")
         manage.clicked.connect(lambda: webbrowser.open(USAGE_URL))
         form.addRow("", manage)
         root.addStretch(1)

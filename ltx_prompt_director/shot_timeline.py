@@ -1,14 +1,21 @@
 """Time-scaled NLA tracks for completed movies and their linked source audio."""
+from .menu_strings import MENU_TEXT, DYNAMIC
 from pathlib import Path
 from collections import OrderedDict
 import copy
 import math
 from PySide6.QtCore import QObject, QEvent, Qt, Signal, QRectF, QPoint, QItemSelectionModel
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPainterPath, QIcon, QActionGroup, QKeySequence
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPainterPath, QIcon
 from PySide6.QtWidgets import QScrollArea, QWidget, QListWidget, QAbstractItemView, QMenu
 from .media import TIMELINE_VIDEO_SUFFIXES
 from .studio_ui import paint_track_grip, paint_trim_labels, paint_frame_positions, timeline_frames, snap
-from .shot_sequence import shot_layout, settings, transitions, FPS, MODES, bake_frame_range
+from .shot_sequence import shot_layout, settings, transitions, FPS, bake_frame_range
+
+
+def paint_overlap(painter, fade):
+    painter.fillRect(fade, QColor(234, 185, 101, 40))
+    painter.setPen(QPen(QColor('#e7b46c'), 1))
+    painter.drawLine(fade.bottomLeft(), fade.topRight())
 
 
 def paint_blend_count(painter,fade,frames):
@@ -30,11 +37,11 @@ def bake_marker_menu(parent, options, frame, count, apply):
     saved = {key: options[key] for key in keys if key in options}
     start, end = bake_frame_range(saved, count)
     for label, key, enabled in [('start', keys[0], frame <= end), ('end', keys[1], frame >= start)]:
-        action = menu.addAction(f'Set bake {label} at frame {frame + 1}')
+        action = menu.addAction(DYNAMIC['bake'].format(label=label, frame=frame + 1))
         action.setEnabled(enabled)
         action.triggered.connect(lambda checked=False, key=key: apply({**saved, key: frame}))
     menu.addSeparator()
-    menu.addAction('Reset to full project', lambda: apply({})).setEnabled(bool(saved))
+    menu.addAction(MENU_TEXT['timelinecanvas_reset_to_full_project'], lambda: apply({})).setEnabled(bool(saved))
     return menu
 
 
@@ -154,7 +161,8 @@ class ShotTimeline(QScrollArea):
     overlap_requested = Signal(str,float)
     overlap_preview_requested = Signal(object,object)
     split_requested = Signal(str,int)
-    LEFT = 94
+    detect_requested = Signal(str)
+    LEFT = 216
     TOP = 43
     TRACK = 56
     AUDIO_TRACK = 32
@@ -200,7 +208,8 @@ class ShotTimeline(QScrollArea):
         options=settings(overlap if isinstance(overlap,dict) else {'overlap':overlap})
         self._shots=[copy.copy(shot) for shot in shots];self._options=options
         from .shot_preview_cache import source_identity
-        spans = {shot.id: (source_identity(shot), shot.trim_start, shot.duration) for shot in shots}
+        from .local_sequence_crop import crop_for
+        spans = {shot.id: (source_identity(shot), shot.trim_start, shot.duration, crop_for(options,shot.id)) for shot in shots}
         previous = getattr(self, '_source_spans', {})
         ids = {ident for ident, span in spans.items() if previous.get(ident) == span}
         self._source_spans = spans
@@ -212,17 +221,17 @@ class ShotTimeline(QScrollArea):
         self.total = count/FPS
         posters = {(clip['id'],clip.get('preview_path')):clip['preview'] for clip in self.clips if clip['id'] in ids}
         self.clips=[]
-        end=0.0
+        end_frame=0
         for index,shot in enumerate(shots):
-            amount=joins[index-1]/FPS if index else 0.0
-            start=end-amount
-            self.clips.append(dict(start=start,end=start+shot.duration,overlap=amount,
+            amount = joins[index-1] if index else 0
+            start_frame = end_frame - amount
+            end_frame = start_frame + max(1, round(shot.duration * FPS))
+            self.clips.append(dict(start=start_frame/FPS,end=end_frame/FPS,overlap=amount/FPS,
                                    source_start=int(shot.trim_start or 0),source_end=int(shot.trim_start or 0)+max(1,round(shot.duration*FPS)),
                                    source_frames=shot.media_duration_frames or int(shot.trim_start or 0)+max(1,round(shot.duration*FPS)),
                                    name=shot.name,preview=posters.get((shot.id,shot.preview_path),QPixmap()),preview_path=shot.preview_path,id=shot.id,thumbs=self._thumbnails.get(shot.id,[]),peaks=self._waveforms.get(shot.id,[]),source_peaks=self._full_waveforms.get(shot.id,[]),
                                    transition=outgoing[index] if index<len(outgoing) else None,
                                    custom_transition=shot.id in options.get('shot_transitions',{})))
-            end=start+shot.duration
         owner = self.window()
         paths = {clip['preview_path'] for clip in self.clips if clip['preview_path'] and clip['preview'].isNull()}
         if paths and hasattr(owner, 'start_disk_job'):
@@ -231,7 +240,7 @@ class ShotTimeline(QScrollArea):
                 if self._source_spans is not spans:
                     return
                 for clip in self.clips:
-                    if clip['preview_path'] in images:
+                    if clip['preview_path'] in images and not crop_for(options, clip['id']):
                         clip['preview'] = QPixmap.fromImage(images[clip['preview_path']])
                 self.canvas.update()
             owner.start_disk_job(lambda: {path:read_tile_image(path) for path in paths}, (),
@@ -245,6 +254,9 @@ class ShotTimeline(QScrollArea):
         if panel is not None and (getattr(owner,'workspace_engine','')=='shot_sequence' or bool(getattr(owner,'grouped_sequence',None) and owner.grouped_sequence.enabled)):
             from .source_audio import sync_source_strips
             sync_source_strips(panel,self)
+
+    def has_strip(self, shot_id):
+        return shot_id in self._thumbnails and shot_id in self._waveforms
 
     def set_thumbnails(self,shot_id,images):
         if len(images)>64:images=[images[round(i*(len(images)-1)/63)] for i in range(64)]
@@ -278,53 +290,8 @@ class ShotTimeline(QScrollArea):
                 owner._active_render_group = self._shots[index].render_group
             else:
                 owner.select_render_group(self._shots[index].render_group)
-        ids=[item.data(Qt.ItemDataRole.UserRole) for item in self.selectedItems()]
-        menu=QMenu(self);menu.setToolTipsVisible(True);menu.addSection('Side')
-        sides={self._options.get('shot_transitions',{}).get(ident,{}).get('side',self._options['side']) for ident in ids}
-        group=QActionGroup(menu);group.setExclusive(True)
-        for side,label in (('source','Source side'),('destination','Destination side')):
-            action=menu.addAction(label);action.setCheckable(True)
-            action.setChecked(sides=={side});group.addAction(action)
-            action.triggered.connect(lambda checked=False,side=side:self.side_requested.emit(ids,side))
-        menu.addSeparator()
-        menu.addSection('Blend mode')
-        blends={self._options.get('shot_transitions',{}).get(ident,{}).get('blend',self._options['blend']) for ident in ids}
-        group=QActionGroup(menu);group.setExclusive(True)
-        labels={'cut':'Cut','linear_blend':'Linear blend','filmic_crossfade':'Filmic crossfade','perceptual_crossfade':'Perceptual crossfade'}
-        for mode in MODES:
-            action=menu.addAction(labels.get(mode,mode.replace('_',' ').title()));action.setCheckable(True)
-            action.setChecked(blends=={mode});group.addAction(action)
-            action.triggered.connect(lambda checked=False,mode=mode:self.blend_requested.emit(ids,mode))
-        menu.addSeparator()
-        selected={self.statuses.get(ident,'').casefold() for ident in ids}
-        menu.addSection('Shot status')
-        group=QActionGroup(menu);group.setExclusive(True)
-        for name,color in [('',None)]+[(t['name'],t['color']) for t in self.status_tags]:
-            action=menu.addAction(name or 'No status');action.setCheckable(True)
-            action.setChecked(selected=={name.casefold()});group.addAction(action)
-            if color:
-                swatch=QPixmap(16,16);swatch.fill(QColor(color));action.setIcon(QIcon(swatch))
-            action.triggered.connect(lambda checked=False,name=name:self.status_requested.emit(ids,name))
-        menu.addSeparator()
-        ident=self.item(index).data(Qt.ItemDataRole.UserRole)
-        clip=self.clips[index]
-        frame=round((self.playhead-clip['start'])*FPS)
-        split=menu.addAction('Split at playhead',lambda:self.split_requested.emit(ident,frame))
-        split.setEnabled(0<frame<clip['source_end']-clip['source_start'])
-        export=menu.addAction('Export segment video',lambda:self.export_requested.emit(ident))
-        export.setToolTip('Export the trimmed source with original video/audio codecs. Stream-copy cuts depend on source keyframes.')
-        owner = self.window()
-        if hasattr(owner, 'timeline_groups'):
-            project_group = self._shots[index].render_group
-            menu.addAction('Export…', lambda: owner.timeline_groups.export_group(project_group))
-            menu.addAction('Replace…', lambda: owner.timeline_groups.replace_group(project_group))
-        menu.addSeparator()
-        delete = menu.addAction('Delete', self.remove_requested.emit)
-        delete.setShortcut(QKeySequence(Qt.Key.Key_Delete))
-        delete.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
-        delete.setShortcutVisibleInContextMenu(True)
-        delete.setToolTip('Delete shot (' + delete.shortcut().toString() + ')')
-        return menu
+        from .timeline_menus import shot_menu
+        return shot_menu(self, owner, index)
 
     def set_waveform(self,shot_id,peaks,source_peaks=None):
         self._waveforms[shot_id]=list(peaks)
@@ -395,10 +362,14 @@ class ShotTimeline(QScrollArea):
         width = max(self.viewport().width(), round(self.LEFT + duration * self.scale + 28))
         height = self.source_lanes_height
         if panel is not None:
-            audio_height = max(panel.canvas.lane_y(panel.lane_count), self.viewport().height() - height)
+            audio_height = max(panel.canvas.content_height(), self.viewport().height() - height)
             panel.canvas.setGeometry(0, height, width, audio_height)
             height += audio_height
         self.canvas.resize(width, max(self.viewport().height(), height))
+        if hasattr(self, 'crop_tool'):
+            tool = self.crop_tool
+            tool.move(self.LEFT - tool.width() - 6, self.lane_y(2) - tool.height() - 10)
+            tool.raise_()
         self.canvas.update()
         self.view_changed.emit()
 
@@ -437,11 +408,12 @@ class ShotTimeline(QScrollArea):
         self.canvas.update()
 
     def keyPressEvent(self,event):
-        if event.key() in (Qt.Key.Key_Left,Qt.Key.Key_Right) and event.modifiers()==Qt.KeyboardModifier.NoModifier:
-            self.step_frame(-1 if event.key()==Qt.Key.Key_Left else 1);event.accept()
+        from .hotkey_bindings import matches
+        if matches(event,'back') or matches(event,'forward'):
+            self.step_frame(-1 if matches(event,'back') else 1);event.accept()
         elif event.key()==Qt.Key.Key_Escape and self.canvas.trimming is not None:
             self.canvas.cancel_trim();event.accept()
-        elif event.key()==Qt.Key.Key_Delete:self.remove_requested.emit();event.accept()
+        elif matches(event,'delete'):self.remove_requested.emit();event.accept()
         else:super().keyPressEvent(event)
 
     def step_frame(self,direction):
@@ -502,6 +474,7 @@ class TimelineCanvas(QWidget):
         self.setMouseTracking(True)
         self.setToolTip('Drag a strip body left/right to set overlap · drag its title header to reorder · drag edges to trim linked video/audio · right-click to split at the playhead · Left/Right steps one frame · Ctrl-click selects multiple · drag ruler to seek · Ctrl-drop replaces a shot')
         self.interaction_tip = self.toolTip()
+        self._filmstrip_tiles = OrderedDict()
         self.scrubbing=False;self.trimming=None;self.sliding=None;self.header_drag=False
         self.bake_drag = BakeMarkerDrag(self, lambda: getattr(timeline, '_options', {}),
             lambda: round(timeline.total * FPS), lambda seconds: timeline.LEFT + seconds * timeline.scale,
@@ -519,6 +492,8 @@ class TimelineCanvas(QWidget):
 
     def cancel_trim(self):
         if self.trimming is None:return
+        if hasattr(self.timeline.window(), 'studio'):
+            self.timeline.window().studio.snap_guide.hide()
         edit=self.trimming;self.trimming=None;t=self.timeline;t._fit=edit['fit']
         t.set_shots(edit['shots'],edit['options']);t.set_statuses(t.statuses,t.status_tags)
         self.unsetCursor()
@@ -533,6 +508,20 @@ class TimelineCanvas(QWidget):
         boundaries=[clip['start'] for clip in t.clips]+[t.total]
         return min(range(len(boundaries)),key=lambda index:abs(x-(t.LEFT+boundaries[index]*t.scale)))
 
+    def filmstrip_tile(self, source, width, height):
+        key = (source.cacheKey(), width, height)
+        tile = self._filmstrip_tiles.get(key)
+        if tile is None:
+            tile = source.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                 Qt.TransformationMode.SmoothTransformation)
+            tile = tile.copy(0, 0, width, height)
+            self._filmstrip_tiles[key] = tile
+            if len(self._filmstrip_tiles) > 256:
+                self._filmstrip_tiles.popitem(last=False)
+        else:
+            self._filmstrip_tiles.move_to_end(key)
+        return tile
+
     def paintEvent(self,event):
         t=self.timeline;p=QPainter(self);p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(),QColor('#161c23'))
@@ -543,16 +532,25 @@ class TimelineCanvas(QWidget):
         p.setPen(QColor('#8492a6'))
         # Ruler and vertical grid keep useful spacing at any zoom.
         step=next((v for v in (.25,.5,1,2,5,10,15,30,60,120,300,600) if v*t.scale>=65),1200)
-        at=0.0
-        while at<=t.total+step:
+        dirty = event.rect()
+        spacing = step * t.scale
+        first_tick = max(0, math.ceil((dirty.left() - t.LEFT - 104) / spacing))
+        last_tick = min(math.floor(t.total / step + 1),
+                        math.floor((dirty.right() - t.LEFT) / spacing))
+        show_frames = timeline_frames(t.window())
+        for tick in range(first_tick, last_tick + 1):
+            at = tick * step
             x=t.LEFT+at*t.scale
             p.setPen(QColor('#354251'));p.drawLine(int(x),t.TOP,int(x),self.height())
             p.setPen(QColor('#b1c1d3'));p.drawLine(int(x),t.TOP-7,int(x),t.TOP)
-            label=f'{round(at*FPS)}f' if timeline_frames(t.window()) else f'{int(at)//60:02d}:{at%60:05.2f}'
-            p.drawText(QRectF(x+4,8,100,24),label);at+=step
+            label=f'{round(at*FPS)}f' if show_frames else f'{int(at)//60:02d}:{at%60:05.2f}'
+            p.drawText(QRectF(x+4,8,100,24),label)
         # Coverage follows the actual cached timeline regions, above the strips.
-        for start,end,ready in t.coverage:
-            p.fillRect(QRectF(t.LEFT+start*t.scale,t.TOP-8,max(1,(end-start)*t.scale),5),QColor("#54d88d" if ready else "#e65c64"))
+        if dirty.top() <= t.TOP - 3 and dirty.bottom() >= t.TOP - 8:
+            for start, end, ready in t.coverage:
+                rect = QRectF(t.LEFT + start * t.scale, t.TOP - 8, max(1, (end - start) * t.scale), 5)
+                if rect.intersects(QRectF(dirty)):
+                    p.fillRect(rect, QColor("#54d88d" if ready else "#e65c64"))
         for index,clip in enumerate(t.clips):
             selected=t.item(index) is not None and t.item(index).isSelected()
             for audio in (False,):
@@ -579,7 +577,7 @@ class TimelineCanvas(QWidget):
                         time_fraction=min(1,(offset+tile_width/2)/max(1,rect.width()))
                         thumb=images[min(len(images)-1,int(time_fraction*len(images)))]
                         if not thumb.isNull():
-                            image=thumb.scaled(tile_width,rect.height()-18,Qt.AspectRatioMode.KeepAspectRatioByExpanding,Qt.TransformationMode.SmoothTransformation)
+                            image = self.filmstrip_tile(thumb, tile_width, int(rect.height() - 18))
                             p.drawPixmap(int(rect.x()+offset),int(rect.y()+18),image)
                     if status_color.isValid():
                         tint=QColor(status_color);tint.setAlpha(85);p.fillRect(rect,tint)
@@ -608,8 +606,7 @@ class TimelineCanvas(QWidget):
                         p.fillRect(badge,QColor(15,25,38,220));p.drawText(badge,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,text)
                 if clip['overlap']:
                     fade=QRectF(rect.x(),rect.y(),clip['overlap']*t.scale,rect.height())
-                    p.fillRect(fade,QColor(234,185,101,40));p.setPen(QPen(QColor('#e7b46c'),1))
-                    p.drawLine(fade.bottomLeft(),fade.topRight())
+                    paint_overlap(p, fade)
                     if rect.height()>=44:paint_blend_count(p,fade,round(clip['overlap']*FPS))
                 p.restore()
                 if clip.get('linked'):
@@ -660,6 +657,7 @@ class TimelineCanvas(QWidget):
             index,edge=handle;t.setCurrentRow(index)
             clip=t.clips[index]
             self.trimming=dict(index=index,edge=edge,x=point.x(),scale=t.scale,fit=t._fit,
+                               anchor=round(clip[edge] * FPS),
                                start=clip['source_start'],end=clip['source_end'],limit=clip['source_frames'],
                                shots=[copy.copy(s) for s in t._shots],options=t._options,values=None)
             t._fit=False;t.trim_started.emit();self.setCursor(Qt.CursorShape.SizeHorCursor);return
@@ -702,7 +700,8 @@ class TimelineCanvas(QWidget):
             t._fit=False
             desired=edit['start']+(event.position().x()-edit['x'])/edit['scale']
             owner=t.window()
-            if hasattr(owner,'studio_snap'):desired=snap(owner,desired,edit['scale'])
+            if hasattr(owner,'studio_snap'):
+                desired=snap(owner, desired, edit['scale'], canvas=owner.audio_panel.canvas, guide=True)
             index=edit['index'];maximum=min(edit['shots'][index-1].duration,edit['shots'][index].duration)
             frames=max(0,min(round(maximum*FPS),round((edit['previous_end']-desired)*FPS)))
             if edit['value']==frames/FPS:event.accept();return
@@ -723,8 +722,9 @@ class TimelineCanvas(QWidget):
             delta=round((event.position().x()-edit['x'])/edit['scale']*FPS)
             owner = t.window()
             if hasattr(owner, 'studio_snap'):
-                anchor = edit['start'] if edit['edge'] == 'start' else edit['end']
-                delta = round(snap(owner, (anchor+delta)/FPS, edit['scale'])*FPS)-anchor
+                anchor = edit['anchor']
+                delta = round(snap(owner, (anchor+delta)/FPS, edit['scale'],
+                                   canvas=owner.audio_panel.canvas, guide=True)*FPS)-anchor
             start,end=edit['start'],edit['end']
             if edit['edge']=='start':start=max(0,min(end-1,start+delta))
             else:end=max(start+1,min(edit['limit'],end+delta))
@@ -746,6 +746,8 @@ class TimelineCanvas(QWidget):
 
     def mouseReleaseEvent(self,event):
         t=self.timeline
+        if hasattr(t.window(), 'studio'):
+            t.window().studio.snap_guide.hide()
         if self.sliding is not None:
             edit=self.sliding;self.sliding=None;self.press=None;self.dragging=False
             t._fit=edit['fit'];self.unsetCursor()

@@ -21,5 +21,5 @@ def payload_from_state(state):
         minimaxH3=dict(prompt=s.get('minimaxPrompt',''),refinementInstructions=s.get('minimaxRefinementInstructions',''),
             sourceHash=s.get('minimaxPromptCacheKey',''),updatedAt=s.get('minimaxPromptUpdatedAt',''),mode=s.get('minimaxPromptMode','frames'),
             referenceImages=s.get('minimaxReferenceImages',[]),drafts=s.get('minimaxDrafts',{})),
-        frames=[segment.to_dict() for segment in s.get('segments',[])])
+        frames=[segment.to_project_dict() for segment in s.get('segments',[])])
     return value

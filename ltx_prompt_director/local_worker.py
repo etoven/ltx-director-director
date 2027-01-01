@@ -82,7 +82,7 @@ def prepare_float_checkpoint(path, cache, callback=progress):
     return str(target)
 
 
-def _load_image_pipeline(profile, *, inpaint=False):
+def _load_image_pipeline(profile, request, *, inpaint=False):
     progress('Starting native image runtime…')
     import torch
     from PIL import Image
@@ -143,13 +143,8 @@ def _load_image_pipeline(profile, *, inpaint=False):
         is_distilled='base' not in Path(profile['image_model']).name.lower())
     from .local_lora import load_image_loras, generation_prompt
     load_image_loras(transformer, profile, progress)
-    device = profile.get('device', 'cuda')
-    if device == 'cuda' and profile.get('offload', True):
-        free = torch.cuda.mem_get_info()[0] / 2**30
-        if profile.get('image_variant', '4b') == '4b' and free >= 9:
-            pipe.enable_model_cpu_offload()
-        else: pipe.enable_sequential_cpu_offload()
-    else: pipe.to(device)
+    from .local_image_memory import place_flux
+    place_flux(pipe, profile, request)
     pipe.vae.enable_tiling()
     return pipe
 
@@ -158,6 +153,12 @@ def image_generation(request):
     if request.get('operation') == 'upscale':
         from .image_upscale import upscale_request
         return upscale_request(request)
+    if request['profile'].get('image_variant') == 'h3_image':
+        from .local_h3_image import generate
+        return generate(request)
+    if request['profile'].get('image_variant') == 'pony':
+        from .pony_image import generate
+        return generate(request)
     import torch
     from PIL import Image
     from .local_generation import validate_profile
@@ -165,13 +166,15 @@ def image_generation(request):
     from .local_model_cache import model, job_scope
     profile=request['profile'];validate_profile(profile,'image')
     inpaint=request.get('operation')=='image_edit' and bool(request.get('mask'))
-    with job_scope(model(request,lambda:_load_image_pipeline(profile,inpaint=inpaint)),request) as pipe:
+    with job_scope(model(request,lambda:_load_image_pipeline(profile,request,inpaint=inpaint)),request) as pipe:
         transformer=pipe.transformer
         width = int(request.get('width', 1024)); height = int(request.get('height', 1024))
         steps = int(request.get('steps', 30)); every = max(1, int(profile.get('preview_every', 5)))
         root = Path(request['job_dir']); started = [None]
         from .local_previews import FluxImagePreview
-        preview = FluxImagePreview(pipe, root, width, height, steps, every, emit, decode_vae=profile.get('image_preview_vae',False))
+        from .local_image_previews import ImageDrafts
+        drafts = ImageDrafts(root, width, height, emit)
+        preview = FluxImagePreview(pipe, drafts, width, height, steps, every, decode_vae=profile.get('image_preview_vae',False))
         progress(f'Preview: VAE-decoded estimate · every {every} steps' if profile.get('image_preview_vae',False) is True else f'Preview: live latent RGB · no VAE decoding during sampling · every {every} steps')
         def sampling_started(*_):
             emit("progress", message="Rendering image")
@@ -189,7 +192,8 @@ def image_generation(request):
         for ref in request.get('references', []):
             image = _pil_reference(ref)
             if image is not None: images.append(image)
-        arguments = dict(prompt=generation_prompt(request['prompt'], profile, 'image'), width=width, height=height, num_inference_steps=steps,
+        image_prompt = request['prompt'] if request.get('operation')=='image_edit' else generation_prompt(request['prompt'],profile,'image')
+        arguments = dict(prompt=image_prompt, width=width, height=height, num_inference_steps=steps,
             guidance_scale=float(request.get('guidance_scale', 4.0 if 'base' in Path(profile['image_model']).name.lower() else 1.0)),
             generator=torch.Generator('cpu').manual_seed(int(request.get('seed', 42))),
             callback_on_step_end=callback, callback_on_step_end_tensor_inputs=['latents'])
@@ -201,7 +205,7 @@ def image_generation(request):
             progress('Prompt encoded; starting image sampling…')
             return result
         pipe.encode_prompt = encode_prompt
-        with vae_stages.codec_stages(pipe.vae, 'image'):
+        with drafts, vae_stages.codec_stages(pipe.vae, 'image'):
             if inpaint:
                 from .flux_image_edit import inpaint_arguments
                 arguments.update(inpaint_arguments(pipe,images[0],request['mask'],arguments['generator'],width,height))
@@ -246,21 +250,28 @@ def _center_crop_aspect(image, aspect):
 
 
 def read_reference_video(path, *, start=0, duration=15, width=832, height=480, fps=24,
-                         fill_tail=True, crop_matte=False, crop_aspect=None, frame_locked=False):
+                         fill_tail=True, crop_matte=False, crop_aspect=None, frame_locked=False, blend_frames=None, video_crop=None):
     """Decode a bounded, trimmed silent reference without reading the full movie."""
     import av
     from PIL import Image, ImageOps
     start = max(0.0, float(start)); duration = min(15.0, max(0.0, float(duration)))
+    if blend_frames is not None:
+        # The caller already bounded this edge to the adjacent timeline clips.
+        # A valid H3 group can include frames past a flat 15-second limit.
+        duration = int(blend_frames) / fps
     if not math.isfinite(start) or not math.isfinite(duration) or duration<=0:raise ValueError('Video conditioning needs a positive finite trim.')
     frame_locked = frame_locked or crop_matte
     count = max(1, round(duration * fps) if frame_locked else math.ceil(duration * fps))
     output = []
     last_image = None
     last_sample = -1
-    probe = [] if crop_matte else None
+    probe = [] if crop_matte and not video_crop else None
     content_box = None
 
     def fit(image):
+        if video_crop:
+            from .local_sequence_crop import box_for
+            image = image.crop(box_for(video_crop, *image.size))
         if content_box:
             image = image.crop(content_box)
         if crop_aspect:
@@ -314,11 +325,16 @@ def read_reference_video(path, *, start=0, duration=15, width=832, height=480, f
     return output
 
 
-def read_reference_audio(path, *, start=0, duration=15, rate=32000):
+def read_reference_audio(path, *, start=0, duration=15, rate=32000, blend_frames=None):
     """Decode a bounded reference with the bundled PyAV/FFmpeg runtime."""
     import av
     import numpy as np
     start = max(0.0, float(start)); count = math.ceil(min(15, max(0, float(duration))) * rate)
+    if blend_frames is not None:
+        # Packed edges start at zero. Keep their complete PCM payload when
+        # the original source offset rounded the last sample up.
+        count = (round((start + blend_frames / 24) * rate) - round(start * rate)
+                 if start else math.ceil(blend_frames * rate / 24))
     chunks = []; copied = 0; cursor = start
     with av.open(str(path)) as container:
         if not container.streams.audio: raise ValueError('Reference has no audio stream.')
@@ -382,6 +398,9 @@ def _load_video_pipeline(request):
     load_video_loras(pipe, profile, progress)
     from .local_h3_quant import optimize_h3_convolutions, stream_h3_feed_forward, stream_h3_video_pixels
     optimize_h3_convolutions(pipe); stream_h3_feed_forward(pipe); stream_h3_video_pixels(pipe)
+    if profile.get("video_variant") == "ref2va" and device == "cuda":
+        from .local_h3_quant import stream_ref2va_projections
+        stream_ref2va_projections(pipe)
     encoder = pipe.text_encoder.model
     for label, layers in (('vision', encoder.visual.blocks), ('prompt', encoder.language_model.layers)):
         for index, layer in enumerate(layers):
@@ -394,13 +413,41 @@ def _fit_timeline_image(image, size, crop_aspect=None):
     return _center_crop_aspect(image, crop_aspect or size)
 
 
+def trim_reference_output(source, output, frames):
+    """Stream-copy from frame zero without exposing a partially written clip."""
+    import shutil
+    import subprocess
+    import av
+
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        ffmpeg = get_ffmpeg_exe()
+    pending = output.with_suffix('.partial.mp4')
+    try:
+        subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-y', '-i', str(source),
+                        '-map', '0:v:0', '-map', '0:a:0?', '-t', f'{frames / 24:.9f}',
+                        # Limit the final AAC packet's presentation duration
+                        # without altering compressed samples (32 kHz output).
+                        '-c', 'copy', '-bsf:a', rf'setts=duration=min(DURATION\,{round(frames * 32000 / 24)}-PTS)',
+                        '-movie_timescale', '96000', str(pending)], check=True, timeout=300)
+        with av.open(str(pending)) as media:
+            stream = media.streams.video[0]
+            if stream.frames != frames or round(stream.duration * stream.time_base * 24) != frames:
+                raise ValueError(f'Ref2VA copy trim expected {frames} frames, got {stream.frames}.')
+        pending.replace(output)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def video_generation(request):
     from .local_conditioning import align_conditioning_timeline
     from .local_generation import video_request_frames
-    conditioning = align_conditioning_timeline(request.get('conditioning', []),request.get('duration',5),frame_count=video_request_frames(request))
     profile = request['profile']
     variant = profile.get('video_variant', 'ref2va' if 'ref2va' in Path(profile['video_model']).name.lower() else 'fl2va')
-    from .local_conditioning import ref2va_video_window, render_conditioning_inputs
+    from .local_conditioning import ref2va_submission_grid, ref2va_video_window, render_conditioning_inputs
+    align = ref2va_submission_grid if variant == 'ref2va' else align_conditioning_timeline
+    conditioning = align(request.get('conditioning', []), request.get('duration', 5), frame_count=video_request_frames(request))
     refs = render_conditioning_inputs(conditioning, request.get('references', []), variant)
     # Timeline inputs are generated-region conditions; panel inputs are references.
     condition_count=len(conditioning) if variant=='ref2va' else len(refs)
@@ -458,11 +505,31 @@ def video_generation(request):
         pipe.video_vae.decode_video = trace_decode(pipe.video_vae.decode_video, 'video_decode', 95)
         pipe.audio_vae.decode_audio = trace_decode(pipe.audio_vae.decode_audio, 'audio_decode', 96)
         run_unit = pipe.unit_runner
+        placements = []
         def unit_runner(unit, *args, **kwargs):
             from .local_memory import snapshot
             snapshot('H3 stage: '+type(unit).__name__)
             progress('H3 stage: ' + type(unit).__name__.replace('MiniMaxH3Unit_', ''))
-            return run_unit(unit, *args, **kwargs)
+            previous_placements = len(placements)
+            result = run_unit(unit, *args, **kwargs)
+            if len(placements) != previous_placements:
+                publish_tracks(encoding=True)
+            if type(unit).__name__ == 'MiniMaxH3Unit_PackedSequenceBuilder':
+                publish_tracks(encoded=True)
+                try:
+                    from .local_latent_timing import report
+                    report(root, emit, unit, pipe.audio_vae, result[0], variant, count,
+                           image_conditions, video_conditions, placements)
+
+                except Exception as exc:
+                    emit('log', message=f'H3 latent timing unavailable ({type(exc).__name__})')
+            if variant == 'ref2va' and type(unit).__name__ == 'MiniMaxH3Unit_ReferenceEncoder':
+                for block in result[0].get('ref_blocks') or ():
+                    prepared = block.get('prepared_image')
+                    if prepared is not None:
+                        emit('log', message=f"Ref2VA reference image: {prepared.width} × {prepared.height} px before VAE"
+                             f" · native grid {block['latent_w']} × {block['latent_h']}")
+            return result
         pipe.unit_runner = unit_runner
         from .local_conditioning import install_timeline_positions, configure_video_conditioning_encoder
         if variant == 'ref2va':
@@ -471,6 +538,26 @@ def video_generation(request):
         video_conditions = []
         image_conditions = []
         audio_conditions = []
+        track_previews = {}
+
+        def publish_tracks(encoded=False, loading=False, encoding=False):
+            try:
+                from .conditioning_tracks import worker_tracks, describe
+                tracks = worker_tracks(request, variant, video_request_frames(request),
+                                       image_conditions, video_conditions, audio_conditions,
+                                       placements if encoded or encoding else None, track_previews, partial=encoding)
+                if loading:
+                    tracks['phase'] = 'Loading'
+                    pending = describe(request, refs[:condition_count], 'Submitted')
+                    loaded = {(r['kind'],r['role'],r['segment']) for r in tracks['rows']}
+                    tracks['rows'].extend(dict(r,pending=True) for r in pending['rows']
+                                          if (r['kind'],r['role'],r['segment']) not in loaded)
+                if encoding:
+                    tracks['phase'] = 'Encoding'
+                emit('conditioning', tracks=tracks)
+            except Exception as exc:
+                emit('log', message=f'Conditioning timeline unavailable ({type(exc).__name__})')
+
         for ref_index,ref in enumerate(refs):
             is_condition=ref_index<condition_count
             if ref.get('kind') == 'video':
@@ -478,10 +565,13 @@ def video_generation(request):
                 video_ref = ref2va_video_window(ref) if blend_window and variant == 'ref2va' else ref
                 frames = []
                 if video_ref.get('duration', 15) > 0:
-                    frames = read_reference_video(video_ref['path'], height=height, width=width,
+                    pixel_size = project_size if is_condition and variant == 'ref2va' else render_size
+                    frames = read_reference_video(video_ref['path'], height=pixel_size[1], width=pixel_size[0],
                         start=video_ref.get('start', 0), duration=video_ref.get('duration', 15), fps=24,
-                        fill_tail=not blend_window, crop_matte=blend_window and variant == 'fl2va',
-                        crop_aspect=crop_aspect, frame_locked=blend_window)
+                        fill_tail=not blend_window, crop_matte=blend_window and variant in ('fl2va', 'ref2va'),
+                        video_crop=video_ref.get('video_crop'),
+                        crop_aspect=crop_aspect, frame_locked=blend_window,
+                        blend_frames=video_ref.get('blend_frames') if blend_window and variant == 'ref2va' else None)
                 if blend_window and not frames:
                     progress(f'No stored blend frames for {ref.get("name", "the edge")}; leaving it unconditioned.')
                     continue
@@ -497,9 +587,11 @@ def video_generation(request):
                     if variant == 'ref2va' and audio_path:
                         audio, rate = read_reference_audio(
                             audio_path, start=video_ref.get('start', 0),
-                            duration=video_ref.get('duration', 15))
+                            duration=video_ref.get('duration', 15), blend_frames=len(frames) if blend_window else None)
                         if audio.shape[-1] and (blend_window or float(abs(audio).max()) > 1e-7):
                             audio_conditions.append((video_ref, torch.from_numpy(audio), rate))
+                    if blend_window:
+                        publish_tracks(loading=True)
                     continue
                 reference = {'type': 'video', 'video': frames}
                 if ref.get('audio_path'):
@@ -510,7 +602,10 @@ def video_generation(request):
             elif ref.get('kind') == 'audio':
                 audio, rate = read_reference_audio(ref['path'], start=ref.get('start', 0), duration=ref.get('duration', 15))
                 if is_condition:
-                    if audio.shape[-1] and float(abs(audio).max())>1e-7:audio_conditions.append((ref,torch.from_numpy(audio),rate))
+                    if 'regeneration' in ref:
+                        audio *= 10 ** (ref.get('gain_db', 0) / 20)
+                    if audio.shape[-1] and ('regeneration' in ref or float(abs(audio).max()) > 1e-7):
+                        audio_conditions.append((ref, torch.from_numpy(audio), rate))
                     continue
                 if audio.shape[-1] / rate < 2 and not ref.get('continuation'): raise ValueError('H3 audio references need at least two seconds of source audio.')
                 references.append({'type': 'audio', 'audio': torch.from_numpy(audio), 'sample_rate': rate})
@@ -532,7 +627,7 @@ def video_generation(request):
         root = Path(request['job_dir']); started = [None]
         from .local_previews import H3VideoPreview
         preview = H3VideoPreview(pipe, profile, root, width, height, steps, dtype, emit)
-        progress('Preview: ' + ('live predicted latent · reuses sampler prediction · no VAE decoding during sampling' if profile.get('video_preview_mode', 'noisy') == 'noisy'
+        progress('Preview: TinyVAE · H3' if preview.use_tiny else 'Preview: ' + ('live predicted latent · reuses sampler prediction · no VAE decoding during sampling' if profile.get('video_preview_mode', 'noisy') == 'noisy'
                                   else f'denoised estimate · every {profile.get("video_preview_every", 5)} steps'))
         last_video = [None]; original_step = pipe.step
         def step(scheduler, latents, progress_id, **kwargs):
@@ -570,9 +665,18 @@ def video_generation(request):
                 if diagnostic_end:
                     progress(f'Diagnostic check: decoding after {done}/{total} sampling steps. Output is unfinished.')
                     break
+            preview.tiny = None
             sampling_finished[0] = True
         progress('VAE precision: video FP16 · audio FP32 · normal encoding and tiled video decoding')
         count = video_request_frames(request)
+        emit('log', message=f"H3 duration · requested {round(request['duration'] * 24)} frames "
+             f"· aligned {count} frames (F0–{count-1}) · {count/24:.6f}s including blends")
+        try:
+            from .local_latent_timing import blend_summary
+            publish_tracks()
+            emit("log", message=blend_summary(variant, count, image_conditions, video_conditions, audio_conditions))
+        except Exception as exc:
+            emit("log", message=f"H3 blend summary unavailable ({type(exc).__name__})")
         seed = resolve_video_seed(request.get('seed', profile.get('video_seed', -1)))
         progress(f'MiniMax seed: {seed}')
         args = dict(prompt=generation_prompt(request['prompt'], profile, 'video'), height=height, width=width,
@@ -583,7 +687,7 @@ def video_generation(request):
         if variant == 'ref2va':
             args['references'] = references
             from .local_conditioning import install_ref2va_conditioning
-            install_ref2va_conditioning(pipe,video_conditions,emit,image_conditions=image_conditions,audio_conditions=audio_conditions)
+            install_ref2va_conditioning(pipe,video_conditions,emit,image_conditions=image_conditions,audio_conditions=audio_conditions,timing=placements,preview_cache=track_previews)
         else:
             from .local_conditioning import install_fl2va_video_conditioning
             install_fl2va_video_conditioning(pipe, video_conditions, emit, image_conditions=image_conditions)
@@ -600,6 +704,7 @@ def video_generation(request):
             try:
                 video, audio = pipe(**args)
             finally:
+                preview.tiny = None
                 publish_frames()
         observe(request,'video/audio decoded',initial['allocated'] if initial else 0)
         progress('Encoding finished video…', 97)
@@ -610,7 +715,18 @@ def video_generation(request):
             from PIL import Image
             for index, frame in enumerate(video):
                 video[index] = frame.resize(project_size, Image.Resampling.LANCZOS)
-        write_video_audio(video=video, audio=audio, output_path=str(path), fps=24, audio_sample_rate=32000)
+        retained = round(request['duration'] * 24) if variant == 'ref2va' else count
+        if variant == 'ref2va' and not 0 < retained <= len(video):
+            raise ValueError(f'Ref2VA decoded {len(video)} frames for a {retained}-frame timeline.')
+        trim = variant == 'ref2va' and retained < len(video)
+        source = root / 'video-full.mp4' if trim else path
+        # Keep decode and display order identical for frame-exact packet cuts.
+        options = {'ffmpeg_options': {'bf': '0'}} if trim else {}
+        write_video_audio(video=video, audio=audio, output_path=str(source), fps=24, audio_sample_rate=32000, **options)
+        if trim:
+            emit('log', message=f'Ref2VA full render {len(video)} frames · FFmpeg stream copy F0–{retained-1} including blends')
+            trim_reference_output(source, path, retained)
+            count = retained
         files = {}
         if request.get('transport_video_artifacts'):
             files['starting_latent'] = str(artifacts.latent)
@@ -645,18 +761,28 @@ def text_generation(request):
     # Text-only models receive explicit authored context; never claim they saw media.
     contexts = [{key: item.get(key) for key in ('name', 'prompt', 'duration', 'role', 'kind') if key in item}
                 for item in request.get('images', [])]
-    prompt = request['prompt'] + '\nReturn only valid JSON matching this schema:\n' + json.dumps(request['schema'])
-    prompt += '\nAuthored timeline context (media is not supplied to this text-only model):\n' + json.dumps(contexts)
+    from .local_generation import local_writing_prompt
+    prompt = local_writing_prompt(request['prompt'], request['schema'], contexts)
     messages = [{'role': 'user', 'content': prompt}]
     inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors='pt',
                                            return_dict=True, enable_thinking=False).to(model.device)
+    max_new = min(8192, int(request.get('max_new_tokens', 8192)))
+    if request['prompt'].startswith('CONTEXT SNAPSHOT'):
+        limits = [getattr(model.config, 'max_position_embeddings', None),
+                  getattr(tokenizer, 'model_max_length', None)]
+        window = min((n for n in limits if isinstance(n, int) and n > 0), default=None)
+        if window:
+            used = inputs['input_ids'].shape[-1]
+            max_new = min(max_new, window - used)
+            if max_new < min(2048, window // 4):
+                raise ValueError(f'Segment edit uses {used} of {window} tokens. Shorten the draft or active instructions, or choose a larger writing model.')
     progress('Generating text…')
     streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=120)
     failure = []
     def generate():
         try:
             with torch.inference_mode():
-                model.generate(**inputs, streamer=streamer, max_new_tokens=min(8192, int(request.get('max_new_tokens', 8192))), do_sample=False,
+                model.generate(**inputs, streamer=streamer, max_new_tokens=max_new, do_sample=False,
                                pad_token_id=tokenizer.eos_token_id)
         except BaseException as error:
             failure.append(error); streamer.end()

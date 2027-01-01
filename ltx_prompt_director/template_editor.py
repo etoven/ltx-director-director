@@ -1,5 +1,6 @@
 """One visual document: interlocking sections, pill fields and local output preview."""
 from collections import deque
+from .director_controls import ActionButton
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
@@ -34,23 +35,26 @@ class TemplateEditor(QWidget):
         palette_scroll.setStyleSheet('QScrollArea{border:0;background:transparent;}');self.palette_scroll=palette_scroll;body.addWidget(palette_scroll)
         canvas=QWidget();right=QVBoxLayout(canvas);right.setContentsMargins(0,0,0,0);right.setSpacing(5)
         header=QHBoxLayout();heading=QLabel('Output layout');heading.setStyleSheet('font:14px "Roboto Condensed";color:#a6b5c5;');header.addWidget(heading);header.addStretch()
-        for label, shortcut, handler in [('↶', 'Ctrl+Z', self.undo), ('↷', 'Ctrl+Y', self.redo)]:
-            button = QPushButton(label)
+        from .hotkey_bindings import shortcut as configured_key
+        for label, name, handler in [('↶', 'undo', self.undo), ('↷', 'redo', self.redo)]:
+            shortcut = configured_key(name).toString()
+            button = ActionButton(label)
             button.setFixedWidth(28)
             button.setToolTip(f'{handler.__name__.title()} layout edit ({shortcut})')
             button.clicked.connect(handler)
             header.addWidget(button)
             key = QShortcut(QKeySequence(shortcut), self)
+            key.setProperty("hotkey", name)
             key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             key.activated.connect(handler)
-        self.preview_button=QPushButton('◉  Preview output');self.preview_button.setCheckable(True)
+        self.preview_button=ActionButton('◉  Preview output');self.preview_button.setCheckable(True)
         self.preview_button.setStyleSheet('QPushButton{font:13px "Roboto Condensed";background:transparent;border:0;padding:3px;min-height:0;color:#a6b5c5;}')
         self.preview_button.toggled.connect(self.show_preview);header.addWidget(self.preview_button);right.addLayout(header)
         self.stack=QStackedWidget();self.stack.setMinimumWidth(0);self.stack.addWidget(self.editor)
         self.preview=QPlainTextEdit();self.preview.setReadOnly(True);self.preview.setStyleSheet('QPlainTextEdit{font:14px "Roboto Condensed";background:#151c26;color:#e0e8ef;border:0;padding:12px;}')
         self.stack.addWidget(self.preview);right.addWidget(self.stack,1);body.addWidget(canvas,1);self.canvas_area=canvas
         footer=QHBoxLayout();self.status=QLabel('Matching sockets highlight as you drag.');self.status.setWordWrap(True);self.status.setStyleSheet('font:12px "Roboto Condensed";color:#a6b5c5;');footer.addWidget(self.status,1)
-        self.reset=QPushButton('↺');self.reset.setToolTip('Use model default layout');self.reset.setFixedWidth(30);self.reset.clicked.connect(self.reset_layout);footer.addWidget(self.reset)
+        self.reset=ActionButton('↺');self.reset.setToolTip('Use model default layout');self.reset.setFixedWidth(30);self.reset.clicked.connect(self.reset_layout);footer.addWidget(self.reset)
         outer.addLayout(footer)
         self.editor.status_changed.connect(self.status.setText);self.editor.changed.connect(self.changed)
         self.set_value(default_layout(self.engine))

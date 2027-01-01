@@ -24,6 +24,10 @@ from PIL import Image, UnidentifiedImageError
 IMAGE_MODEL_CHOICES = (
     ("Automatic (use configured image API)", "auto"),
     ("Local · Flux 2 Klein", "local:flux2"),
+    ("Local · MiniMax H3-Image", "local:h3_image"),
+    ("Local · Pony Realism v2.2", "local:pony"),
+    ("Gemini · Nano Banana 3", "gemini:gemini-nano-banana-3"),
+    ("Gemini · Nano Banana 2.1", "gemini:gemini-nano-banana-2.1"),
     ("Gemini · Flash Lite Image (fast)", "gemini:gemini-3.1-flash-lite-image"),
     ("Gemini · Flash Image", "gemini:gemini-3.1-flash-image"),
     ("Gemini · Pro Image", "gemini:gemini-3-pro-image"),
@@ -50,7 +54,7 @@ class ArtworkTool:
     @property
     def label(self) -> str:
         return {"gemini": "Google Gemini / Nano Banana", "openai": "OpenAI API / GPT Image",
-                "local": "Local Flux 2 Klein"}.get(self.provider, self.provider)
+                "local": "Local MiniMax H3-Image" if self.model == "h3_image" else "Local Pony Realism" if self.model == "pony" else "Local Flux 2 Klein"}.get(self.provider, self.provider)
 
 
 def available_artwork_tools(
@@ -68,7 +72,16 @@ def available_artwork_tools(
         provider, model = selected.split(":", 1)
         if provider == "local":
             config = keys.get("local")
-            return [ArtworkTool("local", model, "", config)] if isinstance(config, dict) else []
+            if not isinstance(config, dict):
+                return []
+            config = dict(config)
+            if model in ("pony", "h3_image"):
+                config['image_variant'] = model
+            elif config.get('flux_variant') in ('4b','9b'):
+                config['image_variant'] = config['flux_variant']
+            elif config.get('image_variant') in ('pony','h3_image'):
+                config['image_variant'] = '9b' if '9b' in str(config.get('image_model','')).lower() else '4b'
+            return [ArtworkTool("local", model, "", config)]
         key = str(keys.get(provider) or "").strip()
         return [ArtworkTool(provider, model, key)] if key else []
 
@@ -192,9 +205,14 @@ def _image_inputs(source_path: str, references: list[dict] | None) -> list[tuple
     return result
 
 
-def _referenced_prompt(prompt: str, images: list[tuple[str, bytes]], source_path: str) -> str:
+def _referenced_prompt(prompt: str, images, source_path: str, *, h3=False) -> str:
     if not images:
         return prompt
+    if h3:
+        details = "\n".join(f"<Picture {i}>: {label}" for i, (label, _) in enumerate(images, 1))
+        task = ("Edit <Picture 1> only. Use the other pictures as labeled guides." if source_path else
+                "Create a new frame. Use the pictures as labeled guides for identity, style and continuity.")
+        return f"{task}\n{details}\n\n{prompt}"
     details = "\n".join(f"Image {index}: {label}" for index, (label, _) in enumerate(images, 1))
     direction = (
         "Image 1 is the primary editing target; modify ONLY that frame and use the "
@@ -206,11 +224,21 @@ def _referenced_prompt(prompt: str, images: list[tuple[str, bytes]], source_path
     return f"{prompt}\n\nVISUAL INPUTS IN ORDER:\n{details}\n{direction}"
 
 
+def _report_artwork(prompt, pictures, details):
+    from .local_generation import LOCAL_PROGRESS
+    notify = LOCAL_PROGRESS.get()
+    if notify:
+        from .artwork_activity import report
+        report(notify, prompt, pictures, details)
+
+
 def _openai_image(
     prompt: str, tool: ArtworkTool, source_path: str = "",
     references: list[dict] | None = None,
 ) -> bytes:
     images = _image_inputs(source_path, references)
+    prompt = _referenced_prompt(prompt, images, source_path)
+    _report_artwork(prompt, images, "1536 × 1024")
     if images:
         # Image edits support one or multiple images. They are also used to
         # generate NEW images from existing artwork references.
@@ -224,7 +252,7 @@ def _openai_image(
             "https://api.openai.com/v1/images/edits",
             headers={"Authorization": "Bearer " + tool.api_key},
             data={"model": tool.model, "size": "1536x1024", "n": "1",
-                  "prompt": _referenced_prompt(prompt, images, source_path)},
+                  "prompt": prompt},
             files=files,
             timeout=240,
         )
@@ -246,13 +274,14 @@ def _gemini_image(
 ) -> bytes:
     """Gemini image generation with named timeline and project artwork inputs."""
     images = _image_inputs(source_path, references)
-    parts = [{"text": _referenced_prompt(prompt, images, source_path)}]
+    prompt = _referenced_prompt(prompt, images, source_path)
+    _report_artwork(prompt, images, "16:9")
+    parts = [{"text": prompt}]
     for _, data in images:
         parts.append({"inlineData": {"mimeType": "image/png",
                                      "data": base64.b64encode(data).decode("ascii")}})
     response = gemini_transport.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{tool.model}:generateContent",
+        gemini_transport.model_url(tool.model) + ":generateContent",
         headers={"x-goog-api-key": tool.api_key,
                  "Content-Type": "application/json"},
         json={
@@ -281,8 +310,8 @@ def render_artwork(records: list[dict], tool: ArtworkTool) -> dict[str, str]:
 
     No UI confirmation here: approval is always collected BEFORE calling it.
     """
-    root = (Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-            / "PromptDirector" / "generated-artwork")
+    from .project_paths import work_directory
+    root = work_directory('image')
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     output = {}
     for entry in records[:4]:

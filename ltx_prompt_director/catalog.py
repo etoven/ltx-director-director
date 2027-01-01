@@ -1,5 +1,7 @@
 """Application-wide media catalog with native file URL interchange."""
 from __future__ import annotations
+from .director_controls import DirectorButtonBox
+from .menu_strings import MENU_TEXT, DYNAMIC
 from .file_dialogs import choose_files
 
 import json
@@ -15,9 +17,20 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QPu
     QSplitter, QMenu, QInputDialog, QDialog, QFormLayout, QTextEdit,
     QDialogButtonBox, QMessageBox, QStyle, QLabel, QSizePolicy)
 from .media import prepare_media, TIMELINE_VIDEO_SUFFIXES
+from .audio_tracks import AUDIO_SUFFIXES, audio_path
 from .media_labels import add_thumbnail_labels
 
-MEDIA_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'} | TIMELINE_VIDEO_SUFFIXES
+MEDIA_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'} | TIMELINE_VIDEO_SUFFIXES | AUDIO_SUFFIXES
+
+
+def catalog_audio(path):
+    return Path(path).suffix.lower() not in TIMELINE_VIDEO_SUFFIXES and audio_path(path)
+
+
+def catalog_media(path):
+    return Path(path).suffix.lower() in MEDIA_SUFFIXES or audio_path(path)
+
+
 ROLE = Qt.ItemDataRole.UserRole
 
 
@@ -42,7 +55,7 @@ class CatalogStore:
         added = []
         for path in paths:
             source = Path(path).resolve()
-            if not source.is_file() or source.suffix.lower() not in MEDIA_SUFFIXES:
+            if not source.is_file() or not catalog_media(source):
                 continue
             entry = next((e for e in self.entries if e['path'] == str(source)
                           or e.get('source_path') == str(source)), None)
@@ -113,7 +126,7 @@ def import_catalog_paths(store, paths, folder):
             # Snapshot before copying: a source folder can contain the app's
             # working directory, whose managed copies must not recurse back in.
             files = [file for file in source.rglob('*')
-                     if file.is_file() and file.suffix.lower() in MEDIA_SUFFIXES
+                     if file.is_file() and catalog_media(file)
                      and not file.resolve().is_relative_to(store.media_root.resolve())]
             for file in files:
                 if file.is_file():
@@ -154,8 +167,6 @@ def local_paths(mime):
 
 class CatalogTiles(QListWidget):
     dropped = Signal(list)
-    rename_requested = Signal()
-    remove_requested = Signal()
     def __init__(self):
         super().__init__()
         self.setObjectName('catalogTiles')
@@ -172,16 +183,6 @@ class CatalogTiles(QListWidget):
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_F2:
-            self.rename_requested.emit()
-            event.accept()
-        elif event.key() == Qt.Key.Key_Delete:
-            self.remove_requested.emit()
-            event.accept()
-        else:
-            super().keyPressEvent(event)
 
     def startDrag(self, actions):
         paths = [item.data(ROLE)['path'] for item in self.selectedItems() if Path(item.data(ROLE)['path']).is_file()]
@@ -231,6 +232,7 @@ class MediaCatalog(QWidget):
     add_to_timeline = Signal(list)
     view_requested = Signal(dict)
     edit_requested = Signal(dict)
+    model_edit_requested = Signal(dict, str)
     def __init__(self, parent=None, store=None):
         super().__init__(parent)
         self.task_owner = parent
@@ -275,8 +277,6 @@ class MediaCatalog(QWidget):
         self.folders.currentItemChanged.connect(self.select_folder)
         self.folders.dropped.connect(self.drop_into_folder)
         self.tiles.dropped.connect(lambda paths: self.import_paths(paths, self.current_folder or ''))
-        self.tiles.rename_requested.connect(self.rename_selected)
-        self.tiles.remove_requested.connect(self.remove_selected)
         self.tiles.itemChanged.connect(self.save_inline_name)
         self.tiles.itemSelectionChanged.connect(self.show_description)
         self.tiles.itemDoubleClicked.connect(lambda item: self.view_requested.emit(item.data(ROLE)))
@@ -296,7 +296,7 @@ class MediaCatalog(QWidget):
 
     def accepts_files(self, mime):
         return any(Path(path).is_dir() or
-                   (Path(path).is_file() and Path(path).suffix.lower() in MEDIA_SUFFIXES)
+                   (Path(path).is_file() and catalog_media(path))
                    for path in local_paths(mime))
 
     def handle_file_event(self, watched, event):
@@ -385,7 +385,7 @@ class MediaCatalog(QWidget):
             item.setData(ROLE, entry)
             item.setToolTip('\n'.join([entry['path'], ', '.join(entry['tags']), entry['description']]))
             self.tiles.addItem(item)
-            if not missing and entry['id'] not in self.pending and entry['id'] not in self.previews:
+            if not missing and not catalog_audio(entry['path']) and entry['id'] not in self.pending and entry['id'] not in self.previews:
                 self.pending.add(entry['id'])
                 job = PreviewJob(entry['id'], entry['path'])
                 job.signals.ready.connect(self.preview_ready)
@@ -393,7 +393,7 @@ class MediaCatalog(QWidget):
 
     def tile_icon(self, entry):
         preview = self.previews.get(entry['id'])
-        source = QPixmap(preview) if preview else self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon).pixmap(64, 64)
+        source = QPixmap(preview) if preview else self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolume if catalog_audio(entry['path']) else QStyle.StandardPixmap.SP_FileIcon).pixmap(64, 64)
         canvas = QPixmap(156, 112)
         canvas.fill(QColor('#172127'))
         painter = QPainter(canvas)
@@ -419,7 +419,7 @@ class MediaCatalog(QWidget):
         self.description.setPlainText(selected[0].data(ROLE)['description'] if len(selected) == 1 else f'{len(selected)} items selected' if selected else '')
 
     def import_media(self):
-        paths = choose_files(self, 'Import catalog media', '', 'Images and videos (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.mp4 *.webm)')
+        paths = choose_files(self, 'Import catalog media', '', 'Images, video and audio (' + ' '.join('*'+s for s in sorted(MEDIA_SUFFIXES)) + ');;All files (*)')
         if paths:
             self.import_paths(paths, self.current_folder or '')
 
@@ -475,8 +475,8 @@ class MediaCatalog(QWidget):
             return
         folder = item.data(0, ROLE)
         menu = QMenu(self)
-        rename = menu.addAction('Rename folder')
-        remove = menu.addAction('Remove folder (keep media)')
+        rename = menu.addAction(MENU_TEXT['mediacatalog_rename_folder'])
+        remove = menu.addAction(MENU_TEXT['mediacatalog_remove_folder_keep_media'])
         action = menu.exec(self.folders.mapToGlobal(point))
         if action == rename:
             name, ok = QInputDialog.getText(self, 'Rename folder', 'Folder name:', text=folder.rsplit('/', 1)[-1])
@@ -509,20 +509,27 @@ class MediaCatalog(QWidget):
         entries = [item.data(ROLE) for item in self.tiles.selectedItems()]
         if not entries:
             return
+        menu = self.tile_menu(entries)
+        menu.exec(self.tiles.viewport().mapToGlobal(point))
+
+    def tile_menu(self, entries):
         menu = QMenu(self)
-        menu.addAction('Add to timeline', lambda: self.add_to_timeline.emit([e['path'] for e in entries if Path(e['path']).is_file()]))
+        menu.addAction(MENU_TEXT['mediacatalog_add_to_timeline'], lambda: self.add_to_timeline.emit([e['path'] for e in entries if Path(e['path']).is_file()]))
         if len(entries) == 1:
-            menu.addAction('View media', lambda: self.view_requested.emit(entries[0]))
-            if Path(entries[0]['path']).suffix.lower() not in TIMELINE_VIDEO_SUFFIXES:
-                menu.addAction('Edit Image…', lambda: self.edit_requested.emit(entries[0]))
-            menu.addAction('Rename (F2)', lambda: self.rename_entries(entries))
-        menu.addAction('Edit details…', lambda: self.edit_details(entries))
-        move = menu.addMenu('Move to folder')
+            menu.addAction(MENU_TEXT['mediacatalog_view_media'], lambda: self.view_requested.emit(entries[0]))
+            if not catalog_audio(entries[0]['path']) and Path(entries[0]['path']).suffix.lower() not in TIMELINE_VIDEO_SUFFIXES:
+                menu.addAction(MENU_TEXT['mediacatalog_edit_image'], lambda: self.edit_requested.emit(entries[0]))
+                from .menu_strings import EDIT_MODELS
+                for family, label in EDIT_MODELS.items():
+                    menu.addAction(label + '…', lambda checked=False, f=family: self.model_edit_requested.emit(entries[0], f))
+            menu.addAction(MENU_TEXT['mediacatalog_rename'], lambda: self.rename_entries(entries))
+        menu.addAction(MENU_TEXT['mediacatalog_edit_details'], lambda: self.edit_details(entries))
+        move = menu.addMenu(MENU_TEXT['mediacatalog_move_to_folder'])
         for folder in ['', *sorted(self.store.folders)]:
-            move.addAction(folder or 'Unfiled', lambda checked=False, f=folder: self.move_entries(entries, f))
-        menu.addAction('Open containing folder', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(entries[0]['path']).parent))))
-        menu.addAction('Remove from catalog (Delete)', lambda: self.remove_entries(entries))
-        menu.exec(self.tiles.mapToGlobal(point))
+            move.addAction(folder or DYNAMIC['unfiled'], lambda checked=False, f=folder: self.move_entries(entries, f))
+        menu.addAction(MENU_TEXT['mediacatalog_open_containing_folder'], lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(entries[0]['path']).parent))))
+        menu.addAction(MENU_TEXT['mediacatalog_remove_from_catalog'], lambda: self.remove_entries(entries))
+        return menu
 
     def move_entries(self, entries, folder):
         self.store.move([e['path'] for e in entries], folder)
@@ -586,6 +593,7 @@ class MediaCatalog(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle('Edit media details' if len(entries) == 1 else 'Edit selected media')
         form = QFormLayout(dialog)
+        form.setContentsMargins(24, 24, 24, 24)
         name = QLineEdit(entries[0]['name'])
         if len(entries) == 1:
             form.addRow('Display name', name)
@@ -596,7 +604,7 @@ class MediaCatalog(QWidget):
         description.setPlainText(entries[0]['description'] if len(entries) == 1 else '')
         description.setPlaceholderText('Short description; blank keeps current descriptions for multiple items')
         form.addRow('Description', description)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons = DirectorButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)

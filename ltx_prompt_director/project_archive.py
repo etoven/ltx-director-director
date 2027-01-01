@@ -12,6 +12,7 @@ import os
 import shutil
 import tempfile
 import zipfile
+from .revision_assets import ProjectZip
 from pathlib import Path
 
 from .media import (APP_CACHE, MEDIA_SUFFIXES, media_mime_from_header, media_suffix,
@@ -42,7 +43,7 @@ def _source_stream(segment):
     original = getattr(segment, "_archive_source", None)
     if original:
         archive_path, member = original
-        archive = zipfile.ZipFile(archive_path)
+        archive = ProjectZip(archive_path)
         try:
             stream = archive.open(_resolve_source_member(archive, segment, member))
         except Exception:
@@ -54,7 +55,11 @@ def _source_stream(segment):
 
 def clear_archived_source(segment) -> None:
     """A replacement must never fall back to the previous image or its digest."""
+    segment.image_edit_state = None
+    segment.image_original_path = ""
     segment.upscale_original_path = ""
+    segment.crop_original_path = ""
+    segment.crop_box = None
     segment.upscale_factor = 0
     for key in ("_archive_source", "_media_digest", "_source_size", "_source_suffix", "_materialized_stat"):
         if hasattr(segment, key):
@@ -90,17 +95,48 @@ def _reference_records(payload):
                 seen.add(id(ref));yield ref
 
 
+def _image_edit_media(frame):
+    if frame.get('image_original_path'):
+        yield frame, 'image_original_path'
+    edit = frame.get('image_edit_state') or {}
+    for key in ('editor_source_path', 'mask_path', 'painted_mask_path'):
+        if edit.get(key):
+            yield edit, key
+    for ref in edit.get('references') or []:
+        if ref.get('path'):
+            yield ref, 'path'
+
+
+def single_group_attachment(payload):
+    """Also recognize legacy header exports, which had no library preview."""
+    groups = payload.get('renderGroupOptions') or {}
+    if len(groups) == 1 and all(str(f.get('render_group', 0)) in groups for f in payload.get('frames', [])):
+        key, options = next(iter(groups.items()))
+        clip = options.get('clip') or {}
+        if clip.get('groupArchive_path'):
+            return key, clip
+    return None, {}
+
+
 def _grouped_media(payload):
     for frame in payload.get('frames', []):
         if frame.get('upscale_original_path'):yield frame, 'upscale_original_path'
+        if frame.get("crop_original_path"):yield frame, "crop_original_path"
+        yield from _image_edit_media(frame)
     for options in payload.get('renderGroupOptions',{}).values():
         clip=options.get('clip',{})
         for key in ('path','preview_path'):
             if clip.get(key):yield clip,key
+    if payload.get('groupExport'):
+        result = payload.get('videoRenderCache', {}).get('0', {}).get('result', {})
+        for key in ('path', 'first_frame', 'last_frame'):
+            if result.get(key):
+                yield result, key
     originals=[raw for options in payload.get('renderGroupOptions',{}).values() for raw in options.get('authoringOriginal',[])]
     for raw in [*payload.get('groupedSequence',{}).get('authoring',[]),*originals]:
-        for key in ('media_path','preview_path','upscale_original_path'):
+        for key in ('media_path','preview_path','upscale_original_path','crop_original_path'):
             if raw.get(key):yield raw,key
+        yield from _image_edit_media(raw)
 
 
 def reference_image_bytes(ref):
@@ -156,6 +192,8 @@ def localize_project_media(payload, directory, segments=None):
     directory = directory.resolve()
 
     def copy_path(file):
+        if file and 'Outputs' in Path(file).parts and Path(file).resolve().is_relative_to(directory.parent):
+            return file
         if file and file not in paths and Path(file).is_file():
             paths[file] = str(store_project_media(file, directory))
         return paths.get(file, file)
@@ -232,7 +270,7 @@ def localize_project_media(payload, directory, segments=None):
         for key in ('path', 'audio_path'):
             file = ref.get(key)
             if file and Path(file).is_file():
-                local = str(store_project_media(file, directory / 'references'))
+                local = str(store_project_media(file, directory / 'References'))
                 ref[key] = local
                 paths.setdefault(file, local)
     library = payload.get('library') or {}
@@ -248,11 +286,11 @@ def localize_project_media(payload, directory, segments=None):
                 result = entry.get('result') if isinstance(entry, dict) else None
                 if isinstance(result, dict) and result.get('path'):
                     result['path'] = copy_path(result['path'])
-    ensure_project_reference_images(payload, directory / 'references')
+    ensure_project_reference_images(payload, directory / 'References')
     return paths
 
 
-def save_project_archive(path: str | Path, payload: dict, segments: list, *, library_record=None) -> None:
+def save_project_archive(path: str | Path, payload: dict, segments: list, *, library_record=None, checkpoint=None) -> None:
     """Save atomically; no source file or base64 copy is held in memory."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -371,16 +409,26 @@ def save_project_archive(path: str | Path, payload: dict, segments: list, *, lib
                     source['missingProject'] = True
                 source.pop('projectPath',None)
             packed={}
+            finished = payload['renderGroupOptions']['0'].get('clip') if payload.get('groupExport') else None
+            if finished and finished.get('path'):
+                movie = Path(finished['path'])
+                if not movie.is_file() or not movie.stat().st_size:
+                    raise FileNotFoundError(f'Finished video unavailable. Reattach it before exporting: {movie}')
+                for frame, segment in zip(payload['frames'], segments):
+                    if segment.kind == 'video' and segment.media_path == str(movie):
+                        packed[str(movie)] = frame['archiveSource']
             for index,(record,key) in enumerate(_grouped_media(payload)):
                 source=Path(record[key]);identity=str(source)
                 if identity not in packed:
                     member=f'grouped-assets/{index:04d}{source.suffix.lower()}'
+                    if record is finished and key == 'path':
+                        member = f'media/finished-video{source.suffix.lower()}'
                     if source.is_file():
                         with source.open('rb') as incoming:_copy_to_archive(archive,member,incoming)
                     elif record.get('archiveOriginal') and key == 'media_path':
                         try:
                             original_path, original_member = record['archiveOriginal']
-                            with zipfile.ZipFile(original_path) as original:
+                            with ProjectZip(original_path) as original:
                                 with original.open(original_member) as incoming:
                                     _copy_to_archive(archive, member, incoming)
                         except (FileNotFoundError, KeyError):
@@ -390,6 +438,9 @@ def save_project_archive(path: str | Path, payload: dict, segments: list, *, lib
                             record['groupArchive_'+key] = member
                             continue
                     if source is None or not source.is_file():
+                        if key in ('image_original_path', 'editor_source_path', 'mask_path', 'painted_mask_path') or (key=='path' and record.get('type') in ('Style Reference','Subject Reference','Composition Reference')):
+                            record.pop('groupArchive_'+key,None)
+                            continue
                         kind = 'preview' if key == 'preview_path' else record.get('kind', 'video')
                         frames = int(record.get('trim_start') or 0) + round(float(record.get('duration') or 1)*24)
                         replacement = placeholder(kind if kind != 'text' else 'image', frames)
@@ -404,10 +455,17 @@ def save_project_archive(path: str | Path, payload: dict, segments: list, *, lib
                 report_progress(97, "Packing project files and preview")
                 with tempfile.TemporaryDirectory(prefix=".ltxd-assets-", dir=target.parent) as scratch:
                     payload["library"] = pack_library_files(archive, library_record, Path(scratch))
+                if finished and finished.get('groupArchive_path'):
+                    member = finished['groupArchive_path']
+                    payload['library'].update(archivePreviewVideo=member,
+                                              previewVideoName='Finished Video' + Path(member).suffix)
             # Legacy whole-project previews remain independent of group clips.
             payload["projectVersion"] = 11
             report_progress(99, "Writing project manifest")
             archive.writestr(MANIFEST, json.dumps(payload, separators=(",", ":"), ensure_ascii=False), compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+        if checkpoint:
+            from .revision_assets import compact
+            compact(Path(temporary.name), target.parent, payload, checkpoint)
         os.replace(temporary.name, target)
         for frame, segment in zip(payload["frames"], segments):
             if frame.get("archiveSource"):
@@ -431,6 +489,8 @@ def _member_cache_path(name: str, source_path: Path, suffix: str) -> Path:
 
 
 def _cached_member(archive: zipfile.ZipFile, name: str, source_path: Path) -> Path:
+    if name in getattr(archive, 'shared', {}):
+        return archive.shared[name][0]
     path = _member_cache_path(name, source_path, _member_suffix(archive, name))
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -446,7 +506,7 @@ def _cached_member(archive: zipfile.ZipFile, name: str, source_path: Path) -> Pa
 
 def load_project_archive(path: str | Path, media_directory=None) -> dict:
     source = Path(path)
-    with zipfile.ZipFile(source) as archive:
+    with ProjectZip(source) as archive:
         payload = json.loads(archive.read(MANIFEST))
         for frame in payload.get("frames", []):
             if not frame.get("archiveSource"):
@@ -469,7 +529,7 @@ def load_project_archive(path: str | Path, media_directory=None) -> dict:
             # Only the small preview is extracted at project-open time.
             frame["_archiveSourceSuffix"] = suffix
             frame["name"] = safe_media_filename(frame.get("name", ""), "Segment", suffix=suffix)
-            frame["_archiveMediaPath"] = str(_member_cache_path(frame["archiveSource"], source, suffix))
+            frame["_archiveMediaPath"] = str(archive.shared[frame["archiveSource"]][0] if frame["archiveSource"] in archive.shared else _member_cache_path(frame["archiveSource"], source, suffix))
             frame["_archiveSourceSize"] = info.file_size
         for entry in payload.get('combinedSources', []):
             if entry.get('archiveProject'):
@@ -533,6 +593,8 @@ def load_project_archive(path: str | Path, media_directory=None) -> dict:
                 try:
                     record[key]=str(_cached_member(archive,record['groupArchive_'+key],source))
                 except (KeyError, zipfile.BadZipFile):
+                    if key in ('image_original_path', 'editor_source_path', 'mask_path', 'painted_mask_path') or (key=='path' and record.get('type') in ('Style Reference','Subject Reference','Composition Reference')):
+                        continue
                     kind = 'preview' if key == 'preview_path' else record.get('kind', 'video')
                     frames = int(record.get('trim_start') or 0) + round(float(record.get('duration') or 1)*24)
                     record[key] = str(placeholder(kind if kind != 'text' else 'image', frames))
@@ -548,7 +610,7 @@ def materialize_source(segment) -> str:
     original = getattr(segment, "_archive_source", None)
     if not original:
         return str(source)
-    with zipfile.ZipFile(original[0]) as archive:
+    with ProjectZip(original[0]) as archive:
         member = _resolve_source_member(archive, segment, original[1])
         actual = _cached_member(archive, member, Path(original[0]))
     segment._archive_source = (original[0], member)
@@ -591,8 +653,12 @@ def opening_rows(project):
 
 def opening_timeline(path):
     """Read editable text without opening any archived media members."""
-    if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as archive:
+    from .revision_store import VIDEO
+    if Path(path).suffix.lower() in VIDEO:
+        from .revision_video import movie_project
+        project = movie_project(path)
+    elif zipfile.is_zipfile(path):
+        with ProjectZip(path) as archive:
             project = json.loads(archive.read(MANIFEST))
     else:
         project = json.loads(Path(path).read_text(encoding='utf-8'))
@@ -602,11 +668,23 @@ def opening_timeline(path):
 
 def read_project(path: str | Path, media_directory=None) -> dict:
     if zipfile.is_zipfile(path):
-        payload = load_project_archive(path, media_directory)
+        from .project_paths import resolve_saved
+        payload = resolve_saved(load_project_archive(path, media_directory))
         if media_directory is not None:
             localize_project_media(payload, media_directory)
         return payload
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    from .revision_store import VIDEO
+    if Path(path).suffix.lower() in VIDEO:
+        from .revision_video import movie_project
+        payload = movie_project(path)
+    else:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    return prepare_referenced_project(payload, media_directory)
+
+
+def prepare_referenced_project(payload, media_directory=None):
+    from .revision_assets import hydrate_inline
+    hydrate_inline(payload)
     from .media import data_url
     for frame in payload.get('frames', []):
         kind = frame.get('kind', 'image')
@@ -693,7 +771,7 @@ def project_thumbnail_data(path: str | Path) -> list[tuple[str, str]]:
         project = read_project(path)
         return [(f"Segment {index + 1}", str(frame.get("previewData", "")))
                 for index, frame in enumerate(project.get("frames", [])) if frame.get("previewData")]
-    with zipfile.ZipFile(path) as archive:
+    with ProjectZip(path) as archive:
         manifest = json.loads(archive.read(MANIFEST))
         return [(f"Segment {index + 1}", "data:image/jpeg;base64," + base64.b64encode(archive.read(frame["archivePreview"])).decode())
                 for index, frame in enumerate(manifest.get("frames", [])) if frame.get("archivePreview")]

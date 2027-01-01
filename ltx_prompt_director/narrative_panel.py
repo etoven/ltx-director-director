@@ -1,4 +1,5 @@
 """Project-owned narrative direction and whole-timeline prompt generation."""
+from .menu_strings import MENU_TEXT
 import copy
 
 from PySide6.QtCore import Qt, QSignalBlocker, Signal
@@ -127,7 +128,7 @@ class NarrativePanel(QDockWidget):
         self.refine.setText('Refine')
         self.refine.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         menu = QMenu(self.refine)
-        menu.addAction('Refine with intent…', self.with_intent)
+        menu.addAction(MENU_TEXT['narrativepanel_refine_with_intent'], self.with_intent)
         self.refine.setMenu(menu)
         self.refine.clicked.connect(lambda: self.start(True))
         row.addWidget(self.generate)

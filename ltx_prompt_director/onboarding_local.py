@@ -1,10 +1,11 @@
 """Wizard-only local setup cards; Settings retains its compact controls."""
+from .director_controls import ActionButton
 from pathlib import Path
 import sys
 from PySide6.QtCore import Signal, QTimer
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QStyle, QFrame
 from .local_widgets import LocalModelsPanel, progress_text
-from .local_generation import scan_models, recommended_variant, recommended_writer, data_root, run_request, validate_profile
+from .local_generation import scan_models, recommended_variant, recommended_writer, data_root, run_request
 from .onboarding_design import card, label, primary, stepper
 
 
@@ -19,7 +20,7 @@ def discover_local_models(profile, cancel):
         identity = str(root.absolute())
         if identity in seen or not root.is_dir(): continue
         seen.add(identity); result = scan_models(root); gpu = result['gpu']
-        for key, paths in result['files'].items(): found[key].extend(p for p in paths if p not in found[key])
+        for key, paths in result['files'].items(): found.setdefault(key, []).extend(p for p in paths if p not in found[key])
     return {'files':found,'gpu':gpu}
 
 
@@ -62,7 +63,7 @@ class WizardLocalModelsPanel(LocalModelsPanel):
         self.auto_card, content = card('Option A: Automatic Configuration <span style="color:#2e9eb4">(Recommended)</span>',
             'Let us find your files and configure your local engines in one click.', True)
         content.setContentsMargins(16,12,16,12)
-        self.auto = primary(QPushButton('✦  Automatically configure all local engines'))
+        self.auto = primary(ActionButton('✦  Automatically configure all local engines'))
         self.auto.setProperty('primary',False); self.auto.setStyleSheet('background:#343b46;border:1px solid #259cb3;padding:9px;font-size:22px')
         self.auto.setFixedHeight(46)
         self.auto.clicked.connect(self.automatic_setup); content.addWidget(self.auto)
@@ -84,7 +85,7 @@ class WizardLocalModelsPanel(LocalModelsPanel):
             for column, widget in enumerate(widgets):grid.addWidget(widget,row,column)
         engine.addLayout(grid); layout.addWidget(self.engine_card)
         optional, options = card('4. Optional Config')
-        self.optional_toggle = QPushButton('▸  Optional Hugging Face token and diagnostics')
+        self.optional_toggle = ActionButton('▸  Optional Hugging Face token and diagnostics')
         self.optional_toggle.setCheckable(True); options.addWidget(self.optional_toggle)
         self.optional_content = QWidget(); box = QVBoxLayout(self.optional_content); box.setContentsMargins(0,0,0,0)
         box.addWidget(self.hf_token); box.addWidget(self.log); box.addWidget(self.links)
@@ -96,15 +97,16 @@ class WizardLocalModelsPanel(LocalModelsPanel):
         self.status_timer.timeout.connect(self.readinessChanged)
         for field in self.fields.values():field.textChanged.connect(self.invalidate_status)
         self.device.currentIndexChanged.connect(self.invalidate_status)
+        self.variant.currentIndexChanged.connect(self.invalidate_status)
         self.section_changed(0)
 
     def section_changed(self, index):
         self.auto_card.setVisible(index == 0); self.or_label.setVisible(index == 0)
-        self.manual_card.layout().itemAt(0).widget().setText('Option B: Manual Setup' if index == 0 else ('Video · H3','Images · Flux','Writing · local')[index - 1])
+        self.manual_card.layout().itemAt(0).widget().setText('Option B: Manual Setup' if index == 0 else ('Video · H3','Images · Flux','Images · Pony','Writing · local','Image upscaler','Images · H3')[index - 1])
         self.tabs.setFixedHeight(self.tabs.widget(index).layout().sizeHint().height()+2)
-        if index: self.task.setCurrentIndex(self.task.findData(('','video','image','text')[index]))
+        if index: self.task.setCurrentIndex(self.task.findData(('','video','image','pony','text','upscale','h3_image')[index]))
 
-    def engine_identity(self):return self.fields['python'].text().strip(), self.device.currentData()
+    def engine_identity(self):return self.path_value('python'), self.device.currentData()
 
     def invalidate_status(self):
         if self.verified_engine != self.engine_identity(): self.engine_status.setText('Local Engine Status: Not checked')
@@ -113,11 +115,8 @@ class WizardLocalModelsPanel(LocalModelsPanel):
     def readiness(self):
         profile = self.value()
         engine = ('busy','Preparing the local runtime') if self.busy or self.auto_running else ('ready','Runtime imports, dependencies and execution verified') if self.verified_engine == self.engine_identity() else ('pending','Check the engine to verify imports, dependencies and execution')
-        states = [engine]
-        for kind in ('video','image','text'):
-            try:validate_profile(profile,kind); states.append(('ready','Files configured; runtime verification is shown under Engine'))
-            except ValueError as error:states.append(('pending',str(error)))
-        return states
+        from .settings_design import model_file_states
+        return [engine, *model_file_states(profile)]
 
     def automatic_setup(self):
         if self.busy or self.auto_running:return
@@ -129,7 +128,7 @@ class WizardLocalModelsPanel(LocalModelsPanel):
         def found(result):
             if self.disposed or serial != self.serial:return
             if self.cancel.is_set():self.end_automatic('Automatic setup cancelled.'); return
-            variant = self.variant.currentData() if self.fields['image_model'].text().strip() else recommended_variant(result['gpu']['total_gb'])
+            variant = self.variant.currentData() if self.variant.currentData()=='pony' or self.fields['image_model'].text().strip() else recommended_variant(result['gpu']['total_gb'])
             self.variant.setCurrentIndex(self.variant.findData(variant))
             self.profile['vram_gb'] = result['gpu']['total_gb']
             if not self.fields['llm_model'].text().strip():self.writer_repo.setCurrentText(recommended_writer(result['gpu']['total_gb']))
@@ -140,10 +139,10 @@ class WizardLocalModelsPanel(LocalModelsPanel):
                 elif key == 'video_model':paths = [p for p in paths if self.video_variant.currentData() in Path(p).name.lower()]
                 elif key == 'video_encoder':paths = sorted(paths,key=lambda p:'nvfp4' not in Path(p).name.lower())
                 if paths:self.fields[key].setText(paths[0])
-            self.auto_queue = [('probe' if Path(self.fields['python'].text()).expanduser().is_file() else 'install', None)]
+            self.auto_queue = [('probe' if Path(self.path_value('python')).expanduser().is_file() else 'install', None)]
             tasks = set(self.requested_tasks())
             tasks.update(task for task in ('video','image') if self.fields[task+'_model'].text().strip())
-            self.auto_queue += [('assets',task) for task in ('video','image') if task in tasks]
+            self.auto_queue += [('assets',task) for task in ('video','image','pony','h3_image') if task in tasks]
             self.continue_automatic()
         self.owner.start_disk_job(discover_local_models,(self.value(),self.cancel),found,
             lambda message:self.end_automatic(str(message)) if not self.disposed and serial==self.serial else None)
@@ -162,9 +161,12 @@ class WizardLocalModelsPanel(LocalModelsPanel):
         self.stop.hide()
         self.status.setText(message); self.readinessChanged.emit()
 
-    def setup(self, kind):
+    def setup(self, kind, task=None):
         if self.busy or self.disposed:return
         profile = self.value(); identity = self.engine_identity()
+        task=task or self.task.currentData()
+        if task=='pony':profile['image_variant']='pony'
+        elif task=='image':profile['image_variant']=self.variant.currentData()
         fields_before = {key:field.text() for key,field in self.fields.items()}
         if kind == 'install':profile['python'] = sys.executable
         self.busy = True; self.stop.show(); self.cancel.clear(); self.serial += 1; serial = self.serial
@@ -198,7 +200,7 @@ class WizardLocalModelsPanel(LocalModelsPanel):
                 if kind=='probe' and not self.cancel.is_set():
                     self.auto_queue.insert(0,('install',None)); QTimer.singleShot(0,self.continue_automatic)
                 else:self.end_automatic(str(message))
-        request={'kind':kind,'profile':profile,'task':self.task.currentData(),
+        request={'kind':kind,'profile':profile,'task':task,
                  'video_variant':self.video_variant.currentData(),'hf_token':self.hf_token.text().strip()}
         self.owner.start_disk_job(run_request,(request,None,self.cancel),ready,failed,progress=event)
 

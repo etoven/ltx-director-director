@@ -1,4 +1,5 @@
 """Transactional audio-strip editor with source overview and channel room placement."""
+from .director_controls import ActionButton, DirectorComboBox
 import copy
 import math
 import threading
@@ -200,7 +201,7 @@ class AudioStripProperties(QDialog):
             QCheckBox::indicator{width:24px;height:13px;border:1px solid #516574;border-radius:7px;background:#26313b;}
             QCheckBox::indicator:checked{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #3c7d9a,stop:.55 #3c7d9a,stop:.56 #9ac8dc,stop:1 #9ac8dc);}
         """)
-        root=QVBoxLayout(self);scroll=QScrollArea();scroll.setWidgetResizable(True);root.addWidget(scroll)
+        root=QVBoxLayout(self);root.setContentsMargins(24,24,24,24);scroll=QScrollArea();scroll.setWidgetResizable(True);root.addWidget(scroll)
         body=QWidget();scroll.setWidget(body);layout=QVBoxLayout(body)
         overview=QGroupBox();top=QHBoxLayout(overview);top.setContentsMargins(8,6,8,6);self.info=QLabel(self.source_label('Reading source format…'));self.info.setWordWrap(True);self.info.setMinimumWidth(200);self.info.setMaximumWidth(230)
         top.addWidget(self.info);self.waveform=StripWaveform(self);top.addWidget(self.waveform,1);layout.addWidget(overview)
@@ -210,7 +211,7 @@ class AudioStripProperties(QDialog):
         for col,(label,control) in enumerate(zip(('Start','End','Source In'),(self.start,self.end,self.source_in))):
             control.setRange(0,86400);control.setDecimals(6);control.setSingleStep(1/FPS);control.setSuffix(' s');control.setKeyboardTracking(False)
             control.setAccessibleName(label);grid.addWidget(QLabel(label),0,col);grid.addWidget(control,1,col);control.valueChanged.connect(self.timing_changed)
-        self.track=QSpinBox();self.track.setRange(1,999);self.track.setAccessibleName('Track');grid.addWidget(QLabel('Track'),0,3);grid.addWidget(self.track,1,3);self.track.valueChanged.connect(self.timing_changed)
+        self.track=QSpinBox();self.track.setRange(1,panel.lane_count+1);self.track.setAccessibleName('Track');grid.addWidget(QLabel('Track'),0,3);grid.addWidget(self.track,1,3);self.track.valueChanged.connect(self.timing_changed)
         self.mute=AudioToggle('Mute');grid.addWidget(self.mute,2,3);self.mute.toggled.connect(self.mix_changed)
         self.duration=QLabel();grid.addWidget(self.duration,2,0,1,3)
         gainbox=QGroupBox('Gain && Level');gainlayout=QVBoxLayout(gainbox);left.addWidget(gainbox)
@@ -224,11 +225,11 @@ class AudioStripProperties(QDialog):
         for label,tooltip,op in [('Normalize','Normalize selected waveform peaks to −1 dBFS',self.normalize),
                 ('Boost','Increase strip gain by 3 dB',lambda:self.gain.setValue(self.gain.value()+3)),
                 ('Trim','Reduce strip gain by 3 dB',lambda:self.gain.setValue(self.gain.value()-3))]:
-            button=QPushButton(label);button.setToolTip(tooltip);button.clicked.connect(op);actions.addWidget(button)
+            button=ActionButton(label);button.setToolTip(tooltip);button.clicked.connect(op);actions.addWidget(button)
         self.dim=AudioToggle('Dim');self.dim.setToolTip('Attenuate this strip by 20 dB');self.dim.toggled.connect(self.mix_changed);actions.addWidget(self.dim)
         left.addStretch()
         spatial=QGroupBox('Spatial Audio Location');sp=QVBoxLayout(spatial);columns.addWidget(spatial,1)
-        self.routing=QComboBox();self.routing.addItem('Preserve source channels','source');self.routing.addItem('Position in room','position')
+        self.routing=DirectorComboBox();self.routing.addItem('Preserve source channels','source');self.routing.addItem('Position in room','position')
         for key,name in SPEAKERS.items():self.routing.addItem(name,key)
         sp.addWidget(self.routing);self.routing.currentIndexChanged.connect(self.mix_changed)
         spatial_row=QHBoxLayout();sp.addLayout(spatial_row,1)
@@ -241,9 +242,9 @@ class AudioStripProperties(QDialog):
         self.spread=self.slider_row(axes,'Size / Divergence',0,100,' %',stacked=True);axes.addStretch()
         note=QLabel('7.1.4 PCM room panner · stereo preview');note.setWordWrap(True);sp.addWidget(note)
         self.message=QLabel();root.addWidget(self.message)
-        footer=QHBoxLayout();root.addLayout(footer);self.preview=QPushButton('▶ Preview Audio');self.preview.clicked.connect(self.preview_audio);self.preview.setToolTip('Preview up to 10 seconds from the waveform cursor with the current mix settings');footer.addWidget(self.preview);footer.addStretch()
-        save=QPushButton('Save');save.setDefault(True);save.clicked.connect(self.accept);footer.addWidget(save)
-        reset=QPushButton('Reset to Default');reset.clicked.connect(self.reset);footer.addWidget(reset)
+        footer=QHBoxLayout();root.addLayout(footer);self.preview=ActionButton('▶ Preview Audio');self.preview.clicked.connect(self.preview_audio);self.preview.setToolTip('Preview up to 10 seconds from the waveform cursor with the current mix settings');footer.addWidget(self.preview);footer.addStretch()
+        save=ActionButton('Save', role='primary');save.setDefault(True);save.clicked.connect(self.accept);footer.addWidget(save)
+        reset=ActionButton('Reset to Default');reset.clicked.connect(self.reset);footer.addWidget(reset)
         from .audio_preview import LiveAudioPreview
         self.live=LiveAudioPreview(self);self.live.positionChanged.connect(self.meter_position)
         self.live.stopped.connect(lambda:self.preview.setText('▶ Preview Audio'))
@@ -282,7 +283,7 @@ class AudioStripProperties(QDialog):
 
     def sync_controls(self):
         self.loading=True;c=self.draft
-        for control,value in ((self.start,c.start_frame/FPS),(self.end,c.end_frame/FPS),(self.source_in,c.trim_start/FPS),(self.track,c.lane+1),(self.gain,c.gain_db),(self.pan,c.pan*100),(self.room_pan,c.pan*100),(self.depth,c.depth*100),(self.elevation,c.height*100),(self.spread,c.spread*100)):
+        for control,value in ((self.start,c.start_frame/FPS),(self.end,c.end_frame/FPS),(self.source_in,c.trim_start/FPS),(self.track,self.panel.canvas.row_for(c)+1),(self.gain,c.gain_db),(self.pan,c.pan*100),(self.room_pan,c.pan*100),(self.depth,c.depth*100),(self.elevation,c.height*100),(self.spread,c.spread*100)):
             control.setValue(value)
         self.mute.setChecked(c.muted);self.dim.setChecked(c.dimmed);self.routing.setCurrentIndex(max(0,self.routing.findData(c.routing)))
         self.duration.setText(f'Duration {c.duration_frames/FPS:.3f} s · {c.duration_frames} frames')
@@ -296,7 +297,7 @@ class AudioStripProperties(QDialog):
         start=round(self.start.value()*FPS);end=round(self.end.value()*FPS);source=round(self.source_in.value()*FPS)
         if self.sender() is self.start:c.start_frame=start
         elif self.sender() is self.end:c.duration_frames=max(1,end-c.start_frame)
-        c.trim_start=max(0,min(c.source_frames-1,source));c.duration_frames=min(c.duration_frames,c.source_frames-c.trim_start);c.lane=self.track.value()-1
+        c.trim_start=max(0,min(c.source_frames-1,source));c.duration_frames=min(c.duration_frames,c.source_frames-c.trim_start);c.lane=self.panel.canvas.lane_key(self.track.value()-1)
         self.waveform.cursor_frame=max(c.trim_start,min(self.waveform.cursor_frame,c.trim_start+c.duration_frames-1));self.sync_controls();self.preview_timing_changed()
 
     def mix_changed(self,*_):

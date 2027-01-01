@@ -6,10 +6,10 @@ from .local_vae_stages import preview_decode
 
 class FluxImagePreview:
     """Project Klein clean latents to RGB; VAE previews require explicit opt-in."""
-    def __init__(self, pipe, root, width, height, total, every, emit, decode_vae=False):
-        self.pipe, self.root = pipe, Path(root)
+    def __init__(self, pipe, drafts, width, height, total, every, decode_vae=False):
+        self.pipe, self.drafts = pipe, drafts
         self.width, self.height, self.total = width, height, total
-        self.every, self.emit = max(1, every), emit
+        self.every = max(1, every)
         self.decode_vae = decode_vae is True
         self.clean = None
         self.done = None
@@ -34,10 +34,9 @@ class FluxImagePreview:
         clean, self.clean = self.clean, None
         if clean is None or done != self.done: return
         if not self.decode_vae:
-            path=self.root / f'latent-preview-{done}.png'
-            write_flux_latent_image(clean,self.pipe.vae_scale_factor,self.width,self.height,path)
-            self.emit('preview',path=str(path),media='image',draft=True,preview_mode='latent',vae_decoded=False,
-                      latent_source='predicted_clean',step=done,sampling_steps=self.total)
+            image = flux_latent_image(clean, self.pipe.vae_scale_factor, self.width, self.height)
+            self.drafts.submit(image, 'latent-preview', preview_mode='latent', vae_decoded=False,
+                               latent_source='predicted_clean', step=done, sampling_steps=self.total)
             return
         from diffusers.utils.torch_utils import get_module_execution_device
         pipe = self.pipe
@@ -51,10 +50,8 @@ class FluxImagePreview:
         with preview_decode():
             decoded = pipe.vae.decode(latents, return_dict=False)[0]
         image = pipe.image_processor.postprocess(decoded, output_type='pil')[0]
-        path = self.root / f'preview-{done}.png'
-        image.save(path)
-        self.emit('preview', path=str(path), media='image', draft=True,
-                  latent_source='predicted_clean', preview_mode='denoised', vae_decoded=True, step=done, sampling_steps=self.total)
+        self.drafts.submit(image, 'preview', latent_source='predicted_clean', preview_mode='denoised',
+                           vae_decoded=True, step=done, sampling_steps=self.total)
 
 
 # Flux2's fixed RGB projection and patch layout, as published by ComfyUI:
@@ -71,7 +68,7 @@ FLUX2_RGB=(
     (-.0332,-.0457,-.0468),(-.0085,.0389,.0609),(-.0076,.0003,-.0043),(-.0111,-.0460,-.0614))
 
 
-def write_flux_latent_image(clean,vae_scale,width,height,path):
+def flux_latent_image(clean,vae_scale,width,height):
     import torch
     from PIL import Image
     ph=height//(vae_scale*2);pw=width//(vae_scale*2)
@@ -80,7 +77,7 @@ def write_flux_latent_image(clean,vae_scale,width,height,path):
     rgb=torch.einsum('chw,cr->hwr',channels,torch.tensor(FLUX2_RGB))
     rgb=torch.nan_to_num(rgb+torch.tensor((-.0329,-.0718,-.0851)))
     pixels=((rgb.clamp(-1,1)+1)*127.5).to(torch.uint8).contiguous().numpy()
-    Image.fromarray(pixels).resize((width,height),Image.Resampling.BILINEAR).save(path)
+    return Image.fromarray(pixels)
 
 
 # Fixed H3 latent-to-RGB projection coefficients. This is an approximate color
@@ -96,15 +93,20 @@ H3_RGB = (
     (-.014015,-.017438,-.019134),(-.033787,-.009984,-.019725),(.004224,.017284,.027196))
 
 
-def write_latent_frames(latents, path):
-    """Publish RGB temporal samples directly, without a codec or VAE."""
+def latent_rgb(latents):
+    """Project H3 samples to approximate RGB without decoding or modifying them."""
     import torch
     samples = latents.detach()[0].to(device='cpu', dtype=torch.float32)
     if samples.shape[0] != len(H3_RGB):
         raise ValueError('Expected 24 H3 latent channels.')
     rgb = torch.einsum('cthw,cr->thwr', samples, torch.tensor(H3_RGB))
     rgb = torch.nan_to_num(rgb + torch.tensor((.057426, -.022078, -.071449)))
-    rgb = ((rgb.clamp(-1, 1) + 1) * 127.5).to(torch.uint8).contiguous().numpy()
+    return ((rgb.clamp(-1, 1) + 1) * 127.5).to(torch.uint8).contiguous().numpy()
+
+
+def write_latent_frames(latents, path):
+    """Publish RGB temporal samples directly, without a codec or VAE."""
+    rgb = latent_rgb(latents)
     target = Path(path)
     partial = target.with_suffix('.partial')
     try:
@@ -113,7 +115,7 @@ def write_latent_frames(latents, path):
     finally:
         partial.unlink(missing_ok=True)
     return dict(latent_frames=rgb.shape[0], width=rgb.shape[2], height=rgb.shape[1],
-                frames=max(1, ((samples.shape[1] - 2) // 5) * 17 + 5), fps=24)
+                frames=max(1, ((rgb.shape[0] - 2) // 5) * 17 + 5), fps=24)
 
 
 def denoised_preview_due(profile, done, total):
@@ -128,6 +130,34 @@ class H3VideoPreview:
         self.width, self.height, self.total = width, height, total
         self.dtype, self.emit, self.clean = dtype, emit, None
         self.fast = None
+        self.tiny = None
+        self.use_tiny = profile.get('video_preview_tiny') is True
+        self.tiny_requested = self.use_tiny
+        self.preview_control = self.root / ('tiny-preview-' + profile.get('video_preview_run', ''))
+        self.root = self.root / 'Previews'
+        self.root.mkdir(exist_ok=True)
+
+    def sync_preview(self):
+        try:
+            requested = self.preview_control.read_bytes() == b'1'
+        except OSError:
+            return
+        if requested != self.tiny_requested:
+            self.use_tiny = self.tiny_requested = requested
+            if not requested:
+                self.tiny = None
+
+    def tiny_video(self, estimate, done):
+        import torch
+        from .local_tiny_preview import load, frames
+        from diffsynth.utils.data import save_video
+        path = self.root / f'tiny-{done}.mp4'
+        with torch.inference_mode():
+            if self.tiny is None:
+                self.tiny = load(self.profile, estimate.device)
+            save_video(frames(self.tiny, estimate), str(path), fps=24, quality=5)
+        self.emit('preview', path=str(path), media='video', draft=True, preview_mode='tiny',
+                  step=done, sampling_steps=self.total)
 
     def noisy(self, latents, done):
         if self.profile.get('video_preview_mode', 'noisy') != 'noisy': return
@@ -140,9 +170,10 @@ class H3VideoPreview:
     def capture_clean(self, scheduler, latents, index, noise_pred, input_latents=None, inpaint_mask=None):
         self.clean = None
         self.fast = None
+        self.sync_preview()
         done = index + 1
         fast = self.profile.get('video_preview_mode', 'noisy') == 'noisy'
-        if not fast and not denoised_preview_due(self.profile, done, self.total): return
+        if not self.use_tiny and not fast and not denoised_preview_due(self.profile, done, self.total): return
         # Flow velocity already exists from this sampling pass. Estimate x0 for
         # the full clip; never run an extra denoiser forward pass.
         selection = (slice(None), slice(None), slice(None))
@@ -152,10 +183,27 @@ class H3VideoPreview:
         if inpaint_mask is not None:
             mask = inpaint_mask[selection].to(estimate)
             estimate = estimate * mask + input_latents[selection].to(estimate) * (1 - mask)
-        if fast:self.fast = estimate.to('cpu')
+        if self.use_tiny:
+            self.clean = estimate
+        elif fast:self.fast = estimate.to('cpu')
         else:self.clean = estimate
 
     def finish_step(self, latents, done):
+        if self.use_tiny and self.clean is not None:
+            try:
+                self.tiny_video(self.clean, done)
+                self.clean = None
+                if done >= self.total:
+                    self.tiny = None
+                return
+            except Exception as error:
+                self.tiny = None
+                self.use_tiny = False
+                self.emit('log', message=f'TinyVAE unavailable ({error}). Resuming configured previews.')
+                if self.profile.get('video_preview_mode', 'noisy') == 'noisy':
+                    self.fast, self.clean = self.clean.to('cpu'), None
+                elif not denoised_preview_due(self.profile, done, self.total):
+                    self.clean = None
         if self.fast is not None:
             self.noisy(self.fast, done)
             self.fast = None

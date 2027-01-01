@@ -188,6 +188,8 @@ def reassess_timeline_context(bundle,provider,model,key,timeout):
                 ref[field]=record['prompt']
             state['subject_sources'][record['id']]=record['prompt']
         state['reference_inventory']=reference_roster(records)
+        state.pop('draft_reference_rows', None)
+        state.pop('suggested_definitions', None)
         state['references_need_reassessment']=False;state['reference_changes']=[]
         state['last_render']=render(layout_for(target['context']['workspaceDefinition']),state['global'],
             [{**s.to_dict(),'prompt':state['prompts'][s.id]} for s in target['segments']],records,state['fields'])

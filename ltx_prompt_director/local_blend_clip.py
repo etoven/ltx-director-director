@@ -25,7 +25,8 @@ def prepare_blend_clips(conditioning, directory, cancel=None):
             width, height = stream.width, stream.height
             audio_path = ref.get('audio_path') or (ref['path'] if source.streams.audio else None)
         frames = read_reference_video(ref['path'], start=window['start'], duration=window['duration'],
-                                      width=width, height=height, frame_locked=True, fill_tail=False)
+                                      width=width, height=height, frame_locked=True, fill_tail=False,
+                                      blend_frames=window['blend_frames'])
         if not frames:
             continue
         duration = len(frames) / FPS
@@ -39,7 +40,8 @@ def prepare_blend_clips(conditioning, directory, cancel=None):
                 video = movie.add_stream('ffv1', rate=FPS)
                 video.width, video.height, video.pix_fmt = width, height, 'bgr0'
                 if audio_path:
-                    wave, rate = read_reference_audio(audio_path, start=window['start'], duration=duration)
+                    wave, rate = read_reference_audio(audio_path, start=window['start'], duration=duration,
+                                                      blend_frames=len(frames))
                     sound = movie.add_stream('pcm_f32le', rate=rate)
                     sound.layout = 'stereo'
                 for i, image in enumerate(frames):
@@ -55,7 +57,7 @@ def prepare_blend_clips(conditioning, directory, cancel=None):
                     movie.mux(sound.encode(samples))
                     movie.mux(sound.encode(None))
             path.replace(target)
-        packed = dict(window, path=str(target), start=0, duration=duration, blend_frames=len(frames),
+        packed = dict(window, path=str(target), source_frame=round(window['start'] * FPS), start=0, duration=duration, blend_frames=len(frames),
                       blend_clip=True, embedded_audio=bool(audio_path))
         packed.pop('audio_path', None)
         prepared.append(packed)

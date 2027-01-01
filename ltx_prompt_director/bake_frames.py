@@ -21,6 +21,7 @@ class PictureSource:
     offset: int = 0
     width: int = 0
     height: int = 0
+    video_crop: tuple | None = None
 
 
 def picture_sources(clips, joins, groups, authoring, previews):
@@ -36,8 +37,9 @@ def picture_sources(clips, joins, groups, authoring, previews):
             start -= joins[index - 1]
         end = start + length
         if not clip.get('bake_gap'):
-            sources.append(PictureSource(start, end - 1, 'video', clip['path'], clip['trim_start']))
+            sources.append(PictureSource(start, end - 1, 'video', clip['path'], clip['trim_start'], video_crop=clip.get('video_crop')))
         else:
+            crop = clip.get('video_crop')
             segments = rows.get(group, [])
             duration = sum(s.duration for s in segments)
             elapsed = 0.
@@ -52,17 +54,17 @@ def picture_sources(clips, joins, groups, authoring, previews):
                 except (OSError, KeyError, BadZipFile):
                     path = Path()
                 if segment.kind == 'video' and path.is_file():
-                    sources.append(PictureSource(first, last, 'video', str(path), segment.trim_start or 0))
+                    sources.append(PictureSource(first, last, 'video', str(path), segment.trim_start or 0, video_crop=crop))
                     continue
                 if not path.is_file():
                     path = Path(segment.preview_path or '')
                 if path.is_file():
                     frame = last if segment.role == 'end' else first
-                    sources.append(PictureSource(frame, frame, 'image', str(path)))
+                    sources.append(PictureSource(frame, frame, 'image', str(path), video_crop=crop))
             event = previews.get(group, {})
             if event.get('path') and Path(event['path']).is_file():
                 if event.get('media') == 'image':
-                    sources.append(PictureSource(start, start, 'image', event['path']))
+                    sources.append(PictureSource(start, start, 'image', event['path'], video_crop=crop))
                 elif event.get('media') == 'latent_frames':
                     fps = int(event.get('fps') or FPS)
                     for i in range(int(event.get('latent_frames') or 0)):
@@ -71,7 +73,7 @@ def picture_sources(clips, joins, groups, authoring, previews):
                         if frame >= end:
                             break
                         sources.append(PictureSource(frame, frame, 'latent', event['path'],
-                                                     i, int(event['width']), int(event['height'])))
+                                                     i, int(event['width']), int(event['height']), video_crop=crop))
         clip['timeline_start'] = start
         start = end
     return sources
@@ -86,6 +88,9 @@ def still_pixels(source, width, height):
     else:
         with Image.open(source.path) as original:
             image = ImageOps.exif_transpose(original).convert('RGB')
+    if source.video_crop:
+        from .local_sequence_crop import box_for
+        image = image.crop(box_for(source.video_crop,*image.size))
     return np.asarray(ImageOps.pad(image, (width, height), method=Image.Resampling.LANCZOS))
 
 
@@ -107,7 +112,7 @@ def gap_frames(clip, width, height, cancel):
                             if movie is None or source != previous or index != previous_index + 1:
                                 if movie is not None:
                                     movie.close()
-                                movie = _frames(dict(path=source.path, trim_start=index,
+                                movie = _frames(dict(path=source.path, trim_start=index, video_crop=source.video_crop,
                                                      frames=source.end-source.start+1), width, height, cancel, seek=True)
                             pixels = next(movie)
                         else:

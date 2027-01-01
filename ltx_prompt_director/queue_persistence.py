@@ -14,7 +14,7 @@ from .render_queue import RenderJob
 _SECRET={'api_key','hf_token','access_token','refresh_token','authorization','token','key','session_keys'}
 _FIELDS=('id','title','project_id','source','model','kind','details','workspace_key','generation_number',
          'render_group','queue_run_id','group_id','group_title','status_tag','dependencies','output_path','intermediate','state','percent',
-         'message','error','mode','eta_seconds','elapsed_seconds','reused','force_render','return_to_pending','portable','remote_target')
+         'message','error','mode','eta_seconds','elapsed_seconds','reused','force_render','return_to_pending','conditioning_tracks','portable','remote_target')
 
 
 def clean(value):
@@ -30,7 +30,7 @@ def video_spec(request,segments,references,*,continuation=None,previous_job='',w
         row=segment.to_dict()
         if getattr(segment,'_archive_source',None):row['_archive_source']=list(segment._archive_source)
         records.append(row)
-    return dict(type='video',request=clean(copy.deepcopy(request)),segments=records,references=clean(copy.deepcopy(references)),
+    return dict(type='video',tiny_preview=bool(request['profile'].get('video_preview_tiny')),request=clean(copy.deepcopy(request)),segments=records,references=clean(copy.deepcopy(references)),
                 continuation=continuation,previous_job=previous_job,workspace_type=workspace_type,attachment_revision=attachment_revision,outgoing=copy.deepcopy(outgoing))
 
 
@@ -70,12 +70,12 @@ class QueueStore(QObject):
     remote_checked=Signal(object)
     def __init__(self,owner,path):
         super().__init__(owner);self.owner=owner;self.queue=owner.render_queue;self.path=Path(path)
-        from .remote_jobs import receipt_directory,load_queue_with_receipts
+        from .remote_jobs import has_receipts,load_queue_with_receipts
         self.remote_pending={};self.remote_probing=set();self.unrestored_rows=[]
         self.remote_timer=QTimer(self);self.remote_timer.setInterval(1500);self.remote_timer.timeout.connect(self.check_remote)
         self.remote_checked.connect(self.remote_check_done)
         owner.network_render.peer_found.connect(self.peer_ready)
-        self.frozen=False;self.restoring=self.path.is_file() or any(receipt_directory().glob('*.json'));self.writing=False;self.dirty=False;self.final_snapshot=None
+        self.frozen=False;self.restoring=self.path.is_file() or has_receipts();self.writing=False;self.dirty=False;self.final_snapshot=None
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(500);self.timer.timeout.connect(self.flush)
         self.queue.changed.connect(self.changed)
         if self.restoring:
@@ -275,6 +275,8 @@ class QueueStore(QObject):
         # Resolve credentials from current settings, never from the queue file.
         from .local_generation import load_profile
         profile=load_profile(owner.settings)
+        if spec.get('type')=='image_edit':
+            profile.update(spec.get('image_selection') or {})
         tool=None
         if spec['type']=='artwork':
             from .artwork_tools import ArtworkTool
@@ -291,17 +293,15 @@ class QueueStore(QObject):
                 job.remote_target=copy.deepcopy(peers[0])
             if str(owner.current_project_id or '')==job.project_id:
                 if job.kind=='Video':
-                    owner.project_preview_panel._generation_autoplay=True
-                    owner.local_video_log.clear();owner.project_preview_dock.show()
-                    if not owner._preview_is_pinned():
-                        owner.timeline_preview.cancel();owner.grouped_sequence.timeline_active=False
+                    owner.render_preview_panel._generation_autoplay=True
+                    owner.local_video_log.clear();owner.render_queue_dock.show()
                 elif job.kind=='Image':
                     from .image_upscale_ui import image_started
                     image_started(owner,job.project_id)
         def progress(event):
             if job.kind == 'Video' and event.get('kind') == 'preview':
                 job.preview_event = dict(event)
-            if job.kind=='Video' and str(owner.current_project_id or '')==job.project_id and owner.accepts_video_preview(job):
+            if job.kind=='Video' and owner.accepts_video_preview(job) and (str(owner.current_project_id or '')==job.project_id or getattr(owner, '_queue_video_job', None) is job):
                 owner.local_video_log.receive_event(event)
                 if event.get('kind')=='preview':owner.show_video_render_preview(event)
                 elif event.get('kind')=='progress':owner.local_video_pill.update_event(event)
@@ -318,8 +318,8 @@ class QueueStore(QObject):
                     return
                 owner.attach_group_video(result['path'], group, workspace, revision,
                                          imported_shots=result.get('_project_shots'))
-                if current_project and not owner._preview_is_pinned():
-                    owner.project_preview_panel.set_project(job.title,result['path'],preserve_frame=True)
+                if current_project and owner.accepts_video_preview(job):
+                    owner.render_preview_panel.set_project(job.title,result['path'],preserve_frame=True)
             elif spec['type'] in ('upscale','image_edit') and result:
                 from .image_upscale_ui import image_ready
                 image_ready(owner,spec,result,job.project_id)
@@ -382,15 +382,18 @@ class QueueStore(QObject):
                 from .local_generation import queued_video_profile
                 request = copy.deepcopy(spec['request'])
                 request['profile'] = queued_video_profile(profile, request.get('profile', {}))
+                from .local_generation import apply_ref2va_segment_duration
+                apply_ref2va_segment_duration(request, segments)
                 conditioning=video_references(segments,[],request['duration'])
                 continuation=spec.get('continuation')
                 if continuation and (not segments or accepts_incoming_tail(segments)):
                     path=continuation.get('path','');previous=spec.get('previous_job')
                     parent=mapping.get(previous) or next((item for item in self.queue.jobs if item.id==previous),None)
                     if parent is not None:path=parent.output_path
-                    append_incoming(conditioning, path, continuation['duration'], continuation['overlap'],
+                    length = continuation['duration']
+                    append_incoming(conditioning, path, length, continuation['overlap'],
                                     request['profile'].get('video_variant'), continuation.get('trim_start', 0),
-                                    continuation.get('side', 'source'))
+                                    continuation.get('side', 'source'), continuation.get('video_crop'))
                 append_outgoing(conditioning,spec.get('outgoing'),request['duration'],request['profile'].get('video_variant'))
                 request.update(conditioning=conditioning,references=copy.deepcopy(spec.get('references',[])))
                 return run_request(request,cancel=cancel)

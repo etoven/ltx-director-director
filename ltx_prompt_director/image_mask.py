@@ -66,11 +66,11 @@ class MaskCropPreview(CropPreview):
     def mouseReleaseEvent(self,event):self.previous=None;super().mouseReleaseEvent(event)
 
 
-def save_mask(image):
-    from .local_generation import data_root
+def save_mask(image,project_id=None):
+    from .project_paths import assets,library
     from uuid import uuid4
-    root=data_root()/'jobs'/uuid4().hex;root.mkdir(parents=True,exist_ok=True)
-    path=root/'painted-mask.png'
+    root=(assets(library(),project_id) if project_id else library()/'Unassigned'/'Assets')/'Masks';root.mkdir(parents=True,exist_ok=True)
+    path=root/(uuid4().hex+'.png')
     if not image.save(str(path),'PNG'):raise ValueError('The inpaint mask could not be saved.')
     return str(path)
 
@@ -124,6 +124,15 @@ class EditorPreview(MaskCropPreview):
         if self.image.isNull():return
         self.checkpoint();self.ensure_mask();self.native_mask.invertPixels();self.has_paint=True;self.mask_enabled=True
         self.rebuild_overlay();self.mask_revision+=1;self.update();self.maskChanged.emit()
+    def paint_guides(self, p, box):
+        from PySide6.QtGui import QPen
+        p.setPen(QPen(QColor('#a0b8c2'), .7))
+        for fraction in getattr(self, 'grid', (1/3, 2/3)):
+            x = box.x() + box.width()*fraction
+            y = box.y() + box.height()*fraction
+            p.drawLine(QPointF(x, box.top()), QPointF(x, box.bottom()))
+            p.drawLine(QPointF(box.left(), y), QPointF(box.right(), y))
+
     def paintEvent(self,event):
         from PySide6.QtGui import QPainterPath,QPen
         p=QPainter(self);p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform);p.fillRect(self.rect(),QColor('#10151b'));rect=self.image_rect()
@@ -132,14 +141,15 @@ class EditorPreview(MaskCropPreview):
         if self.mask_enabled and self.overlay is not None:p.drawImage(rect,self.overlay)
         c=self.crop;box=QRectF(rect.x()+c.x()*rect.width(),rect.y()+c.y()*rect.height(),c.width()*rect.width(),c.height()*rect.height())
         path=QPainterPath();path.addRect(rect);path.addRect(box);p.fillPath(path,QColor(0,0,0,135))
-        p.setPen(QPen(QColor('#a0b8c2'),.7))
-        for n in (1,2):
-            x=box.x()+box.width()*n/3;y=box.y()+box.height()*n/3;p.drawLine(QPointF(x,box.top()),QPointF(x,box.bottom()));p.drawLine(QPointF(box.left(),y),QPointF(box.right(),y))
+        self.paint_guides(p, box)
         p.setPen(QPen(QColor('#2db9ee'),2));p.drawRect(box)
         for point in (box.topLeft(),box.topRight(),box.bottomLeft(),box.bottomRight(),QPointF(box.center().x(),box.top()),QPointF(box.center().x(),box.bottom()),QPointF(box.left(),box.center().y()),QPointF(box.right(),box.center().y())):
             p.fillRect(QRectF(point.x()-5,point.y()-5,10,10),QColor('#2db9ee'))
         label=f'{round(c.width()*self.source_size[0])} × {round(c.height()*self.source_size[1])}'
-        width=p.fontMetrics().horizontalAdvance(label)+18;badge=QRectF(box.center().x()-width/2,max(4,box.top()-30),width,24)
+        width=p.fontMetrics().horizontalAdvance(label)+18
+        # Keep the top-center resize handle clear when the badge cannot fit above it.
+        badge_y = box.top()-34 if box.top() >= 38 else max(4, box.top()+10)
+        badge=QRectF(box.center().x()-width/2,badge_y,width,24)
         p.setPen(QColor('#46515f'));p.setBrush(QColor('#252e39'));p.drawRoundedRect(badge,5,5);p.setPen(QColor('#e1e8ee'));p.drawText(badge,Qt.AlignmentFlag.AlignCenter,label)
         if self.selection is not None:
             p.setPen(QPen(QColor('#7dc7ff'),1,Qt.PenStyle.DashLine));p.setBrush(QColor(40,160,240,50));p.drawRect(self.selection.normalized())

@@ -156,6 +156,7 @@ def _pack_orphans(portable, payload, scratch):
 
 
 def _write_portable_project(target, record, start=0, end=99):
+    from .revision_assets import ProjectZip
     source = Path(record["projectPath"])
     if not zipfile.is_zipfile(source):
         with tempfile.TemporaryDirectory(prefix=".legacy-project-", dir=target.parent) as folder:
@@ -176,11 +177,12 @@ def _write_portable_project(target, record, start=0, end=99):
         return
     with (
         tempfile.TemporaryDirectory(prefix=".project-assets-", dir=target.parent) as folder,
-        zipfile.ZipFile(source) as original,
+        ProjectZip(source) as original,
         zipfile.ZipFile(target, "w") as portable,
     ):
         scratch = Path(folder)
         payload = _read_manifest(source, original)
+        payload.pop("historyHead", None)
         members = [name for name in dict.fromkeys(original.namelist())
                    if name != MANIFEST and not name.startswith("library-transfer/")]
         files = _project_files(record, record.get("previewVideoPath"))
@@ -274,20 +276,32 @@ def _import_project(source, staging, root, destination_collection, *, source_col
             else:
                 replacement = None
                 incoming = archive.open(member)
-            destination = Path(folder) / (project_id + "_" + uuid4().hex[:8] + "_" +
+            from .revision_store import folder_for
+            owner = folder_for(root,project_id,record["name"])
+            destination = Path(owner.name) / "Assets" / ("Video" if folder == "previews" else "Project Files") / (project_id + "_" + uuid4().hex[:8] + "_" +
                                            safe_media_filename(name, "Attachment", suffix=Path(replacement or member).suffix))
-            (staging / destination.parent).mkdir(exist_ok=True)
+            (staging / destination.parent).mkdir(parents=True, exist_ok=True)
             with incoming, (staging / destination).open("wb") as outgoing:
                 shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
             if replacement is not None and replacement.parent == staging:
                 replacement.unlink()
             return name, str(root / destination)
 
-        if archive and library.get("archivePreviewVideo"):
-            member = library["archivePreviewVideo"]
+        from .project_archive import single_group_attachment
+        group, clip = single_group_attachment(payload)
+        member = library.get('archivePreviewVideo') or clip.get('groupArchive_path')
+        if archive and member:
             name = library.get("previewVideoName") or Path(member).name
             name, path = restore_attachment(member, "previews", name)
             record.update(previewVideoName=name, previewVideoPath=path)
+            if clip.get('groupArchive_path') == member and member in archive.namelist():
+                # The imported library owns this file even after the archive cache is cleared.
+                attached = dict(clip, path=path, preview_path='')
+                if clip.get('groupArchive_preview_path') in archive.namelist():
+                    _, attached['preview_path'] = restore_attachment(
+                        clip['groupArchive_preview_path'], 'previews', 'Group.jpg')
+                revision = payload['renderGroupOptions'][group].get('attachmentRevision', 0)
+                record['groupAttachments'] = {group: dict(clip=attached, revision=revision)}
         record["projectFiles"] = []
         if archive:
             for file in library.get("projectFiles") or []:
@@ -302,7 +316,8 @@ def _import_project(source, staging, root, destination_collection, *, source_col
 
 def _existing_collections(root: Path) -> dict[str, str]:
     collections = {}
-    for path in root.glob("*.meta.json"):
+    from .project_paths import metadata_files
+    for path in metadata_files(root):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
             parts = str(record.get("collection") or "").split(COLLECTION_SEPARATOR)
@@ -388,13 +403,17 @@ def import_library_archive(source: Path, root: Path, collection: str) -> tuple[i
             for file in sorted(staging.rglob("*"), key=lambda path: path.name.endswith(".meta.json")):
                 if file.is_file():
                     destination = root / file.relative_to(staging)
-                    destination.parent.mkdir(exist_ok=True)
+                    destination.parent.mkdir(parents=True,exist_ok=True)
                     os.replace(file, destination)
                     installed.append(destination)
         except OSError:
             for file in installed:
                 file.unlink(missing_ok=True)
             raise
+    from .revision_store import adopt
+    for file in installed:
+        if file.parent==root and file.name.endswith('.meta.json'):
+            adopt(root,json.loads(file.read_text(encoding='utf-8')))
     return len(members), orders
 
 

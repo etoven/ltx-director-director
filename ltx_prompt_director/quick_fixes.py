@@ -1,6 +1,7 @@
 """User-owned refinement presets, shared by the two prompt editors."""
 from __future__ import annotations
 
+from .director_controls import ActionButton, DirectorComboBox, DirectorButtonBox
 import copy
 import json
 
@@ -58,12 +59,13 @@ class QuickFixEditor(QDialog):
         self.setWindowTitle("Quick Fixes")
         self.resize(560, 440)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
         layout.addWidget(QLabel("Choose where each preset appears. It refines only the editor you use."))
         self.presets = QListWidget()
         layout.addWidget(self.presets)
         controls = QHBoxLayout()
-        self.add_button = QPushButton("Add")
-        self.remove_button = QPushButton("Remove")
+        self.add_button = ActionButton("Add")
+        self.remove_button = ActionButton("Remove")
         controls.addWidget(self.add_button)
         controls.addWidget(self.remove_button)
         controls.addStretch()
@@ -73,7 +75,7 @@ class QuickFixEditor(QDialog):
         self.category = QLineEdit()
         self.category.setPlaceholderText("General")
         self.category.setToolTip("Actions in the same category appear together, separated from other categories.")
-        self.target = QComboBox()
+        self.target = DirectorComboBox()
         for value, label in TARGETS.items():
             self.target.addItem(label, value)
         self.prompt = QTextEdit()
@@ -84,7 +86,7 @@ class QuickFixEditor(QDialog):
         form.addRow("Show in", self.target)
         form.addRow("Refine prompt", self.prompt)
         layout.addLayout(form)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons = DirectorButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

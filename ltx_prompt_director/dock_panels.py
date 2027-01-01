@@ -1,4 +1,5 @@
 """Native tabbed panel groups with Adobe-inspired chrome and collapsible icon rails."""
+from .menu_strings import MENU_TEXT, DOCK
 import json
 from PySide6.QtCore import Qt, QObject, QTimer, QSize, QEvent
 from PySide6.QtGui import QColor, QIcon, QPainter
@@ -96,21 +97,21 @@ class DockHeader(QWidget):
 
     def show_menu(self,point):
         menu=QMenu(self)
-        for label,area in [('Dock left',LEFT),('Dock right',RIGHT),('Dock top',Qt.DockWidgetArea.TopDockWidgetArea),('Dock bottom',Qt.DockWidgetArea.BottomDockWidgetArea)]:
+        for label,area in zip(DOCK, (LEFT, RIGHT, Qt.DockWidgetArea.TopDockWidgetArea, Qt.DockWidgetArea.BottomDockWidgetArea)):
             if self.dock.allowedAreas() & area:
                 menu.addAction(label,lambda a=area:self.manager.dock_at(self.dock,a))
         if self.dock.features() & QDockWidget.DockWidgetFeature.DockWidgetFloatable:
-            menu.addAction('Dock panel' if self.dock.isFloating() else 'Float panel',lambda:self.dock.setFloating(not self.dock.isFloating()))
-        group=menu.addMenu('Group with')
+            menu.addAction(MENU_TEXT['dockheader_dock_panel'] if self.dock.isFloating() else MENU_TEXT['dockheader_float_panel'],lambda:self.dock.setFloating(not self.dock.isFloating()))
+        group=menu.addMenu(MENU_TEXT['dockheader_group_with'])
         for name,_,other,_ in self.manager.entries:
             if (other is not self.dock and not other.isFloating() and other.toggleViewAction().isVisible()
                     and self.dock.allowedAreas() & self.manager.owner.dockWidgetArea(other)):
                 group.addAction(name,lambda checked=False,d=other:self.manager.tabify(self.dock,d))
         group.setEnabled(bool(group.actions()))
-        menu.addSeparator();menu.addAction('Collapse to panel icons',lambda:self.manager.collapse_dock(self.dock))
-        if self.dock.features() & QDockWidget.DockWidgetFeature.DockWidgetClosable:menu.addAction('Close panel',lambda:self.manager.close_dock(self.dock))
+        menu.addSeparator();menu.addAction(MENU_TEXT['dockheader_collapse_to_panel_icons'],lambda:self.manager.collapse_dock(self.dock))
+        if self.dock.features() & QDockWidget.DockWidgetFeature.DockWidgetClosable:menu.addAction(MENU_TEXT['dockheader_close_panel'],lambda:self.manager.close_dock(self.dock))
         if self.dock.contextMenuPolicy()==Qt.ContextMenuPolicy.CustomContextMenu:
-            menu.addAction('Panel sizing and options…',lambda:self.dock.customContextMenuRequested.emit(self.dock.mapFromGlobal(self.mapToGlobal(point))))
+            menu.addAction(MENU_TEXT['dockheader_panel_sizing_and_options'],lambda:self.dock.customContextMenuRequested.emit(self.dock.mapFromGlobal(self.mapToGlobal(point))))
         menu.exec(self.mapToGlobal(point))
 
 

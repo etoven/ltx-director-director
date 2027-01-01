@@ -31,6 +31,17 @@ def active_loras(profile, kind, validate=False):
     return rows
 
 
+def active_trigger_words(profile, kind):
+    """Return enabled adapter trigger words in their authored order."""
+    terms=[]
+    for row in active_loras(profile,kind):
+        for part in row['trigger'].split(','):
+            trigger=part.strip()
+            if trigger and trigger.casefold() not in {term.casefold() for term in terms}:
+                terms.append(trigger)
+    return terms
+
+
 def generation_prompt(prompt, profile, kind):
     """Append active triggers once; never edit the project's authored source."""
     triggers = []

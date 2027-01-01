@@ -3,9 +3,11 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+from .group_storage import input_dir
 import shutil
 import tempfile
-from zipfile import ZipFile
+from .revision_assets import ProjectZip as ZipFile
+from .revision_jobs import archive_for
 from contextlib import contextmanager
 
 from .models import Segment
@@ -17,9 +19,8 @@ _PATHS = {'path', 'audio_path', 'media_path', 'preview_path'}
 
 
 def job_directory(job_id):
-    from .local_generation import data_root
-
-    return data_root() / 'jobs' / job_id
+    from .project_paths import job_path
+    return job_path(job_id)
 
 
 def write_json(path, value):
@@ -87,7 +88,11 @@ def _save_keyframes(root):
             size = (request['width'], request['height'])
             fl2va = request['profile']['video_variant'] == 'fl2va'
             with archive.open(row[field]) as source, Image.open(source) as image:
-                frame = _fit_timeline_image(image.convert('RGB'), size, size if fl2va else None)
+                if request['profile']['video_variant'] == 'ref2va':
+                    from PIL import ImageOps
+                    frame = ImageOps.exif_transpose(image).convert('RGB')
+                else:
+                    frame = _fit_timeline_image(image.convert('RGB'), size, size if fl2va else None)
                 frame.save(path, compress_level=1)
             row['keyframe_file'] = path.relative_to(root).as_posix()
     write_json(records_path, records)
@@ -96,21 +101,41 @@ def _save_keyframes(root):
 
 def snapshot(directory, spec, project, segments, source, metadata_path, project_name, pinned=None):
     """Publish the input directory only after the project and all inputs are packed."""
+    from .revision_jobs import submission, group_only, publish_group
+    if isinstance(project, Path):
+        from .project_archive import project_segments, read_project
+        project = read_project(project)
+        segments = project_segments(project, directory.name)
+    spec['project_name'] = project_name
+    managed = bool(metadata_path and metadata_path.name.endswith('.meta.json') and spec.get('source_group') is not None)
+    if managed and source is not None:
+        from .revision_assets import project_root
+        from .project_archive import project_segments, read_project
+        if not project_root(source):
+            project = read_project(archive_for(input_dir(source)))
+            segments = project_segments(project,directory.name)
+    if managed:
+        directory = submission(directory,metadata_path,project,segments,spec,source)
+        folder = directory.parents[2]
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    target = directory / 'inputs'
+    target = input_dir(directory)
     with tempfile.TemporaryDirectory(dir=directory, prefix='.packing-') as work:
         root = Path(work) / 'inputs'
         if source is not None:
-            _clone_inputs(source / 'inputs', root)
+            _clone_inputs(input_dir(source), root)
+            from .local_generation import apply_ref2va_segment_duration
+            replay = json.loads((root / 'job.json').read_text(encoding='utf-8'))
+            if managed:
+                replay.update({k:spec[k] for k in ('source_group','submission','projectGuid')})
+                write_json(root / 'job.json',replay)
+            rows = json.loads((root / replay['segments_file']).read_text(encoding='utf-8'))
+            resized = apply_ref2va_segment_duration(replay['request'], [Segment.from_dict(row) for row in rows])
+            if replay['request'].get('profile', {}).get('video_variant') == 'ref2va':
+                write_json(root / 'job.json', replay)
             latent = source / 'starting-latent.safetensors'
-            if latent.is_file():
+            if latent.is_file() and not resized:
                 shutil.copyfile(latent, directory / latent.name)
         else:
-            if isinstance(project, Path):
-                from .project_archive import project_segments, read_project
-
-                project = read_project(project)
-                segments = project_segments(project, directory.name)
             try:
                 library = json.loads(metadata_path.read_text(encoding='utf-8'))
             except (OSError, ValueError):
@@ -145,18 +170,34 @@ def snapshot(directory, spec, project, segments, source, metadata_path, project_
                     if segment.preview_path == segment.media_path:
                         segment.preview_path = path
                     segment.media_path = path
+            if managed:
+                group = spec['source_group']
+                project = group_only(project,group)
+                segments = [s for s in segments if int(s.render_group)==group]
+                for segment in segments:
+                    segment.render_group = 0
+                project.update(projectGuid=spec['projectGuid'],submission=spec['submission'])
+                library = {k:library[k] for k in ('id','name') if k in library}
             _pack(root, spec, project, segments, library)
         _save_keyframes(root)
         root.rename(target)
+    if managed:
+        publish_group(directory, folder)
 
 
 def _clone_inputs(source, target):
     """Replay legacy jobs without bringing their loose media forward."""
     target.mkdir()
     for name in ('project.ltxd', 'job.json', 'segments.json', 'prompt.txt'):
-        shutil.copyfile(source / name, target / name)
+        path = archive_for(source) if name=='project.ltxd' else source / name
+        if name in ('job.json','prompt.txt') and (source.parent/name.capitalize()).is_file():
+            path = source.parent/name.capitalize()
+        shutil.copyfile(path, target / name)
     spec = json.loads((target / 'job.json').read_text(encoding='utf-8'))
+    spec['project_file'] = 'project.ltxd'
+    spec['request']['prompt_file'] = 'prompt.txt'
     if spec.get('media_in_archive'):
+        write_json(target / 'job.json', spec)
         return
     import zlib
 
@@ -259,12 +300,50 @@ def _pack(root, spec, project, segments, library):
 
 
 def load_inputs(directory):
-    root = directory / 'inputs'
-    spec = json.loads((root / 'job.json').read_text(encoding='utf-8'))
+    root = input_dir(directory)
+    manifest = directory / 'Job.json'
+    spec = json.loads((manifest if manifest.exists() else root / 'job.json').read_text(encoding='utf-8'))
     spec['segments'] = json.loads((root / spec.pop('segments_file')).read_text(encoding='utf-8'))
     request = spec['request']
-    request['prompt'] = (root / request.pop('prompt_file')).read_text(encoding='utf-8')
+    prompt = root / request.pop('prompt_file')
+    request['prompt'] = (directory/'Prompt.txt' if (directory/'Prompt.txt').exists() else prompt).read_text(encoding='utf-8')
     return spec
+
+
+def _archive_track_audio(archive_path, tracks):
+    """Reuse matching project originals and add changed sources in one atomic copy."""
+    if not tracks:
+        return
+    from .project_archive import MANIFEST
+    with ZipFile(archive_path) as archive:
+        members = set(archive.namelist())
+        payload = json.loads(archive.read(MANIFEST))
+        audio = payload.get('conditioningAudio', {}).get('clips', [])
+        originals = {c['mediaDigest']: c['archiveSource'] for c in audio
+                     if c.get('mediaDigest') and c.get('archiveSource') in members}
+    resolved = {}
+    additions = {}
+    for track in tracks:
+        path = Path(track['path'])
+        if path not in resolved:
+            digest = hashlib.sha256()
+            with path.open('rb') as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            key = digest.hexdigest()
+            member = originals.get(key, 'render-inputs/audio-' + key + path.suffix.lower())
+            resolved[path] = member
+            if member not in members:
+                additions[member] = path
+        track['path'] = resolved[path]
+    if additions:
+        with tempfile.TemporaryDirectory(dir=archive_path.parent, prefix='.audio-') as work:
+            replacement = Path(work) / archive_path.name
+            shutil.copyfile(archive_path, replacement)
+            with ZipFile(replacement, 'a') as archive:
+                for member, path in additions.items():
+                    archive.write(path, member)
+            replacement.replace(archive_path)
 
 
 def _archive_predecessor(archive_path, predecessor):
@@ -291,14 +370,22 @@ def _archive_predecessor(archive_path, predecessor):
 
 
 @contextmanager
-def render_inputs(directory, profile, predecessor, cancel, resolve_incoming=None):
+def render_inputs(directory, profile, predecessor, cancel, *, resolve_edges=None):
     from .blend_conditioning import append_incoming, append_outgoing
     from .local_conditioning import video_references
 
     spec = load_inputs(directory)
-    archive_path = directory / 'inputs/project.ltxd'
+    archive_path = archive_for(input_dir(directory))
     continuation = spec.get('continuation')
-    live = resolve_incoming(spec) if resolve_incoming else NotImplemented
+    edges = resolve_edges(spec) if resolve_edges else NotImplemented
+    live = edges[0] if edges is not NotImplemented else NotImplemented
+    refresh_outgoing = edges is not NotImplemented and spec['request']['profile']['video_variant'] == 'ref2va'
+    if refresh_outgoing:
+        # Discard the archived edge before mapping archive members. A cleared
+        # neighbor is meaningful, and the live edge uses a filesystem path.
+        spec['outgoing'] = None
+    tracks = spec['request'].pop('_track_audio', [])
+    _archive_track_audio(archive_path, tracks)
     if live is not NotImplemented:
         spec['continuation'] = None
         continuation = live
@@ -312,6 +399,9 @@ def render_inputs(directory, profile, predecessor, cancel, resolve_incoming=None
         dependency = _archive_predecessor(archive_path, live['path'])
     else:
         dependency = ''
+    if archive_path.name=='Group.LTXD' and (tracks or dependency):
+        from .revision_assets import compact, project_root
+        compact(archive_path,project_root(archive_path))
     with tempfile.TemporaryDirectory(prefix='director-render-media-') as work, ZipFile(archive_path) as archive:
         scratch = Path(work)
         archived = {}
@@ -322,14 +412,14 @@ def render_inputs(directory, profile, predecessor, cancel, resolve_incoming=None
                 path.parent.mkdir(exist_ok=True)
                 with archive.open(info) as source, path.open('wb') as output:
                     shutil.copyfileobj(source, output)
-            archived[str(path)] = f'inputs/project.ltxd#{member}'
+            archived[str(path)] = f'{archive_path.relative_to(directory).as_posix()}#{member}'
             return str(path)
 
         keyframes = {}
         for label, row, field in _keyframes(spec['segments'], spec.get('outgoing')):
             if file := row.get('keyframe_file'):
-                path = directory / 'inputs' / file
-                if path.resolve().parent != (directory / 'inputs/keyframes').resolve() or not path.is_file():
+                path = input_dir(directory) / file
+                if path.resolve().parent != (input_dir(directory)/'keyframes').resolve() or not path.is_file():
                     raise FileNotFoundError(f'Queued keyframe is missing: {file}')
                 keyframes[label] = str(path)
                 row[field] = ''
@@ -337,7 +427,7 @@ def render_inputs(directory, profile, predecessor, cancel, resolve_incoming=None
             spec = _map_media(spec, extract)
         else:
             # Previously queued jobs retain their resolved paths.
-            spec = _map_media(spec, lambda path: str(directory / 'inputs' / path))
+            spec = _map_media(spec, lambda path: str(input_dir(directory) / path))
         for label, row, field in _keyframes(spec['segments'], spec.get('outgoing')):
             if label in keyframes:
                 row[field] = keyframes[label]
@@ -345,11 +435,18 @@ def render_inputs(directory, profile, predecessor, cancel, resolve_incoming=None
         from .local_generation import queued_video_profile,video_request_frames
         request['profile'] = queued_video_profile(profile, request.get('profile', {}))
         records = [Segment.from_dict(row) for row in spec['segments']]
+        from .local_generation import apply_ref2va_segment_duration
+        apply_ref2va_segment_duration(request, records)
         request['frame_count']=video_request_frames(request)
         duration = request['duration']
         variant = request['profile']['video_variant']
         conditioning = video_references(records, [], duration)
         continuation = spec.get('continuation') if live is NotImplemented else live
+        if continuation and variant == 'ref2va':
+            from .blend_conditioning import accepts_incoming_tail
+            if (continuation.get('blend') == 'cut' or (continuation.get('overlap') or 0) <= 0
+                    or (records and not accepts_incoming_tail(records))):
+                continuation = None
         if continuation:
             path = continuation.get('path')
             length = continuation['duration']
@@ -357,19 +454,32 @@ def render_inputs(directory, profile, predecessor, cancel, resolve_incoming=None
             if dependency:
                 path = extract(dependency)
                 if live is NotImplemented:
-                    length, trim = None, 0
+                    length, trim = (length if variant == 'ref2va' else None), 0
             if not path:
                 raise FileNotFoundError('The queued blend source is missing.')
-            append_incoming(conditioning, path, length, continuation['overlap'], variant, trim, continuation['side'])
-        append_outgoing(conditioning, spec.get('outgoing'), duration, variant)
+            append_incoming(conditioning, path, length, continuation['overlap'], variant, trim, continuation['side'], continuation.get('video_crop'))
+        outgoing = edges[1] if refresh_outgoing else spec.get('outgoing')
+        append_outgoing(conditioning, outgoing, duration, variant)
+        if refresh_outgoing and outgoing and outgoing.get('kind') == 'image':
+            for ref in conditioning:
+                if ref.get('boundary') == 'outgoing' and ref.get('kind') == 'image':
+                    from PIL import Image, ImageOps
+                    target = input_dir(directory)/'keyframes/live-outgoing-end.png'
+                    target.parent.mkdir(exist_ok=True)
+                    with Image.open(ref['path']) as image:
+                        ImageOps.exif_transpose(image).convert('RGB').save(target, compress_level=1)
+                    ref['path'] = str(target)
         if variant == 'ref2va':
             from .local_blend_clip import prepare_blend_clips
-            conditioning = prepare_blend_clips(conditioning, directory / 'inputs', cancel)
+            from .local_conditioning import ref2va_submission_grid
+            conditioning = prepare_blend_clips(conditioning, input_dir(directory), cancel)
+            conditioning.extend(dict(track, path=extract(track['path'])) for track in tracks)
+            conditioning = ref2va_submission_grid(conditioning, duration, request['frame_count'])
         request.update(conditioning=conditioning, references=spec.get('references', []), job_dir=str(directory))
         manifest = {key: value for key, value in request.items() if key not in {'prompt', 'job_dir'}}
-        manifest.update(prompt_file='inputs/prompt.txt', segments_file='inputs/segments.json',
-                        project_file='inputs/project.ltxd', starting_latent_file='starting-latent.safetensors',
-                        conditioning_frames='conditioning-frames')
+        manifest.update(prompt_file='Prompt.txt' if (directory/'Prompt.txt').exists() else 'inputs/prompt.txt', segments_file=input_dir(directory).name+'/segments.json',
+                        project_file=archive_path.relative_to(directory).as_posix(), starting_latent_file='starting-latent.safetensors',
+                        conditioning_frames='Conditioning')
         manifest = _map_media(manifest, lambda path: archived[path] if path in archived
                               else Path(path).relative_to(directory).as_posix())
         write_json(directory / 'render.json', clean(manifest))
@@ -388,12 +498,15 @@ def store_remote_artifacts(directory, result):
             target = directory / name
             temporary = target.with_suffix('.tmp')
             if source != target:
-                shutil.copyfile(source, temporary)
-                temporary.replace(target)
+                if source.parent.parent == directory/'Remote':
+                    source.replace(target)
+                else:
+                    shutil.copyfile(source, temporary)
+                    temporary.replace(target)
             result[key] = str(target)
     if archive := result.pop('conditioning_archive', None):
         with tempfile.TemporaryDirectory(dir=directory, prefix='.frames-') as work:
-            frames = Path(work) / 'conditioning-frames'
+            frames = Path(work) / 'Conditioning'
             frames.mkdir()
             with ZipFile(archive) as bundle:
                 for member in bundle.infolist():
@@ -407,20 +520,23 @@ def store_remote_artifacts(directory, result):
             target = directory / frames.name
             shutil.rmtree(target, ignore_errors=True)
             frames.rename(target)
+            if Path(archive).parent.parent == directory/'Remote':
+                Path(archive).unlink(missing_ok=True)
     return result
 
 
 def reuse_video_artifacts(directory, result):
     from .render_cache import file_identity
 
-    source = Path(result['path']).parent
+    video = Path(result['path'])
+    source = video.parent.parent if video.parent.name == 'Outputs' else video.parent
     for name in ('video.mp4', 'starting-latent.safetensors'):
         temporary = directory / (name + '.tmp')
-        shutil.copyfile(source / name, temporary)
+        shutil.copyfile(video if name=='video.mp4' else source / name, temporary)
         temporary.replace(directory / name)
     with tempfile.TemporaryDirectory(dir=directory, prefix='.frames-') as work:
-        frames = Path(work) / 'conditioning-frames'
-        shutil.copytree(source / frames.name, frames)
+        frames = Path(work) / 'Conditioning'
+        shutil.copytree(source / frames.name if (source / frames.name).is_dir() else source/'conditioning-frames', frames)
         target = directory / frames.name
         shutil.rmtree(target, ignore_errors=True)
         frames.rename(target)

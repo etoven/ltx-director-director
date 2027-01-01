@@ -245,6 +245,8 @@ def template_contract(context):
         result = 'Complete production prose for ${' + name + '}' + (' in section ' + labels if labels else '') + '. Return only the field value. Omit its heading and label, including any trailing colon.'
         if context.get('engine') == 'minimax_frames' and name == 'global_prompt':
             return 'Official first-line keyframe alignment instruction for I2VA, FL2VA or L2VA, with exact two-decimal seconds. Empty for T2VA. Not a summary or Global input notes.'
+        if name == 'visual_style' and context.get('engine') == 'minimax_references':
+            return 'One or two English sentences establishing the visual style before the opening shot. Omit shot labels and timecodes.'
         if name == 'reference_definitions':
             return 'Complete official reference definitions for labels not already defined in subjects. Use <Picture N>, <Video N>, <Audio N> or <Subject N> with their actual asset roles; no fabricated labels or duplicated definitions.'
         if name == 'summary' or any('summary' in heading.lower() for heading in headings.get(name, [])):

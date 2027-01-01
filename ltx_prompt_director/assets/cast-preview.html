@@ -22,6 +22,8 @@
 #stageLabel{overflow:hidden;text-overflow:ellipsis}
 .metric i.stage-sprite{background-image:url('render-stages.png');background-size:800% 1200%}
 
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#101923;pointer-events:none}
+#phoneQR,#strip{z-index:2}
 #phoneQR{position:absolute;right:3vw;top:5vh;width:clamp(120px,12vw,240px);height:auto;background:white;image-rendering:pixelated}
 </style></head>
 <body><img id="phoneQR" src="phone-qr.png" alt="Scan to open live preview on your phone"><canvas id="preview"></canvas><div id="strip" hidden><div class="strip-row"><span class="metric shot-title" aria-label="Shot title"><i aria-hidden="true" class="art art-shot"></i><span id="name"></span></span>
@@ -100,6 +102,47 @@ function updateStrip(){
     if(node.textContent!==fields[id])node.textContent=fields[id];
   }
 }
+// Buffer each compressed step once. The browser clock owns playback and looping.
+let current=null, pending=null;
+function release(clip){
+  if(!clip)return;
+  clip.abort.abort();
+  const v=clip.video;
+  v.onerror=null;v.pause();v.remove();v.removeAttribute('src');v.load();
+  if(clip.url)URL.revokeObjectURL(clip.url);
+}
+async function showMovie(name){
+  if(pending && pending.name===name)return;
+  release(pending);pending=null;
+  if(!name){release(current);current=null;return;}
+  if(current && current.name===name)return;
+  const v=document.createElement('video');
+  const clip=pending={name,video:v,abort:new AbortController()};
+  v.muted=true;v.loop=true;v.playsInline=true;v.style.opacity='0';
+  function failed(){
+    if(pending!==clip && current!==clip)return;
+    if(pending===clip)pending=null;else current=null;
+    release(clip);
+    if(!current){caption='TinyVAE clip unavailable';status=null;paint();}
+  }
+  try{
+    const response=await fetch(name,{signal:clip.abort.signal});
+    if(!response.ok)throw Error('Preview unavailable');
+    const blob=await response.blob();
+    if(pending!==clip)return;
+    v.onerror=failed;
+    v.src=clip.url=URL.createObjectURL(blob);
+    document.body.appendChild(v);
+    await v.play();
+    if(pending!==clip)return;
+    const swap=()=>{
+      if(pending!==clip)return;
+      v.style.opacity='1';release(current);current=clip;pending=null;
+    };
+    if(v.requestVideoFrameCallback)v.requestVideoFrameCallback(swap);
+    else requestAnimationFrame(swap);
+  }catch(error){failed();}
+}
 function connect(){
   clearTimeout(retry);
   const token=location.pathname.split('/')[1];
@@ -107,9 +150,15 @@ function connect(){
   peer.onmessage=function(event){
     if(typeof event.data==='string'){header=JSON.parse(event.data);return;}
     const info=header;header=null;
-    if(!info||info.format!=='rgba'||event.data.byteLength!==info.width*info.height*4){peer.close();return;}
-    sample.width=info.width;sample.height=info.height;
-    pixels.putImageData(new ImageData(new Uint8ClampedArray(event.data),info.width,info.height),0,0);
+    if(info && info.format==='mp4' && info.movie){
+      hasFrame=false;showMovie(info.movie);
+    }else{
+      if(!info||info.format!=='rgba'||event.data.byteLength!==info.width*info.height*4){peer.close();return;}
+      showMovie(null);
+      sample.width=info.width;sample.height=info.height;
+      pixels.putImageData(new ImageData(new Uint8ClampedArray(event.data),info.width,info.height),0,0);
+      hasFrame=true;
+    }
     if(info.status && 'group_badge' in info.status){
       const url=info.status.group_badge, badge=document.getElementById('groupBadge');
       if(url)badge.src=url;else badge.removeAttribute('src');
@@ -117,7 +166,7 @@ function connect(){
       document.getElementById('groupMetric').classList.toggle('has-badge',!!url);
     }
     if(info.status && info.status.group)document.getElementById('groupMetric').setAttribute('aria-label','Group '+info.status.group);
-    hasFrame=true;caption=info.caption||'';status=info.status;receivedAt=Date.now();updateStrip();
+    caption=info.caption||'';status=info.status;receivedAt=Date.now();updateStrip();
     requestAnimationFrame(function(){paint();window.__directorPreviewFrames++;
       if(peer.readyState===WebSocket.OPEN)peer.send(JSON.stringify({presented:info.sequence}));});
   };

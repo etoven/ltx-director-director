@@ -2,9 +2,19 @@
 
 ![The render queue beside the timeline and project browser](images/render-queue-workspace.png)
 
+## Find a group and choose a sampling preview
+
+Click the body of a video job to open its project and scroll to the corresponding timeline group. A bright cyan outline marks the working segment inside the group.
+
+![TinyVAE default above the queue and the T button on a MiniMax job](images/director-queue-402.png)
+
+In **Settings → Local models → Video · H3**, download TinyVAE or choose a compatible H3 checkpoint. Save the settings on the machine doing the rendering. In **Render Queue**, **TinyVAE** sets the default for new jobs. Click **T** beside the destination badge in a MiniMax tile’s top row to change just that job. Cyan indicates enabled. You can switch during local sampling and the change takes effect on a subsequent step. For remote jobs, choose before dispatch. The render player loops the latest TinyVAE movie between steps. Hiding the player pauses the movie. Showing it resumes playback.
+
+Turning it off restores the configured live latent or periodic denoised preview. The full video VAE still decodes the final movie.
+
 ## Queue local and cloud renders
 
-Start a local video from **Video Preview → Generate locally**. Generate artwork from a timeline segment, a model's approved artwork request, or **Effects Library → Add your own → Generate thumbnail**. Director adds these image and video requests to the same **Render Queue**, including local Flux, local H3, Gemini image and OpenAI image requests.
+Start a local video from **Video Preview → Generate locally**. Generate artwork from a timeline segment, a model's approved artwork request, or **Instructions & Effects → New → Generate thumbnail**. Director adds these image and video requests to the same **Render Queue**, including local Flux, local H3, Gemini image and OpenAI image requests.
 
 One render runs at a time, in submission order. You can keep editing and switch projects while the queue works. Each request keeps the prompt, model settings, reference media and output size it had when submitted. Images return to the original project's segment; an edited or replaced target is preserved. Saved projects retain generated videos as their preview attachment.
 
@@ -14,11 +24,15 @@ Open **Render Queue** from its icon on the right rail. Select a job to see its m
 
 ![Render queue cards with space between source labels and the scrollbar](images/render-queue-panel.png)
 
+Open your desktop notification panel to see Director’s grouped render status. The **Render queue** entry shows the number of running and waiting jobs. When the queue drains, one summary lists the completed, failed and cancelled jobs. Open Director’s **Render Queue** for each job’s progress and error details.
+
 ## Read the thumbnail indicators
 
 The **chip** means a local render; the **cloud** means a cloud image service. The queue also spells out **Local** or **Cloud**. A cyan progress icon marks **Rendering**; an amber clock marks **Waiting**, followed by its queue position.
 
 Project cover images show an animated spinner while their jobs are waiting or rendering, with a small source icon and a state badge. These temporary indicators do not change the project's saved status, tags or card color. If a project has several jobs, its active render takes precedence on the cover; the queue lists every job separately.
+
+With **Render Queue** open, **Render Now** on a group header brings its tile into view, pulses the border twice, then scrolls it toward the top. The motion follows the desktop’s animation setting.
 
 ## Pause or cancel
 

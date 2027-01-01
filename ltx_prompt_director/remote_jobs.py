@@ -31,20 +31,35 @@ class DetachedJob:
             return sorted((event for event in events if event and event[0]>after),key=lambda event:event[0])
 
 
-def receipt_directory():
+def legacy_receipts():
     from .local_generation import data_root
-    root=data_root()/'remote-sessions';root.mkdir(parents=True,exist_ok=True,mode=0o700)
-    return root
+    return data_root() / 'remote-sessions'
+
+
+def has_receipts():
+    from .project_paths import library
+    return (library() / 'JobIndex.sqlite').exists() or any(legacy_receipts().glob('*.json'))
+
+
+def receipt_path(request_id):
+    from .project_paths import library,lookup,component
+    remote = lookup(library(),'remote',request_id)
+    current = remote / 'Session.json' if remote else None
+    if current and current.is_file():
+        return current
+    return legacy_receipts() / (component(request_id) + '.json')
 
 
 def read_receipt(request_id):
-    try:return json.loads((receipt_directory()/(request_id+'.json')).read_text(encoding='utf-8'))
+    try:return json.loads(receipt_path(request_id).read_text(encoding='utf-8'))
     except (OSError,ValueError):return None
 
 
 def save_receipt(request_id,value):
     from .queue_persistence import write_snapshot,clean
-    write_snapshot(receipt_directory()/(request_id+'.json'),clean(value))
+    from .project_paths import remote_directory
+    path = remote_directory(request_id,value.get('record')) / 'Session.json'
+    write_snapshot(path, clean(value))
 
 
 def load_queue_with_receipts(path):
@@ -55,7 +70,11 @@ def load_queue_with_receipts(path):
     value['jobs'] = [row for row in value.get('jobs', []) if row.get('id') not in removed]
     by_id={row['id']:row for row in value['jobs']}
     receipts={}
-    for source in receipt_directory().glob('*.json'):
+    from .project_paths import locations,resolve_saved
+    sessions = locations(path.parent,'remote')
+    sources = list(legacy_receipts().glob('*.json'))
+    sources.extend(folder/'Session.json' for folder in sessions.values() if (folder/'Session.json').is_file())
+    for source in sources:
         try:receipt=json.loads(source.read_text(encoding='utf-8'))
         except (OSError,ValueError):continue
         record=receipt.get('record')
@@ -83,7 +102,7 @@ def load_queue_with_receipts(path):
             receipts.setdefault(request_id,dict(request_id=request_id,record=copy.deepcopy(row),
                 target=copy.deepcopy(row.get('remote_target',{})),status='submitted'))
     value['remote_receipts']=receipts
-    return value
+    return resolve_saved(value,path.parent)
 
 
 def prune_receipts(snapshot):
@@ -94,4 +113,4 @@ def prune_receipts(snapshot):
         receipt=read_receipt(request_id)
         if receipt and ((row.get('state')=='Complete' and receipt.get('status')=='downloaded') or
                         (row.get('state')=='Cancelled' and receipt.get('status')=='cancelled')):
-            (receipt_directory()/(request_id+'.json')).unlink(missing_ok=True)
+            receipt_path(request_id).unlink(missing_ok=True)

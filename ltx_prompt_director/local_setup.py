@@ -46,6 +46,16 @@ def install_pytorch(python, root, variant):
 
 def setup_request(request):
     kind = request['kind']
+    if kind in ('download', 'assets') and request.get('task') == 'h3_image':
+        from .local_h3_image import setup
+        setup(request)
+        return
+    if kind == 'download' and request.get('task') == 'tiny':
+        from .local_tiny_preview import download
+        progress('Downloading MiniMax H3 TinyVAE…')
+        path = download()
+        emit('result', profile_changes={'tiny_vae_path': str(path)}, message='TinyVAE · verified taeh3.pth')
+        return
     if kind == 'upscale_probe' or request.get('task') == 'upscale' and kind in ('download','assets'):
         from .image_upscale import model_path,load_model
         if kind == 'download':
@@ -74,7 +84,7 @@ def setup_request(request):
         subprocess.run([python, '-m', 'pip', '--isolated', '--cache-dir', str(root / '.cache/pip'), 'install',
             'diffsynth @ https://github.com/modelscope/DiffSynth-Studio/archive/' + DIFFSYNTH_REVISION + '.zip',
             'diffusers==0.41.0', 'transformers==5.20.2', 'accelerate', 'safetensors',
-            'huggingface_hub', 'sentencepiece', 'filelock', 'Pillow', 'comfy-kitchen==0.2.39',
+            'huggingface_hub', 'peft', 'sentencepiece', 'filelock', 'Pillow', 'comfy-kitchen==0.2.39',
             'imageio-ffmpeg', 'av', 'setuptools'], check=True, stdout=sys.stderr)
         from .local_attention_setup import install_sage_attention,sage_required
         install_sage_attention(python,root,request['profile'])
@@ -113,6 +123,10 @@ def setup_request(request):
             progress('Downloading writing model ' + name, index / max(1, len(selected)) * 100)
             download(repo, name, local)
         changes['llm_model'] = str(local)
+    elif task == 'pony' or (task == 'image' and variant == 'pony'):
+        from .pony_image import download as download_pony
+        progress('Preparing Pony Realism SDXL checkpoint and configuration…')
+        changes.update(download_pony(profile, token, config_only=kind=='assets'))
     elif task == 'image':
         asset_dir = destination / ('klein-' + variant + '-assets')
         changes['image_assets'] = assets(IMAGE_REPOS[variant], asset_dir)
@@ -154,7 +168,7 @@ def check_engine(device='cuda',sage_enabled=True):
     progress('Verifying dependencies in ' + sys.executable)
     subprocess.run([sys.executable, '-m', 'pip', 'check'], check=True, stdout=sys.stderr)
     for name in ('torch', 'torchvision', 'torchaudio', 'safetensors', 'accelerate', 'comfy_kitchen',
-                 'transformers', 'diffusers', 'av', 'imageio_ffmpeg', 'filelock', 'PIL'):
+                 'transformers', 'diffusers', 'peft', 'av', 'imageio_ffmpeg', 'filelock', 'PIL'):
         progress('Importing ' + name + '…')
         module = importlib.import_module(name)
         print(name + ' ' + str(getattr(module, '__version__', 'available')), file=sys.stderr, flush=True)
@@ -168,7 +182,9 @@ def check_engine(device='cuda',sage_enabled=True):
         except (ImportError,AttributeError) as error:
             raise RuntimeError('SageAttention is enabled but its managed dependency is missing or incompatible. Use Prepare local engine to install/repair it, or disable SageAttention.') from error
     from diffsynth.pipelines.minimax_h3_audio_video import MiniMaxH3Pipeline
-    from diffusers import Flux2KleinPipeline, Flux2KleinInpaintPipeline
+    from diffusers import (Flux2KleinPipeline, Flux2KleinInpaintPipeline,
+                           StableDiffusionXLPipeline, StableDiffusionXLImg2ImgPipeline,
+                           StableDiffusionXLInpaintPipeline)
     import torch
     if device == 'cuda':
         if not torch.cuda.is_available(): raise RuntimeError('PyTorch cannot use CUDA in this interpreter.')

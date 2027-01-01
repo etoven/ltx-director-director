@@ -58,6 +58,10 @@ class TimelineSections(QObject):
         label_layout = QVBoxLayout(label)
         label_layout.setContentsMargins(0, 0, 4, 0)
         label_layout.addStretch()
+        from .sequence_crop import track_button
+        label_layout.setSpacing(0)
+        owner.track_crop_button = track_button(owner, label)
+        label_layout.addWidget(owner.track_crop_button, 0, Qt.AlignmentFlag.AlignRight)
         self.prompts_grip = PromptTrackGrip(label)
         self.prompts_grip.setCursor(Qt.CursorShape.SizeVerCursor)
         self.prompts_grip.setToolTip('Drag to change the Prompts track height')
@@ -115,15 +119,19 @@ class TimelineSections(QObject):
     def update_metrics(self, scale):
         owner = self.owner
         self.scale = scale
-        owner.main_track_label.setFixedWidth(round(80 * scale))
+        owner.main_track_label.setFixedWidth(round(216 * scale))
         self.prompts_grip.setFixedSize(round(22 * scale), round(10 * scale))
         owner.timeline.setFixedHeight(self.track_height('prompts', 148))
-        owner.extension_brackets.setFixedHeight(round(42 * scale))
+        owner.extension_brackets.track_scale = scale
+        owner.extension_brackets.update_tracks()
         owner.conditioning_guide.setFixedHeight(round(144 * scale))
         owner.studio.dialogue.update_metrics(scale)
         shots = owner.shot_sequence_panel.shots
+        for tool in (owner.track_crop_button, shots.crop_tool):
+            tool.setFixedSize(round(26*scale),round(24*scale))
+            tool.setIconSize(tool.size() * .74)
         shots.track_sections = self
-        shots.LEFT = round(94 * scale)
+        shots.LEFT = round(216 * scale)
         shots.TRACK = round(56 * scale)
         shots.AUDIO_TRACK = round(32 * scale)
         owner.audio_panel.canvas.ROW = round(32 * scale)
@@ -144,7 +152,7 @@ class TimelineSections(QObject):
         if widget is dialogue and point.x() < dialogue.label_width():
             candidates = ((f'cue{lane}', 32, dialogue.lane_y(lane + 1)) for lane in range(2))
         elif widget is audio and point.x() - audio.panel.timeline_scroll.horizontalScrollBar().value() < audio.panel.left:
-            candidates = ((f'audio{lane}', 32, audio.lane_y(lane + 1)) for lane in range(audio.panel.lane_count))
+            candidates = ((f'audio{audio.lane_key(lane)}', 32, audio.lane_y(lane) + audio.lane_height(lane)) for lane in range(audio.panel.lane_count))
         elif widget is shots.canvas and point.x() - shots.horizontalScrollBar().value() < shots.LEFT:
             candidates = ((f'shot{lane}', 56 if lane < 2 else 32, shots.lane_y(lane + 1)) for lane in range(2))
         else:
@@ -193,7 +201,7 @@ class TimelineSections(QObject):
                           or (bool(audio.display_clips) and not self.owner.prompt_only_workspace))
             audio.scroll.setVisible(show_audio)
             self.empty_lane_space.setVisible(not show_audio)
-        height = audio.canvas.lane_y(audio.lane_count)
+        height = audio.canvas.content_height()
         if audio.scroll.minimumHeight() != height:
             audio.scroll.setMinimumHeight(height)
 
@@ -205,6 +213,7 @@ class TimelineSections(QObject):
             self.heights = saved if isinstance(saved, dict) else {}
             self.update_metrics(self.scale)
         sequence = owner.workspace_engine == 'shot_sequence'
+        owner.track_crop_button.setVisible(owner.workspace_engine.startswith('minimax') or bool(getattr(owner,'grouped_sequence',None) and owner.grouped_sequence.enabled))
         audio = owner.audio_panel
         if sequence:
             owner.shot_sequence_panel.shots.attach_audio(audio)

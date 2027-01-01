@@ -1,11 +1,12 @@
 """Inline spell checking for Qt text boxes using installed system dictionaries."""
 from __future__ import annotations
 
+from .menu_strings import MENU_TEXT, DYNAMIC
 import re
 from functools import lru_cache
 
 from PySide6.QtCore import QLocale, QSignalBlocker, Qt
-from PySide6.QtGui import QAction, QColor, QSyntaxHighlighter, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QTextEdit
 from .inline_cues import NOTE_TAG
 from .prompt_timecodes import timecodes, utf16_length
@@ -82,6 +83,25 @@ class SpellHighlighter(QSyntaxHighlighter):
             for match in timecodes(text):
                 self.setFormat(utf16_length(text[:match.start()]), len(match.group()), timing)
 
+        reference_links = getattr(self.editor, 'highlight_reference_links', None)
+        if reference_links and reference_links():
+            from .subject_tooltips import LINK, reference_colors
+            link = QTextCharFormat()
+            link.setFontPointSize(max(8, self.editor.fontInfo().pointSizeF() * .92))
+            leading = QTextCharFormat(link)
+            leading.setFontLetterSpacingType(QFont.SpacingType.AbsoluteSpacing)
+            leading.setFontLetterSpacing(self.editor.fontMetrics().height() * .78)
+            for match in LINK.finditer(text):
+                foreground, background = reference_colors(match[0])
+                for style in (link, leading):
+                    style.setForeground(QColor(foreground))
+                    style.setBackground(QColor(background))
+                start = utf16_length(text[:match.start()])
+                count = utf16_length(match.group())
+                leading.setForeground(QColor(0, 0, 0, 0))
+                self.setFormat(start, 1, leading)
+                self.setFormat(start + 1, count - 1, link)
+
     def accept(self, word: str) -> None:
         self.dictionary.add_to_session(word)
         self._known.clear()
@@ -127,7 +147,7 @@ def spellcheck_menu(editor: QTextEdit, point, highlighter: SpellHighlighter):
     note = editor.cursorForPosition(point).currentTable()
     if note and note.format().property(NOTE_TAG):
         anchor = menu.actions()[0] if menu.actions() else None
-        removal = QAction('Remove inline note', menu)
+        removal = QAction(MENU_TEXT['application_remove_inline_note'], menu)
         if anchor:
             menu.insertAction(anchor, removal)
             menu.insertSeparator(anchor)
@@ -144,7 +164,7 @@ def spellcheck_menu(editor: QTextEdit, point, highlighter: SpellHighlighter):
             else:
                 menu.addAction(action)
             action.triggered.connect(lambda checked=False, value=replacement, selected=QTextCursor(cursor): _replace(editor, selected, value))
-        ignore = QAction(f'Ignore “{word}” for this session', menu)
+        ignore = QAction(DYNAMIC['ignore'].format(word=word), menu)
         if anchor:
             menu.insertAction(anchor, ignore)
             menu.insertSeparator(anchor)

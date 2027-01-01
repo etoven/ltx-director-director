@@ -1,17 +1,23 @@
 """A section-restricted production editor with local timeline synchronization."""
 from __future__ import annotations
+from .menu_strings import MENU_TEXT
 import copy
 import math
 import re
 import threading
 from uuid import uuid4
 
-from PySide6.QtCore import QTimer, QSignalBlocker
+from PySide6.QtCore import QTimer, QSignalBlocker, QThreadPool
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QLineEdit, QPushButton, QMenu, QSizePolicy)
+    QLineEdit, QPushButton, QMenu, QSizePolicy, QMessageBox)
 
 from .diff_review import ParagraphDiffReview, ParagraphChange, paragraph_changes
-from .continuous_prompt_editor import ContinuousPromptEditor, SectionText
+from .continuous_prompt_editor import ContinuousPromptEditor, SectionText, passage, length
+from .prompt_examples import section_example
+from .prompt_proposals import pending_review, unpack_parts
+from .diff_review import reviewed_text
+from dataclasses import asdict
 from .prompt_tags import install_prompt_tags
 from .spellcheck import install_spellcheck
 from .models import Segment
@@ -44,15 +50,21 @@ class StructuredPromptPanel(QWidget):
         self.reveal_pending = False
         self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.setInterval(0)
         self.timer.timeout.connect(self.refresh)
+        self.pending_editor = None
+        self.preview_segments = {}
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.setInterval(100)
+        self.preview_timer.timeout.connect(self.preview_edit)
         self.reveal_timer = QTimer(self); self.reveal_timer.setSingleShot(True); self.reveal_timer.setInterval(40)
         self.reveal_timer.timeout.connect(self.reveal_selected)
-        self.definition_timer = QTimer(self); self.definition_timer.setSingleShot(True); self.definition_timer.setInterval(700)
-        self.definition_timer.timeout.connect(self.drain_definition_queue)
-        self.definition_job = None; self.definition_result = None; self.reassess_after_definitions = None
+        self.definition_job = None
+        self.reference_pool = QThreadPool(self)
+        self.reference_pool.setMaxThreadCount(1)
         outer = QVBoxLayout(self); outer.setContentsMargins(0, 0, 0, 0)
         controls = QHBoxLayout(); outer.addLayout(controls)
         self.add = QPushButton('+'); self.add.setFixedWidth(32); self.add.setToolTip('Add a timeline section, subject, image, video or audio reference')
-        menu = QMenu(self.add); menu.addAction('Timeline section', self.add_segment); menu.addAction('Subject definition', self.add_subject)
+        menu = QMenu(self.add); menu.addAction(MENU_TEXT['structuredpromptpanel_timeline_section'], self.add_segment); menu.addAction(MENU_TEXT['structuredpromptpanel_subject_definition'], self.add_subject)
         for kind in ('image', 'video', 'audio'):
             menu.addAction(kind.title() + ' reference…', lambda checked=False, kind=kind: self.add_reference(kind))
         self.add.setMenu(menu); controls.addWidget(self.add)
@@ -74,21 +86,143 @@ class StructuredPromptPanel(QWidget):
         self.editor.writable = lambda: not owner.ai_busy
         self.review = ParagraphDiffReview(self.editor)
         self.editor.review_applying = lambda: self.review._applying
+        self.editor.review_active = lambda: self.review.editor is not None
+        self.review.stagedDecision.connect(self.save_pending_decisions)
+        self.pending_splices = []
+        self.editor.document().contentsChange.connect(self.track_splice)
         self.editor.textChanged.connect(self.document_edited)
         self.editor.cursorPositionChanged.connect(self.cursor_section_changed)
+        self.editor.sectionClicked.connect(self.reveal_clicked_section)
         install_spellcheck(self.editor); install_prompt_tags(self.editor)
+        from .unified_sections import SectionActions
+        self.section_actions = SectionActions(self)
         outer.addWidget(self.editor, 1)
         self.scroll = self.editor
         self.status = QLabel(); self.status.setWordWrap(True); outer.addWidget(self.status)
         self.specs = {}; self.document_spans = []
-        self.editor.viewport().installEventFilter(self)
+        for editor in (self.editor, owner.segment_prompt, owner.intent_segment_prompt):
+            editor.enable_reference_links(lambda: owner.workspace_engine.startswith('minimax_'))
+            editor.installEventFilter(self)
+            editor.viewport().setMouseTracking(True)
+            editor.viewport().installEventFilter(self)
+        self.hover_timer = QTimer(self, singleShot=True, interval=280)
+        self.hover_timer.timeout.connect(self.show_hovered_reference)
+        from .subject_tooltips import ReferenceTip
+        from .image_reference_tip import ReferenceHoverCard
+        self.reference_tip = ReferenceTip(self)
+        self.reference_card = ReferenceHoverCard(self, owner)
+        self.reference_links_active = None
         owner.unified_prompt.textChanged.connect(self.schedule)
         owner.global_prompt.textChanged.connect(self.schedule)
         owner.intent.textChanged.connect(self.schedule)
         owner.timeline.currentRowChanged.connect(self.schedule)
         self.source = owner.unified_prompt
 
+    def edit_context(self):
+        owner = self.owner
+        segment = owner.current_segment()
+        return (owner.workspace_revision, owner.current_project_id, owner.project_type,
+                owner._active_render_group, segment.id if segment else None)
+
+    def defer_sync(self, editor):
+        if editor.hasFocus() and not self.review._applying:
+            self.timer.stop()
+            self.pending_editor = editor
+            self.pending_context = self.edit_context()
+            if not self.preview_timer.isActive():
+                self.preview_timer.start()
+
+    def track_splice(self, position, removed, added):
+        # Qt reports offsets in UTF-16 before textChanged updates field bounds.
+        if (self.updating or self.editor.signalsBlocked() or not self.editor.hasFocus()
+                or self.review.editor is not None or not (removed or added)):
+            return
+        field = self.editor.section_at(position)
+        segment = self.owner.current_segment()
+        if not field or not segment or field['key'] != segment.id:
+            return
+        if position + added >= self.editor.document().characterCount():
+            return
+        cursor = QTextCursor(self.editor.document())
+        cursor.setPosition(position)
+        cursor.setPosition(position + added, QTextCursor.MoveMode.KeepAnchor)
+        self.pending_splices.append((position - field['start'], removed,
+                                     cursor.selectedText().replace('\u2029', '\n')))
+
+    def mirror_segment(self, target, text, splices):
+        # Rich note tables have different document offsets. Keep their existing
+        # full refresh path, also used after an external editor replacement.
+        doc = target.document()
+        with QSignalBlocker(target):
+            if splices and not doc.rootFrame().childFrames():
+                cursor = QTextCursor(doc)
+                cursor.beginEditBlock()
+                for start, removed, inserted in splices:
+                    if start + removed >= doc.characterCount():
+                        break
+                    cursor.setPosition(start)
+                    cursor.setPosition(start + removed, QTextCursor.MoveMode.KeepAnchor)
+                    cursor.insertText(inserted)
+                cursor.endEditBlock()
+            if target.toPlainText() != text:
+                target.setPlainText(text)
+
+    def flush_card_previews(self):
+        self.pending_splices.clear()
+        changed, self.preview_segments = self.preview_segments, {}
+        if changed and not self.owner._loading:
+            for segment in self.owner.segments:
+                if changed.get(segment.id) is segment:
+                    self.owner.refresh_text_segment_preview(segment)
+
+    def preview_edit(self):
+        """Mirror only the visible field. Keep full reconciliation off the typing path."""
+        owner = self.owner
+        if (self.pending_editor is None or owner._loading or self.review.editor is not None
+                or self.pending_context != self.edit_context()):
+            return
+        segment = owner.current_segment()
+        splices, self.pending_splices = self.pending_splices, []
+        selected_changed = segment and segment.id in self.preview_segments
+        self.flush_card_previews()
+        if not segment:
+            return
+        if self.pending_editor is self.editor:
+            if not selected_changed:
+                return
+            target = owner.intent_segment_prompt
+            if target.isVisible():
+                self.mirror_segment(target, segment.prompt, splices)
+        elif self.editor.isVisible() and segment.id in self.specs:
+            self.editor.mirror_field(segment.id, segment.prompt)
+
+    def flush_sync(self):
+        # Refine may run before the first edit, or after focus-out already flushed it.
+        if self.pending_editor is None:
+            return
+        self.preview_timer.stop()
+        editor = self.pending_editor
+        self.pending_editor = None
+        if self.owner._loading or self.pending_context != self.edit_context():
+            self.flush_card_previews()
+            self.schedule()
+            return
+        owner = self.owner
+        segment = owner.current_segment()
+        self.flush_card_previews()
+        if editor is self.editor and segment:
+            owner.refresh_segment_prompt_box(owner.timeline.currentRow())
+        elif segment and self.review.editor is None and segment.id in self.specs:
+            self.editor.mirror_field(segment.id, segment.prompt)
+        self.timer.stop()
+        self.refresh()
+
     def schedule(self, *_):
+        if self.pending_editor is not None:
+            if self.pending_context == self.edit_context():
+                return
+            self.pending_editor = None
+            self.flush_card_previews()
         if not self.updating and not self.owner._loading:
             self.timer.start()
 
@@ -113,6 +247,14 @@ class StructuredPromptPanel(QWidget):
         owner = self.owner
         if self.updating or owner._loading:
             return
+        links_active = self.editor.highlight_reference_links()
+        if links_active != self.reference_links_active:
+            from .spellcheck import refresh_spellcheck
+            self.reference_tip.dismiss()
+            self.reference_card.dismiss()
+            self.reference_links_active = links_active
+            for editor in (self.editor, owner.segment_prompt, owner.intent_segment_prompt):
+                refresh_spellcheck(editor)
         if not owner.unified_workspace or owner.prompt_only_workspace or owner.workspace_engine == 'shot_sequence':
             self.finish_reviews()
             self.reveal_timer.stop()
@@ -125,12 +267,19 @@ class StructuredPromptPanel(QWidget):
             source_text = owner.unified_prompt.toPlainText() if owner.unified_workspace else state.get('last_render', '')
             if state.pop('migration_source_pending', False):
                 state['last_render'] = source_text
-            if 'global' not in state:
+            initial = 'global' not in state
+            if initial or (source_text and source_text != state.get('last_render', '')):
+                parsed = parse_rendered(source_text, layout, segments, subjects) if source_text else None
+                if source_text and parsed is None:
+                    from .prompt_migration import structured_fallback
+                    parsed = structured_fallback(source_text, owner.workspace_definition, segments, subjects)
+                    if parsed is not None:
+                        state['original_draft'] = source_text
+            if initial:
                 legacy = source_text
-                parsed = parse_rendered(legacy, layout, segments, subjects) if legacy else None
                 if parsed is not None:
                     global_text = parsed.get('global', '')
-                    prompts = {s.id: parsed[s.id] for s in segments if s.id in parsed}
+                    prompts = {s.id: parsed.get(s.id, s.prompt) for s in segments}
                     state['fields'].update({key.removeprefix('field:'): value for key, value in parsed.items() if key.startswith('field:')})
                     state['subjects'].update({s['id']: parsed[s['id']] for s in subjects if s['id'] in parsed})
                 else:
@@ -140,8 +289,7 @@ class StructuredPromptPanel(QWidget):
                     state['original_draft'] = legacy
                 state['sources'] = {s.id: s.prompt for s in segments}
             elif source_text and source_text != state.get('last_render', ''):
-                parsed = parse_rendered(source_text, layout, segments, subjects)
-                if parsed:
+                if parsed is not None:
                     state['global'] = parsed.get('global', state.get('global', ''))
                     state['fields'].update({key.removeprefix('field:'): value for key, value in parsed.items() if key.startswith('field:')})
                     state['subjects'].update({s['id']: parsed[s['id']] for s in subjects if s['id'] in parsed})
@@ -168,9 +316,6 @@ class StructuredPromptPanel(QWidget):
             # model output, and must not be overwritten with raw edit requests.
             state['global_source'] = global_source
             for subject in subjects:
-                previous = state['subject_sources'].get(subject['id'])
-                if previous is not None and previous != subject['prompt']:
-                    state['subjects'][subject['id']] = subject['prompt']
                 state['subject_sources'][subject['id']] = subject['prompt']
                 state['subjects'].setdefault(subject['id'], subject['prompt'])
                 subject['prompt'] = state['subjects'][subject['id']]
@@ -190,13 +335,26 @@ class StructuredPromptPanel(QWidget):
                 else:changes.append(dict(before=before, after=after))
                 state['reference_changes'] = changes[-64:]
                 state['references_need_reassessment'] = True
-                # Imported slots are queued by their setter. Detect newly added
+                if any(key.startswith(('reference:', 'subject:timeline:')) for key in changed):
+                    state.setdefault('draft_reference_rows', copy.deepcopy(previous_roster))
+                # Imported slots are flagged by their setter. Detect newly added
                 # or replaced timeline media here, without reacting to prompt edits.
                 timeline_ids = [item['id'] for item in roster if item.get('id', '').startswith('subject:timeline:')
                     and (item['id'] not in old or any(old[item['id']].get(key) != item.get(key)
                          for key in ('source_path', 'source_name', 'media_kind', 'role')))]
-                if timeline_ids:self.queue_definition_generation(timeline_ids)
+                if timeline_ids:self.mark_definitions_changed(timeline_ids)
             state['reference_inventory'] = copy.deepcopy(roster)
+            # Keep the visible document on its authored inventory until Reassess succeeds.
+            if 'draft_reference_rows' in state:
+                custom = {item['id']: item for item in subjects if not item.get('label')}
+                draft = []
+                for item in state['draft_reference_rows']:
+                    if item.get('label') or item['id'].startswith('subject:legacy:'):
+                        custom.pop(item['id'], None)
+                        draft.append(dict(item, prompt=state['subjects'].get(item['id'], item['prompt'])))
+                    elif item['id'] in custom:
+                        draft.append(custom.pop(item['id']))
+                subjects = draft + list(custom.values())
             records = [{**s.to_dict(), 'prompt': state['prompts'][s.id]} for s in segments]
             text = render(layout, state['global'], records, subjects, state['fields'])
             state['last_render'] = text
@@ -204,7 +362,7 @@ class StructuredPromptPanel(QWidget):
                 owner.unified_prompt.setPlainText(text)
             if owner.unified_workspace:
                 owner.minimax_prompt_text = text
-            spans = document_parts(layout, state['global'], records, subjects, state['fields'])
+            spans = self.with_examples(document_parts(layout, state['global'], records, subjects, state['fields']))
             specs = []; prefix = ''
             for span in spans:
                 if span['kind'] == 'literal':
@@ -212,7 +370,7 @@ class StructuredPromptPanel(QWidget):
                 else:
                     specs.append({**span, 'heading': prefix}); prefix = ''
             structure = (owner.current_project_id, owner.project_type, layout,
-                         tuple(part['key'] for part in specs))
+                         getattr(owner, '_active_render_group', 0), tuple(part['key'] for part in specs))
             if self.review.editor is not None:
                 if structure != self.signature or self.review.source_document.toPlainText() != text:
                     self.finish_reviews()
@@ -241,16 +399,14 @@ class StructuredPromptPanel(QWidget):
             self.update_section_controls()
             if self.review.editor is None:
                 self.editor.select_section(self.active_key)
+                self.restore_pending_review(state)
         finally:
             self.updating = False
-        if state.get('pending_reference_definitions') and not state.get('reference_definition_error') and not self.definition_job and not self.definition_timer.isActive():
-            self.definition_timer.start(700)
         self.update_reference_flag()
 
     @property
     def definition_running(self):
-        return (self.definition_job is not None and self.definition_job['context'] == self.definition_context()
-                and any(item['id'] in self.state().get('pending_reference_definitions', []) for item in self.definition_job['selected']))
+        return self.definition_job is not None
 
     def definition_context(self):
         owner = self.owner
@@ -260,108 +416,81 @@ class StructuredPromptPanel(QWidget):
         surface = getattr(self.owner, 'prompt_surface', None)
         if surface is not None:surface.update_reference_flag()
 
-    def queue_definition_generation(self, identities):
+    def mark_definitions_changed(self, identities):
         state = self.state(); pending = state.setdefault('pending_reference_definitions', [])
+        for key in identities:
+            state.get('suggested_definitions', {}).pop(key, None)
         pending[:] = list(dict.fromkeys([*pending, *identities]))
         state['references_need_reassessment'] = True
         state.pop('reference_definition_error', None)
-        self.definition_timer.start(700); self.update_reference_flag()
-
-    def drain_definition_queue(self):
-        owner = self.owner
-        if owner.render_queue.closing:return
-        if owner.ai_busy:
-            self.definition_timer.start(350); return
-        if self.definition_result is not None:
-            result = self.definition_result; self.definition_result = None
-            self.definition_finished(result); return
-        if self.definition_job is not None or owner._loading or not owner.unified_workspace or owner.prompt_only_workspace:return
-        self.refresh()
-        state = self.state(); pending = state.setdefault('pending_reference_definitions', [])
-        current = {item['id']: item for item in self.subjects()}
-        pending[:] = [key for key in pending if key in current]
-        if not pending or state.get('reference_definition_error'):return
-        credentials = owner.ai_credentials(interactive=False)
-        if not credentials:
-            state['reference_definition_error'] = 'Choose a connected writing model in Settings to generate reference definitions.'
-            self.update_reference_flag(); return
-        selected = [dict(current[key], prompt=state.get('subjects', {}).get(key, current[key]['prompt'])) for key in pending]
-        segments = copy.deepcopy(self.segments()); references = copy.deepcopy(owner.active_reference_images())
-        cancel = threading.Event()
-        self.definition_job = dict(context=self.definition_context(), selected=selected, references=references, cancel=cancel)
         self.update_reference_flag()
-        from .prompt_references import generate_definitions
-        self.launch_definition_worker(generate_definitions, (segments, references, selected, *credentials,
-            owner.settings.value('api_timeout', 400, int)), cancel)
 
-    def launch_definition_worker(self, operation, args, cancel):
-        from .ui import BackgroundWorker
-        worker = BackgroundWorker(operation, args, cancel)
-        self.definition_job['worker'] = worker
-        activity = self.owner.task_activity
-        self.definition_job['activity'] = activity.begin("Writing", "Generate reference definitions")
-        activity.update_task(self.definition_job['activity'], {"kind": "started", "message": "Analyzing references"})
-        worker.signals.finished.connect(self.definition_finished)
-        worker.signals.failed.connect(self.definition_failed)
-        self.owner.media_pool.start(worker)
-
-    def definition_finished(self, result):
-        owner = self.owner; job = self.definition_job
-        if job is None:return
-        owner.task_activity.finish(job.get('activity'), "Cancelled" if job['cancel'].is_set() else "Complete")
+    def definition_finished(self, updates):
+        owner = self.owner
+        job, self.definition_job = self.definition_job, None
+        if job is None:
+            return
+        cancelled = job['cancel'].is_set()
+        owner.task_activity.finish(job['activity'], "Cancelled" if cancelled else "Complete")
         if owner.render_queue.closing:
-            self.definition_job = None; return
-        if owner.ai_busy:
-            self.definition_result = result; self.definition_timer.start(350); return
-        self.definition_job = None
-        if not self.definition_sources_current(job):
-            self.definition_timer.start(); self.update_reference_flag(); return
-        state = self.state(); pending = state.setdefault('pending_reference_definitions', [])
-        for item in job['selected']:
-            key = item['id']
-            if key in pending:pending.remove(key)
-            # A newer hand edit to this definition takes precedence.
-            if state.get('subjects', {}).get(key, item['prompt']) != item['prompt']:continue
-            text = result[key]; state.setdefault('subjects', {})[key] = text
-            slot = item.get('reference_slot')
-            if slot is not None:
-                reference = owner.minimax_reference_images[slot]
-                field = 'audio_description' if item.get('media_kind') == 'audio' and reference.get('kind') == 'video' and not reference.get('audio_only') else 'description'
-                reference[field] = text
-        state.pop('reference_definition_error', None)
-        owner.minimax_prompt_cache_key = ''; owner.minimax_panel.refresh_references()
-        owner.mark_dirty(); self.refresh(); self.definition_timer.start()
-        if self.reassess_after_definitions == self.definition_context() and not pending:
-            self.reassess_after_definitions = None
-            QTimer.singleShot(0, self.reassess_references)
+            return
+        self.update_reference_flag()
+        if cancelled or owner._loading or owner.ai_busy or job['snapshot'] != self.reassessment_snapshot():
+            self.status.setText('Draft or references changed. Choose Reassess to use the latest edits.')
+            return
+        self.apply_reference_edits(job['snapshot'][3], updates)
 
-    def definition_sources_current(self, job):
-        if job['context'] != self.definition_context():return False
-        current = {item['id']: item for item in self.subjects()}
-        references = self.owner.active_reference_images()
-        for item in job['selected']:
-            live = current.get(item['id'])
-            if live is None or any(item.get(key) != live.get(key) for key in ('label', 'media_kind', 'source_name', 'source_path', 'role', 'notes')):return False
-            slot = item.get('reference_slot')
-            if slot is not None:
-                before = job['references'][slot] or {}; after = references[slot] or {}
-                if any(before.get(key) != after.get(key) for key in ('kind', 'path', 'image', 'audio_path', 'audio_only', 'role', 'notes')):return False
-        return True
+    def reassessment_snapshot(self):
+        return copy.deepcopy((self.definition_context(), self.owner.active_reference_images(),
+                              [s.to_dict() for s in self.segments()], self.reassessment_document(),
+                              self.state().get('subjects', {})))
 
     def definition_failed(self, message):
-        job = self.definition_job; self.definition_job = None; self.definition_result = None
-        if job:
-            self.owner.task_activity.finish(job.get('activity'), "Cancelled" if job['cancel'].is_set() else "Failed")
-        current = job is not None and self.definition_sources_current(job)
-        if current:
+        job, self.definition_job = self.definition_job, None
+        if job is None:
+            return
+        cancelled = job['cancel'].is_set()
+        self.owner.task_activity.finish(job.get('activity'), "Cancelled" if cancelled else "Failed")
+        if not cancelled and job['snapshot'] == self.reassessment_snapshot():
             self.state()['reference_definition_error'] = str(message)
-        if current:self.reassess_after_definitions = None
         self.update_reference_flag()
-        if job is not None and not current:self.definition_timer.start(700)
 
     def cancel_definition_generation(self):
-        self.definition_timer.stop()
-        if self.definition_job is not None:self.definition_job['cancel'].set()
+        if self.definition_job is not None:
+            self.definition_job['cancel'].set()
+
+    def clear_document(self):
+        owner = self.owner
+        if owner.ai_busy or owner.linked_group():
+            return
+        context = self.edit_context()
+        if QMessageBox.question(self, 'Clear Unified Prompt',
+                'Clear the text in every Unified section for this group? '
+                'Global and Segment drafts, timing and media will be kept.',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+            return
+        if context != self.edit_context() or owner.ai_busy or owner.linked_group():
+            return
+        if owner.prompt_only_workspace:
+            owner.unified_prompt.selectAll()
+            owner.unified_prompt.insertPlainText('')
+            return
+        self.flush_sync()
+        self.finish_reviews()
+        self.cancel_definition_generation()
+        state = self.state()
+        # Keep the source snapshots so refresh won't repopulate cleared fields.
+        state['global'] = ''
+        for name in ('prompts', 'fields', 'subjects'):
+            state[name] = dict.fromkeys(state.get(name, {}), '')
+        for key in ('pending_changes', 'pending_unified_section', 'pending_reference_definitions', 'reference_definition_error', 'suggested_definitions'):
+            state.pop(key, None)
+        state['last_render'] = owner.unified_prompt.toPlainText()
+        owner.minimax_prompt_cache_key = ''
+        self.refresh()
+        owner.mark_dirty(prompt_edit=True)
+        self.editor.setFocus()
 
     def request_reveal(self):
         self.reveal_pending = True
@@ -376,16 +505,54 @@ class StructuredPromptPanel(QWidget):
             self.editor.select_section(segment.id, reveal=True)
             self.update_section_controls()
 
+    def reveal_clicked_section(self):
+        if self.updating or self.owner._loading or self.review.editor is not None:
+            return
+        section = self.editor.section_for_cursor()
+        if not section:
+            return
+        self.reveal_pending = False
+        self.reveal_timer.stop()
+        self.cursor_section_changed()
+        key = section['key']
+        self.editor.scroll_to_section(section, self.specs.get(key, {}).get('heading', ''))
+        view = self.owner.timeline
+        selected = self.owner.current_segment()
+        if selected is not None and selected.id == key and view.currentItem() is not None:
+            offset = view.visualItemRect(view.currentItem()).center().x() - view.viewport().rect().center().x()
+            view.animate_to(view.horizontalScrollBar().value() + offset, 180)
+
     def cursor_section_changed(self):
         if self.updating or self.review.editor is not None:
             return
         section = self.editor.section_for_cursor()
-        if section:
+        if section and self.active_key != section['key']:
             self.active_key = section['key']
             self.update_section_controls()
             self.editor.select_section(self.active_key)
+        if not section or self.owner._loading or self.owner.ai_busy or self.reveal_pending:
+            return
+        key = section['key']
+        if key not in self.state().get('prompts', {}):
+            return
+        view = self.owner.timeline
+        if key == self.selected_id and view.currentItem() is not None:
+            self.reveal_timer.stop()
+            if not view.visualItemRect(view.currentItem()).intersects(view.viewport().rect()):
+                view.scrollToItem(view.currentItem())
+            return
+        row = next((i for i, item in enumerate(self.owner.segments) if item.id == key), -1)
+        if row < 0 or row >= view.count():
+            return
+        # A caret-driven selection must not seek back to the section's first word.
+        self.reveal_timer.stop()
+        self.selected_id = key
+        view._cancel_smooth_scroll()
+        view.setCurrentRow(row)
+        view.scrollToItem(view.item(row))
 
     def update_section_controls(self):
+        self.section_actions.schedule()
         spec = self.specs.get(self.active_key, {})
         title = ((spec.get('record') or {}).get('name') or spec.get('heading', '').strip()
                  or spec.get('name', 'Unified prompt').replace('_', ' ').title())
@@ -403,6 +570,63 @@ class StructuredPromptPanel(QWidget):
             if not field.hasFocus(): field.setText(value)
         removable = bool(segment or str(self.active_key).startswith(('reference:', 'subject:')))
         self.remove.setVisible(removable); self.remove.setEnabled(not busy)
+
+    def with_examples(self, spans):
+        return [{**span, 'example': section_example(span, self.owner.workspace_engine)}
+                if span['kind'] == 'field' else span for span in spans]
+
+    def restore_pending_review(self, state):
+        proposals = state.get('pending_changes', {})
+        if not proposals or self.owner.ai_busy:
+            return
+        parts = []
+        for span in self.document_spans:
+            key = span.get('key')
+            changes = unpack_parts(proposals.get(key, []))
+            if changes and reviewed_text(changes, staged=True) == span['text']:
+                for part in changes:
+                    part.section_key = key
+                parts.extend(changes)
+            else:
+                parts.append(ParagraphChange(span['text'], span['text'], 'equal'))
+        pending_review(self.review, self.editor, parts)
+
+    def save_pending_decisions(self, editor, parts):
+        state = self.state()
+        proposals = state.get('pending_changes', {})
+        for key in tuple(proposals):
+            field = [part for part in parts if part.section_key == key]
+            if not field:
+                continue
+            value = reviewed_text(field, staged=True)
+            if any(part.decision == 'pending' for part in field):
+                proposals[key] = [asdict(part) for part in field]
+            else:
+                proposals.pop(key)
+            if state.get('pending_unified_section') == key:
+                # Keep separate segment drafts and their source snapshots intact.
+                if key == 'global':
+                    state['global'] = value
+                elif key.startswith('field:'):
+                    state['fields'][key[6:]] = value
+                elif key.startswith(('reference:', 'subject:')):
+                    state['subjects'][key] = value
+                else:
+                    state['prompts'][key] = value
+                if key not in proposals:
+                    state.pop('pending_unified_section', None)
+            else:
+                self.edit(key, value)
+        if not proposals:
+            direction = state.pop('pending_change_direction', None)
+            if direction is not None and any(part.decision == 'approved' for part in parts):
+                state['applied_direction_sources'] = direction
+        state['last_render'] = self.editor._text
+        with QSignalBlocker(self.owner.unified_prompt):
+            self.owner.unified_prompt.setPlainText(self.editor._text)
+        self.owner.minimax_prompt_text = self.editor._text
+        self.owner.mark_dirty()
+        self.schedule()
 
     def review_snapshot(self):
         return PromptSnapshot({key: self.editor.field_text(key) for key in self.specs}, self.review_context())
@@ -431,7 +655,7 @@ class StructuredPromptPanel(QWidget):
         if self.review.editor is None:return
         for part in self.review.parts:
             if part.section_key==key and part.decision=='pending':part.decision='approved'
-        self.review._apply()
+        self.review.apply_decisions()
         if self.review.pending_count:self.review._refresh()
         else:self.review.finish(plain=True)
         self.update_section_controls()
@@ -440,7 +664,7 @@ class StructuredPromptPanel(QWidget):
         self.review.finish()
 
     def document_edited(self):
-        if self.updating:
+        if self.updating or (self.review.staged and self.review._applying):
             return
         if self.review._applying:
             parsed = parse_rendered(self.editor.toPlainText(), layout_for(self.owner.workspace_definition), self.segments(), self.subjects())
@@ -450,7 +674,10 @@ class StructuredPromptPanel(QWidget):
         elif self.review.editor is not None:
             return
         else:
-            values = {key: self.editor.field_text(key) for key in self.specs}
+            key = self.editor.changed_key
+            if key is None:
+                return
+            values = {key: self.editor.field_text(key)}
         changed = False
         for key, value in values.items():
             if key not in self.specs:
@@ -461,6 +688,7 @@ class StructuredPromptPanel(QWidget):
                         state.get('subjects', {}).get(key, '') if key.startswith(('reference:', 'subject:')) else
                         state.get('prompts', {}).get(key, ''))
             if value != previous:
+                self.defer_sync(self.editor)
                 self.edit(key, value)
                 changed = True
         if changed and self.review._applying:
@@ -468,18 +696,126 @@ class StructuredPromptPanel(QWidget):
             state = self.state()
             records = [{**s.to_dict(), 'prompt': state['prompts'].get(s.id, s.prompt)} for s in self.segments()]
             spans = document_parts(layout_for(self.owner.workspace_definition), state.get('global', ''), records, self.subjects(), state.get('fields', {}))
+            spans = self.with_examples(spans)
             self.editor.set_parts(spans)
             self.document_spans = spans
         if changed:
             text = self.editor._text
+            if self.pending_editor is self.editor:
+                self.owner.minimax_prompt_text = text
+                return
             self.state()['last_render'] = text
             with QSignalBlocker(self.owner.unified_prompt):
                 self.owner.unified_prompt.setPlainText(text)
             self.owner.minimax_prompt_text = text
 
+    def show_hovered_reference(self):
+        from PySide6.QtGui import QCursor
+        editor = self.hover_editor
+        viewport = editor.viewport()
+        point = viewport.mapFromGlobal(QCursor.pos())
+        if editor.isVisible() and viewport.rect().contains(point):
+            self.show_subject_tip(editor, point)
+
+    def show_subject_tip(self, editor, point):
+        from .subject_tooltips import LINK, SPEAKER, link_at, linked_definition, linked_image_slots, subject_tip
+        if not self.owner.workspace_engine.startswith('minimax_'):
+            return False
+        for card in (self.reference_card, self.reference_tip):
+            if card.isVisible() and card.editor is editor and card.anchor.contains(editor.viewport().mapToGlobal(point)):
+                return True
+        cursor = editor.cursorForPosition(point)
+        rect = editor.cursorRect(cursor)
+        if abs(rect.top() - point.y()) > editor.fontMetrics().height():
+            return False
+        block = cursor.block()
+        offset = cursor.position() - block.position()
+        context = self.owner.minimax_prompt_text + '\n' + block.text()
+        offset_chars = len(passage(block.text(), 0, offset))
+        key = link_at(block.text(), offset_chars)
+        if key is None and offset_chars and rect.left() > point.x():
+            key = link_at(block.text(), offset_chars - 1)
+            if key:
+                offset_chars -= 1
+        if key is None and editor is not self.editor:
+            return False
+        references = self.owner.active_reference_images()
+        segments = self.segments()
+        subject = linked_definition(key, self.specs, self.state(), segments, references, context=context)
+        if subject is None and key is None and editor is self.editor and self.review.editor is None:
+            field = self.editor.section_at(cursor.position())
+            spec = self.specs.get(field['key']) if field else None
+            if spec and spec['scope'] == 'subjects':
+                subject = (spec['record'] or {}, self.editor.field_text(spec['key']))
+        if subject is None:
+            return False
+        thumbnails = {index: slot.preview.pixmap()
+                      for index, slot in enumerate(self.owner.minimax_panel.reference_targets)
+                      if index < len(references) and references[index]
+                      and slot.value == references[index]}
+        anchor = rect.adjusted(-4, 0, 4, 0)
+        for match in LINK.finditer(block.text()):
+            if match.start() <= offset_chars < match.end():
+                for boundary in match.span():
+                    cursor.setPosition(block.position() + length(block.text()[:boundary]))
+                    edge = editor.cursorRect(cursor)
+                    if edge.top() == rect.top():
+                        anchor = anchor.united(edge)
+                break
+        anchor.translate(editor.viewport().mapToGlobal(anchor.topLeft()) - anchor.topLeft())
+        record, definition = subject
+        if key is None or record.get('definition_only'):
+            self.reference_card.dismiss()
+            self.reference_tip.show_for(editor, anchor, subject_tip(*subject, segments, references, thumbnails))
+            return True
+        self.reference_tip.dismiss()
+        kind = key[0]
+        if kind == 'picture':
+            self.reference_card.show_picture(editor, anchor, record, segments, references)
+        elif kind in {'video', 'audio', 'vocal'} and (record.get('path') or kind == 'video'):
+            self.reference_card.show_media(editor, anchor, 'vocal' if kind == 'audio' else kind,
+                                           record, definition, segments, thumbnails.get(record.get('reference_slot')))
+        else:
+            if kind == 'subject':
+                speakers = {pair[2] for pair in SPEAKER.finditer(context) if int(pair[1]) == key[1]}
+                if len(speakers) == 1:
+                    record = {**record, 'display_name': f'Subject {key[1]} (S{next(iter(speakers))})'}
+            edit_key = record.get('edit_key')
+            def edit():
+                self.owner.unified_prompt_dock.show()
+                self.owner.unified_prompt_dock.raise_()
+                self.editor.select_section(edit_key, reveal=True)
+                field = next((span for span in self.editor.ranges if span['key'] == edit_key), None)
+                if field:
+                    cursor = self.editor.textCursor()
+                    cursor.setPosition(self.editor.view_position(field['start']))
+                    self.editor.setTextCursor(cursor)
+                self.editor.setFocus()
+            image = next((thumbnails[index] for index in linked_image_slots(definition, segments, references)
+                          if index in thumbnails and not thumbnails[index].isNull()), None)
+            self.reference_card.show_definition(editor, anchor, 'subject' if kind == 'subject' else 'vocal',
+                                                record, definition, image, edit if edit_key else None)
+        return True
+
     def eventFilter(self, watched, event):
         from PySide6.QtCore import QEvent
         from .effects_library import MIME as EFFECT_MIME
+        if event.type() == QEvent.Type.FocusOut and watched is self.pending_editor:
+            self.flush_sync()
+        if event.type() == QEvent.Type.MouseMove and not event.buttons():
+            for editor in (self.editor, self.owner.segment_prompt, self.owner.intent_segment_prompt):
+                if watched is editor.viewport():
+                    self.hover_editor = editor
+                    self.hover_timer.start()
+                    break
+        if event.type() == QEvent.Type.ToolTip:
+            for editor in (self.editor, self.owner.segment_prompt, self.owner.intent_segment_prompt):
+                if watched is editor.viewport():
+                    if self.show_subject_tip(editor, event.pos()):
+                        return True
+                    self.reference_tip.dismiss()
+                    self.reference_card.dismiss()
+                    break
         if watched is self.editor.viewport() and event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop) and event.mimeData().hasFormat(EFFECT_MIME):
             section = self.editor.section_at(self.editor.cursorForPosition(event.position().toPoint()).position())
             if section is None or self.owner.ai_busy:
@@ -493,7 +829,10 @@ class StructuredPromptPanel(QWidget):
             return self.owner.eventFilter(watched, event)
         return super().eventFilter(watched, event)
 
-    def sync_segment_edit(self, segment):
+    def sync_segment_edit(self, segment, editor):
+        self.defer_sync(editor)
+        if self.pending_editor is editor:
+            return
         state = self.state()
         if 'global' not in state:
             self.refresh()
@@ -508,12 +847,17 @@ class StructuredPromptPanel(QWidget):
             return
         state = self.state()
         if text is None: text = self.editor.field_text(key)
+        if not self.review.staged or self.review.editor is None:
+            state.get('pending_changes', {}).pop(key, None)
+            if state.get('pending_unified_section') == key:
+                state.pop('pending_unified_section', None)
         if key == 'global':
             state['global'] = text
         elif key.startswith('field:'):
             state['fields'][key.removeprefix('field:')] = text
         elif key.startswith(('reference:', 'subject:')):
             state['subjects'][key] = text
+            state.get('suggested_definitions', {}).pop(key, None)
             pending = state.get('pending_reference_definitions', [])
             if key in pending:pending.remove(key)
             if not pending:state.pop('reference_definition_error', None)
@@ -522,10 +866,14 @@ class StructuredPromptPanel(QWidget):
             segment = next((s for s in self.owner.segments if s.id == key), None)
             if segment:
                 segment.prompt = text; state['sources'][key] = text
-                if self.owner.current_segment() is segment:
-                    self.owner.refresh_segment_prompt_box(self.owner.timeline.currentRow())
-                self.owner.refresh_text_segment_previews()
-        self.owner.mark_dirty(); self.schedule()
+                if self.pending_editor is not self.editor:
+                    if self.owner.current_segment() is segment:
+                        self.owner.refresh_segment_prompt_box(self.owner.timeline.currentRow())
+                    self.owner.refresh_text_segment_preview(segment)
+                else:
+                    self.preview_segments[key] = segment
+        self.owner.mark_dirty(prompt_edit=True)
+        self.schedule()
 
     def edit_time(self, sid, end):
         if self.updating or self.owner.ai_busy:
@@ -617,42 +965,6 @@ class StructuredPromptPanel(QWidget):
             for field in ('prompts', 'sources'):state.get(field, {}).pop(key, None)
         owner.mark_dirty(); self.refresh()
 
-    def generate_references(self, slot=None):
-        owner = self.owner
-        if owner.ai_busy or not owner.unified_workspace:return
-        self.refresh()
-        state = self.state()
-        selected = [dict(item, prompt=state.get('subjects', {}).get(item['id'], item['prompt']))
-                    for item in self.subjects() if slot is None or item.get('reference_slot') == slot]
-        if not selected:
-            self.status.setText('Add reference media or a subject definition first.'); return
-        credentials = owner.ai_credentials()
-        if not credentials:return
-        from .prompt_references import generate_definitions
-        segments = copy.deepcopy(self.segments()); references = copy.deepcopy(owner.active_reference_images())
-        snapshot = (owner.workspace_revision, owner.current_project_id, owner.project_type, owner._active_render_group)
-        def finished(result):
-            owner.set_ai_controls_enabled(True)
-            current = (owner.workspace_revision, owner.current_project_id, owner.project_type, owner._active_render_group)
-            if current != snapshot or references != owner.active_reference_images() or [s.to_dict() for s in segments] != [s.to_dict() for s in self.segments()]:
-                self.status.setText('References changed; generated definitions were discarded.'); return
-            live = self.state()
-            if any(live.get('subjects', {}).get(item['id'], item['prompt']) != item['prompt'] for item in selected):
-                self.status.setText('Definitions changed; generated definitions were discarded.'); return
-            live.setdefault('subjects', {}).update(result)
-            for index in {item['reference_slot'] for item in selected if item.get('reference_slot') is not None}:
-                value = dict(owner.minimax_reference_images[index])
-                for item in selected:
-                    if item.get('reference_slot') == index:
-                        field = 'audio_description' if item.get('media_kind') == 'audio' and value.get('kind') == 'video' and not value.get('audio_only') else 'description'
-                        value[field] = result[item['id']]
-                owner.set_minimax_reference_image(index, value)
-            owner.mark_dirty(); self.refresh()
-            self.status.setText('Reference definitions updated.')
-        owner.start_ai_worker(generate_definitions,
-            (segments, references, selected, *credentials, owner.settings.value('api_timeout', 400, int)),
-            'Generating reference definitions…', finished, review_text=False)
-
     def reassessment_document(self):
         state = self.state()
         document = {'global': state.get('global', '')}
@@ -672,63 +984,77 @@ class StructuredPromptPanel(QWidget):
 
     def reassess_references(self):
         owner = self.owner
-        if owner.ai_busy or not owner.unified_workspace:return
+        if (owner.ai_busy or self.definition_running or owner._loading or owner.render_queue.closing
+                or not owner.unified_workspace or owner.prompt_only_workspace):
+            return
         self.refresh()
         credentials = owner.ai_credentials()
-        if not credentials:return
-        if self.state().get('pending_reference_definitions'):
-            self.state().pop('reference_definition_error', None)
-            self.reassess_after_definitions = self.definition_context()
-            self.definition_timer.start(0); self.update_reference_flag(); return
-        from .prompt_references import reassess_references, reference_roster
-        document = copy.deepcopy(self.reassessment_document())
-        roster = reference_roster([dict(item, prompt=document[item['id']]) for item in self.subjects()])
-        references = copy.deepcopy(owner.active_reference_images())
-        segments = [s.to_dict() for s in self.segments()]
-        snapshot = (owner.workspace_revision, owner.current_project_id, owner.project_type, owner._active_render_group)
-        changes = copy.deepcopy(self.state().get('reference_changes', []))
-        def finished(updates):
-            owner.set_ai_controls_enabled(True)
-            current = (owner.workspace_revision, owner.current_project_id, owner.project_type, owner._active_render_group)
-            if snapshot == current:self.refresh()
-            if (snapshot != current or references != owner.active_reference_images() or
-                    segments != [s.to_dict() for s in self.segments()] or document != self.reassessment_document()):
-                self.status.setText('Prompt or references changed; reassessment was discarded.'); return
-            state = self.state()
-            updates = {key: text for key, text in updates.items() if text != document[key]}
-            state['reference_reassessment_backup'] = {key: document[key] for key in updates}
-            timeline_changed = references_changed = False
-            for key, text in updates.items():
-                if key == 'global':state['global'] = text
-                elif key.startswith('field:'):state['fields'][key.removeprefix('field:')] = text
-                elif key.startswith('timeline:'):
-                    sid, field = key.removeprefix('timeline:').rsplit(':', 1)
-                    segment = next(item for item in self.segments() if item.id == sid)
-                    setattr(segment, field, text); timeline_changed = True
-                    if field == 'prompt':state['sources'][sid] = text
-                elif key.startswith('media:'):
-                    _, slot, field = key.split(':', 2)
-                    owner.minimax_reference_images[int(slot)][field] = text; references_changed = True
-                elif key in ('source:global', 'source:intent'):
-                    editor = owner.global_prompt if key == 'source:global' else owner.intent
-                    blocked = editor.blockSignals(True)
-                    try:editor.setPlainText(text)
-                    finally:editor.blockSignals(blocked)
-                elif key.startswith(('reference:', 'subject:')):state['subjects'][key] = text
-                else:state['prompts'][key] = text
-            # All surfaces were reassessed together; source synchronization must
-            # not replace the independently returned Unified passages afterward.
-            state['global_source'] = dict(production=owner.global_prompt.toPlainText(), intent=owner.intent.toPlainText())
-            for subject in self.subjects():state['subject_sources'][subject['id']] = subject['prompt']
-            if timeline_changed:
-                owner.refresh_segment_prompt_box(owner.timeline.currentRow())
-                owner.refresh_text_segment_previews()
-            if references_changed:owner.minimax_panel.refresh_references()
-            owner.mark_dirty(); self.refresh()
-            state['reference_changes'] = []
-            state['references_need_reassessment'] = False
-            self.update_reference_flag()
-            self.status.setText(f'References reassessed · {len(updates)} fields updated.' if updates else 'References are consistent; prompt unchanged.')
-        owner.start_ai_worker(reassess_references,
-            (document, roster, changes, *credentials, owner.settings.value('api_timeout', 400, int)),
-            'Reassessing reference usage with minimal prompt edits…', finished, review_text=False)
+        if not credentials:
+            return
+        # This button is the only entry point for pending definitions. Restoring
+        # a project or refreshing the editor only restores the flag.
+        state = self.state()
+        state.pop('reference_definition_error', None)
+        current = {item['id']: item for item in self.subjects()}
+        pending = state.setdefault('pending_reference_definitions', [])
+        pending[:] = [key for key in pending if key in current]
+        from .prompt_references import review_changed_references
+        from .ui import BackgroundWorker
+        snapshot = self.reassessment_snapshot()
+        document = snapshot[3]
+        subjects = [dict(item, prompt=document[item['id']]) for item in current.values()]
+        prompts = owner.workspace_definition.get('generation_prompts', {})
+        instructions = {name: prompts.get(name, '') for name in ('reference_definitions', 'reference_reassessment')}
+        cancel = threading.Event()
+        args = (copy.deepcopy(self.segments()), snapshot[1], subjects, tuple(pending), document,
+                copy.deepcopy(state.get('reference_changes', [])), instructions, *credentials,
+                owner.settings.value('api_timeout', 400, int), cancel)
+        worker = BackgroundWorker(review_changed_references, args, cancel)
+        activity = owner.task_activity.begin("Writing", "Reassess references")
+        self.definition_job = dict(worker=worker, snapshot=snapshot, cancel=cancel, activity=activity)
+        worker.signals.finished.connect(self.definition_finished)
+        worker.signals.failed.connect(self.definition_failed)
+        self.update_reference_flag()
+        self.reference_pool.start(worker)
+
+    def apply_reference_edits(self, document, updates):
+        owner = self.owner
+        state = self.state()
+        updates = {key: text for key, text in updates.items() if text != document[key]}
+        state['reference_reassessment_backup'] = {key: document[key] for key in updates}
+        timeline_changed = references_changed = False
+        for key, text in updates.items():
+            if key == 'global':state['global'] = text
+            elif key.startswith('field:'):state['fields'][key.removeprefix('field:')] = text
+            elif key.startswith('timeline:'):
+                sid, field = key.removeprefix('timeline:').rsplit(':', 1)
+                segment = next(item for item in self.segments() if item.id == sid)
+                setattr(segment, field, text); timeline_changed = True
+                if field == 'prompt':state['sources'][sid] = text
+            elif key.startswith('media:'):
+                _, slot, field = key.split(':', 2)
+                owner.minimax_reference_images[int(slot)][field] = text; references_changed = True
+            elif key in ('source:global', 'source:intent'):
+                editor = owner.global_prompt if key == 'source:global' else owner.intent
+                blocked = editor.blockSignals(True)
+                try:editor.setPlainText(text)
+                finally:editor.blockSignals(blocked)
+            elif key.startswith(('reference:', 'subject:')):state['subjects'][key] = text
+            else:state['prompts'][key] = text
+        # All surfaces were reassessed together; source synchronization must
+        # not replace the independently returned Unified passages afterward.
+        state['global_source'] = dict(production=owner.global_prompt.toPlainText(), intent=owner.intent.toPlainText())
+        for subject in self.subjects():state['subject_sources'][subject['id']] = subject['prompt']
+        if timeline_changed:
+            owner.refresh_segment_prompt_box(owner.timeline.currentRow())
+            owner.refresh_text_segment_previews()
+        if references_changed:owner.minimax_panel.refresh_references()
+        state.pop('pending_reference_definitions', None)
+        state.pop('draft_reference_rows', None)
+        state.pop('suggested_definitions', None)
+        state.pop('reference_inventory', None)
+        owner.mark_dirty(); self.refresh()
+        state['reference_changes'] = []
+        state['references_need_reassessment'] = False
+        self.update_reference_flag()
+        self.status.setText(f'References reassessed · {len(updates)} fields updated.' if updates else 'References are consistent; prompt unchanged.')

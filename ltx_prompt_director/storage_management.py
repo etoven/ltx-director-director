@@ -232,7 +232,7 @@ def apply_pending_setup(roots=None,settings=None):
                 replacement=destination.with_name('.'+destination.name+'.'+uuid.uuid4().hex+'.tmp')
                 try:
                     with archive.open(member) as source,replacement.open('wb') as target:shutil.copyfileobj(source,target,1024*1024)
-                    if destination.suffix.lower() in ('.json','.ltxd'):
+                    if destination.suffix.lower() in ('.json','.ltxd') and destination.name!='Revision.json':
                         try:
                             parsed=json.loads(replacement.read_text('utf-8'))
                             replacement.write_text(json.dumps(rebase_paths(parsed,mappings),ensure_ascii=False,indent=2)+'\n')
@@ -253,6 +253,8 @@ def apply_pending_setup(roots=None,settings=None):
                     shutil.copyfile(source, destination)
                 return destination
 
+            from .storage_cleanup import rebuild_index
+            rebuild_index(data/'projects')
             for destination, relative in records:
                 try:
                     document = json.loads(destination.read_bytes())

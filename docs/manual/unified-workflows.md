@@ -10,6 +10,12 @@ Global and Segment are independent dockable panels. MiniMax additionally offers 
 | MiniMax · Standard | Supplied skill conventions for T2VA, I2VA, FL2VA and L2VA, with project variables |
 | MiniMax · Full | Supplied six-section reference skill, including companion camera, speech and sound rules |
 
+## Navigate and clear prompts
+
+Click inside a Unified section to bring its heading into view. In long sections the clicked line stays visible. Timed sections also highlight and center the corresponding timeline segment. Press **Ctrl+F** in Unified, Global or Segment to search that editor. **Enter** and **Shift+Enter** move forward and back, wrapping at the ends. **Esc** closes search.
+
+The Unified toolbar contains Quick Fix, Generate, Refine, Copy, Clear and Help. Hover over an icon for its name. The trash can clears all editable Unified sections in the current group after confirmation. The section headings, timeline, media and separate Global and Segment drafts stay in place.
+
 ## Refine a prompt on its own
 
 Choose **Generic Prompt Refine** from Project Type. Write or paste a production prompt, then click **Refine**. No media or segments are required. The editor fills the workspace; timeline, conditioning, segment timing, reference media and Director’s Intent controls are hidden.
@@ -29,6 +35,23 @@ Unified uses one continuous text area and one scrollbar. Typing in Segment updat
 The template defines the headings, spacing and section order. Edit the prompt content in Unified; fixed headings, timestamps and separators remain protected, but can be selected and copied. The toolbar follows the section selected by your cursor or timeline: use its Start/End fields when the template includes timing, or **×** to remove the selected timeline section or definition. **+** adds a timeline section, subject definition or media reference. Spelling suggestions and inline refinement review stay in the same editor.
 
 ![One Unified Prompt editor with a selected timeline passage and section controls above it](images/unified-continuous-editor.png)
+
+Open the **Prompt Writing Guide** with the help icon in the Global, Segment,
+or Unified toolbar. Empty Unified fields show short examples drawn from the workspace’s prompt-writing
+guide. These are visual hints that disappear when you type and stay out of
+copied, saved, and generated prompt text.
+
+Hover over a MiniMax subject label such as `<Subject 3>` in Unified or Segment
+to see its definition and any linked Reference Media thumbnails. Speaker
+labels such as `(S1)` identify vocal sources. A tooltip connects a vocal source
+to a subject only when the prompt explicitly pairs them.
+`<Picture N>` and `<Video N>` point to their source entries.
+
+Segment Generate and Refine show an animated banner on the requested segment.
+When a proposal arrives, use the inline review controls to approve or deny
+changes. You can switch segments or projects during a request or review.
+Return to its original segment or Unified draft to pick up the pending diff.
+
 
 Generate and Refine fill explicitly named template variables. Complete authored action, appearance, dialogue and sound details take priority over word-count guidance. Prompt-only refinement retains its standalone editor and annotations.
 

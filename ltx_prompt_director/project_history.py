@@ -35,11 +35,10 @@ class ProjectHistory(QObject):
     def eventFilter(self, watched, event):
         # Project editors would otherwise consume these shortcuts in their local text history.
         if (event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
-                and event.modifiers() == Qt.KeyboardModifier.ControlModifier
-                and event.key() in (Qt.Key.Key_Z, Qt.Key.Key_Y)):
+                and any(QKeySequence(event.keyCombination()) == action.shortcut() for action in self.edit_actions)):
             event.accept()
             if event.type() == QEvent.Type.KeyPress:
-                self.step(event.key() == Qt.Key.Key_Y)
+                self.step(QKeySequence(event.keyCombination()) == self.edit_actions[1].shortcut())
             return True
         return super().eventFilter(watched, event)
 
@@ -57,10 +56,10 @@ class ProjectHistory(QObject):
         self.future.clear()
         self.current = self.state()
 
-    def changed(self):
+    def changed(self, *, typing=False):
         if not self.restoring:
             # One user action may emit several dirty signals as dependent controls update.
-            self.timer.start(0)
+            self.timer.start(600 if typing else 0)
 
     def record(self):
         self.timer.stop()

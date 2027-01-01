@@ -1,5 +1,6 @@
 """Dockable audio generators and shared onboarding / settings controls."""
 from __future__ import annotations
+from .director_controls import ActionButton, DirectorComboBox
 import copy
 import json
 from pathlib import Path
@@ -13,7 +14,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, Q
     QSlider, QTabWidget, QDockWidget)
 
 from .file_dialogs import choose_document_open, choose_directory
-from .audio_generation import NAMES, KEY, load_audio_settings, setup_audio, generate_audio, music_workflow
+from .audio_generation import (NAMES, KEY, load_audio_settings, read_audio_overrides,
+                               resolve_audio_config, setup_audio, generate_audio, music_workflow)
 
 
 def show_status(panel, message):
@@ -26,10 +28,10 @@ class AudioModelsPanel(QWidget):
     def __init__(self, owner, parent=None):
         super().__init__(parent); self.owner = owner; self.fields = {}; self.busy = False
         outer = QVBoxLayout(self)
-        note = QLabel('Set up each audio engine independently, or point to an existing Python environment and model files. Downloads run in the background.')
+        note = QLabel('Set up each audio engine independently, or point to an existing Python environment and model files. Leave a location blank to use the shown profile default. Downloads run in the background.')
         note.setWordWrap(True); outer.addWidget(note);self.note=note
         self.tabs = QTabWidget(); outer.addWidget(self.tabs)
-        values = load_audio_settings(owner.settings)
+        values = read_audio_overrides(owner.settings.value(KEY, "{}"))
         for kind, name in NAMES.items():
             page = QWidget(); form = QFormLayout(page); self.tabs.addTab(page, name)
             fields = {}; self.fields[kind] = fields
@@ -37,25 +39,37 @@ class AudioModelsPanel(QWidget):
             if kind == 'music':
                 keys += [('encoder', 'Text encoder'), ('vae', 'Audio VAE')]
             for key, label in keys:
-                field = QLineEdit(str(values[kind][key])); fields[key] = field
+                field = QLineEdit(str(values[kind].get(key) or "")); fields[key] = field
                 if kind == 'foley' and key == 'model':
                     field.setToolTip('Stable Audio 3 model name: small-sfx, small-sfx-base, or medium')
                 row = QHBoxLayout(); row.addWidget(field)
                 if not (kind == 'foley' and key == 'model'):
-                    browse = QPushButton('…'); browse.setFixedWidth(32)
+                    browse = ActionButton('…', compact=True); browse.setFixedWidth(32)
                     browse.clicked.connect(lambda _, f=field, folder=key == 'source' or (kind == 'dialog' and key == 'model'): self.browse(f, folder))
                     row.addWidget(browse)
                 form.addRow(label, row)
-            device = QComboBox(); device.addItems(['cuda', 'cpu']); device.setCurrentText(values[kind].get('device', 'cuda'))
+            device = DirectorComboBox(); device.addItems(['cuda', 'cpu']); device.setCurrentText(values[kind].get('device', 'cuda'))
             fields['device'] = device; form.addRow('Device', device)
             controls = QHBoxLayout()
             for label, download in [('Prepare engine', False), ('Download models', True)]:
-                button = QPushButton(label); button.clicked.connect(lambda _, k=kind, d=download: self.prepare(k, d)); controls.addWidget(button)
+                button = ActionButton(label); button.clicked.connect(lambda _, k=kind, d=download: self.prepare(k, d)); controls.addWidget(button)
             form.addRow(controls)
+            self.update_defaults(kind)
+            fields['source'].textChanged.connect(lambda _text, k=kind: self.update_defaults(k))
         self.status = QLabel(); self.status.setWordWrap(True); outer.addWidget(self.status); outer.addStretch()
 
+    def update_defaults(self, kind):
+        fields = self.fields[kind]
+        defaults = resolve_audio_config(kind, {'source': fields['source'].text()})
+        for key, field in fields.items():
+            if isinstance(field, QLineEdit):
+                field.setPlaceholderText(defaults[key])
+                if key != 'model' or kind != 'foley':
+                    field.setToolTip('Profile default · ' + defaults[key])
+
     def browse(self, field, folder):
-        path = choose_directory(self, 'Choose folder', field.text()) if folder else choose_document_open(self, 'Choose file', field.text(), 'All files (*)')
+        start = field.text().strip() or field.placeholderText()
+        path = choose_directory(self, 'Choose folder', start) if folder else choose_document_open(self, 'Choose file', start, 'All files (*)')
         if path:
             field.setText(path)
 
@@ -72,16 +86,19 @@ class AudioModelsPanel(QWidget):
             return
         self.busy = True; self.setEnabled(False); self.status.setText('Preparing ' + NAMES[kind] + '…')
         self.save()
-        def finished(config):
-            values = load_audio_settings(self.owner.settings); values[kind] = config
-            self.owner.settings.setValue(KEY, json.dumps(values)); self.owner.queue_settings_sync()
+        def finished(_config):
+            if not download:
+                settings = self.owner.settings
+                values = read_audio_overrides(settings.value(KEY, '{}'))
+                values[kind]['python'] = ''
+                settings.setValue(KEY, json.dumps(values))
+                self.owner.queue_settings_sync()
             from shiboken6 import isValid
             if not isValid(self):
                 return
             self.busy = False; self.setEnabled(True)
-            for key, field in self.fields[kind].items():
-                if isinstance(field, QLineEdit):
-                    field.setText(str(config[key]))
+            if not download:
+                self.fields[kind]['python'].clear()
             self.status.setText('Model files ready.' if download else 'Engine ready. Download its model files next.')
         def failed(message):
             from shiboken6 import isValid
@@ -100,6 +117,8 @@ class AudioGenerationPanel(QWidget):
         outer = QVBoxLayout(self); outer.setContentsMargins(8, 6, 8, 6)
         self.prompt = QTextEdit(); self.prompt.setAcceptRichText(False); self.prompt.setMinimumHeight(80)
         self.prompt.setPlaceholderText('Write the dialogue to speak…' if kind == 'dialog' else 'Describe the sound, texture and environment…' if kind == 'foley' else 'Describe the music, vocals, instruments and arrangement…')
+        from .boilerplate import insert_button
+        outer.addWidget(insert_button(owner.settings, lambda: self.prompt, [(kind, '')]))
         outer.addWidget(self.prompt, 1)
         form = QFormLayout(); outer.addLayout(form)
         self.sample = QLineEdit(); self.language = QComboBox()

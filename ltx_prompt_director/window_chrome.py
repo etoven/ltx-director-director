@@ -1,4 +1,5 @@
 """Integrated application header using desktop icons and native Qt window actions."""
+from .menu_strings import MENU_TEXT
 from pathlib import Path
 import os
 import re
@@ -177,12 +178,12 @@ class WindowChrome(QObject):
         menu.setToolTipsVisible(True)
         self.owner.add_project_save_actions(menu)
         menu.addSeparator()
-        restore=menu.addAction(self.icons['restore'],'Restore',self.owner.showNormal)
+        restore=menu.addAction(self.icons['restore'],MENU_TEXT['windowchrome_restore'],self.owner.showNormal)
         restore.setEnabled(self.owner.isMaximized() or self.owner.isMinimized())
-        menu.addAction(self.icons['minimize'],'Minimize',self.owner.showMinimized)
-        maximize=menu.addAction(self.icons['maximize'],'Maximize',self.owner.showMaximized)
+        menu.addAction(self.icons['minimize'],MENU_TEXT['windowchrome_minimize'],self.owner.showMinimized)
+        maximize=menu.addAction(self.icons['maximize'],MENU_TEXT['windowchrome_maximize'],self.owner.showMaximized)
         maximize.setEnabled(not self.owner.isMaximized())
-        menu.addSeparator();menu.addAction(self.icons['close'],'Close',self.owner.close)
+        menu.addSeparator();menu.addAction(self.icons['close'],MENU_TEXT['windowchrome_close'],self.owner.close)
         menu.exec(point)
 
     def eventFilter(self,watched,event):

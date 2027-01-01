@@ -1,5 +1,6 @@
 """Portable mixed reference-media drop targets for the MiniMax editor."""
 from __future__ import annotations
+from .menu_strings import MENU_TEXT
 from .file_dialogs import choose_document_open
 
 import base64
@@ -44,10 +45,10 @@ class MiniMaxReferenceSlot(QFrame):
             button.setObjectName("copyButton")
             button.clicked.connect(callback)
             row.addWidget(button)
-        self.export_action = QAction("Export Media", self)
+        self.export_action = QAction(MENU_TEXT['minimaxreferenceslot_export_media'], self)
         self.export_action.setEnabled(False)
         self.export_action.triggered.connect(lambda: self.export_requested.emit())
-        self.clear_action = QAction("Clear", self)
+        self.clear_action = QAction(MENU_TEXT['minimaxreferenceslot_clear'], self)
         self.clear_action.setEnabled(False)
         self.clear_action.triggered.connect(self.clear)
         layout.addLayout(row)

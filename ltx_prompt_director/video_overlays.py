@@ -1,6 +1,8 @@
 """Shared hover and fade behavior for the dock and fullscreen transport."""
-from PySide6.QtCore import QObject, QEasingCurve, QEvent, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QObject, QEasingCurve, QEvent, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QGraphicsOpacityEffect, QWidget
+
+from .motion import Motion
 
 
 OVERLAY_STYLE = """
@@ -51,9 +53,8 @@ class VideoControlOverlay(QObject):
             frame.setGraphicsEffect(effect)
             frame.hide()
             self.effects.append(effect)
-        self.fade = QVariantAnimation(self)
-        self.fade.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.fade.valueChanged.connect(self.set_opacity)
+        self.fade = Motion(self, surface=surface, easing=QEasingCurve.Type.OutCubic)
+        self.fade.value_changed.connect(self.set_opacity)
         self.fade.finished.connect(self.finish_fade)
         self.idle = QTimer(self)
         self.idle.setSingleShot(True)
@@ -142,16 +143,13 @@ class VideoControlOverlay(QObject):
         self.animate(0, 240)
 
     def animate(self, opacity, duration):
-        if self.fade.state() == QVariantAnimation.State.Running and self.fade.endValue() == opacity:
+        if self.fade.running and self.fade.last == opacity:
             return
         current = self.effects[0].opacity()
         self.fade.stop()
         if current == opacity:
             return
-        self.fade.setDuration(duration)
-        self.fade.setStartValue(current)
-        self.fade.setEndValue(float(opacity))
-        self.fade.start()
+        self.fade.start(duration=duration, start=current, end=float(opacity))
 
     def set_opacity(self, opacity):
         for effect in self.effects:

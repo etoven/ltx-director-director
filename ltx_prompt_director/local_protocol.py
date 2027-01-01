@@ -2,6 +2,9 @@
 import contextlib
 import json
 import sys
+import threading
+
+_WRITE_LOCK = threading.Lock()
 
 _OUTPUT = sys.stdout
 _TERMINAL = None
@@ -25,8 +28,9 @@ def emit(kind, **values):
     if _TERMINAL is not None and kind in ('result','error'):
         _TERMINAL.append(dict(kind=kind,**values));return
     if _JOB_ID is not None:values['job_id']=_JOB_ID
-    _OUTPUT.write('DIRECTOR_EVENT ' + json.dumps({'kind': kind, **values}, ensure_ascii=False) + '\n')
-    _OUTPUT.flush()
+    with _WRITE_LOCK:
+        _OUTPUT.write('DIRECTOR_EVENT ' + json.dumps({'kind': kind, **values}, ensure_ascii=False) + '\n')
+        _OUTPUT.flush()
 
 
 def progress(message, percent=None, eta=None, **metrics):

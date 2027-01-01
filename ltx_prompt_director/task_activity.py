@@ -1,13 +1,14 @@
 """Status-bar activity across Director's background workers."""
 
 from dataclasses import dataclass, field
+from collections import Counter
 from itertools import count
 from time import monotonic
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QFrame, QHeaderView, QLabel, QToolButton,
+from PySide6.QtWidgets import (QDialog, QFrame, QHeaderView, QHBoxLayout, QLabel, QProgressBar, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from .render_queue import ACTIVE_STATES
@@ -55,6 +56,7 @@ class Task:
     key: str = ""
     created: float = field(default_factory=monotonic)
     export_path: str = ""
+    disk: bool = False
 
     def progress_text(self):
         if self.percent is not None and self.state in {"Running", "Rendering"}:
@@ -74,13 +76,15 @@ class TaskActivity(QToolButton):
         self.ids = count(1)
         self.tasks = {}
         self.export_notices = {}
-        self.render_keys = {}
+        self.active_renders = set()
+        self.render_results = Counter()
         self.tracking = set()
         self.hidden = set()
         self.dismissed_exports = set()
         self.desktop = DesktopNotifications(self)
         self.desktop.dismissed.connect(self.dismiss)
         self.desktop.activated.connect(self.open_from_desktop)
+        self.desktop.report_requested.connect(self.open_organization_report)
         self.phase = 0
         self.animation = QTimer(self, interval=55)
         self.animation.timeout.connect(self.advance_icon)
@@ -95,11 +99,31 @@ class TaskActivity(QToolButton):
         self.tree.setHeaderLabels(["Task", "Progress", "Stage"])
         self.tree.setRootIsDecorated(False)
         self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self.tree.setColumnWidth(2, 145)
         layout.addWidget(self.tree)
+        self.organization = QToolButton()
+        self.organization.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.organization.setCheckable(True)
+        self.organization.setArrowType(Qt.RightArrow)
+        self.organization.hide()
+        layout.addWidget(self.organization)
+        self.organization_detail = QLabel()
+        self.organization_detail.setTextFormat(Qt.PlainText)
+        self.organization_detail.setWordWrap(True)
+        self.organization_detail.hide()
+        layout.addWidget(self.organization_detail)
+        self.organization_state = ''
+        self.open_report = QToolButton()
+        self.open_report.setText('Open organization report…')
+        self.open_report.setToolTip('View the saved report, including paths of unassigned jobs')
+        self.open_report.clicked.connect(self.open_organization_report)
+        self.open_report.hide()
+        layout.addWidget(self.open_report)
+        self.organization.toggled.connect(self.expand_organization)
         self.empty = QLabel("No background tasks")
         layout.addWidget(self.empty)
         self.clicked.connect(self.toggle_popup)
@@ -107,9 +131,44 @@ class TaskActivity(QToolButton):
         self.sync_queue()
         self.refresh()
 
-    def begin(self, domain, title, *, export_path=""):
+    def open_organization_report(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from .project_paths import library
+        path = library() / 'RevisionMigration.json'
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.open_from_desktop()
+            self.organization.setChecked(True)
+            self.organization_detail.setText('Could not open the report. Find it at '+str(path))
+
+    def expand_organization(self,checked):
+        self.organization.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
+        self.organization_detail.setVisible(checked)
+        self.open_report.setVisible(checked)
+        if self.popup.isVisible():
+            self.popup.adjustSize()
+            available = self.screen().availableGeometry()
+            self.popup.move(max(available.x(), self.mapToGlobal(QPoint(self.width(),0)).x()-self.popup.width()),
+                            max(available.y(), self.mapToGlobal(QPoint(0,0)).y()-self.popup.height()))
+
+    def organization_report(self, stats):
+        self.organization_state = stats['status']
+        self.organization.setText('Project organization · '+stats['status'])
+        lines = [f"Projects {stats['projects']} · Groups {stats['groups']} · Working files {stats['assets']}",
+                 f"Jobs organized {stats['jobs']} · Incomplete {stats['incomplete']} · Outputs recovered {stats['recovered']}",
+                 f"{stats['duplicates']} duplicates · {stats['reclaimed']/1048576:.1f} MiB removed",
+                 f"{len(stats['deferred'])} deferred · {len(stats['unresolved'])} unresolved · {stats['review']} to review"]
+        if stats.get('folderUpdates'):
+            lines.append(f"Project folders updated {stats['folderUpdates']}")
+        for entry in stats['unresolved'][:3]:
+            lines.append(' · '.join(entry) if isinstance(entry,list) else str(entry))
+        self.organization_detail.setText('\n'.join(lines))
+        self.organization.show()
+        self.schedule_refresh()
+
+    def begin(self, domain, title, *, export_path="", disk=False):
         identifier = next(self.ids)
-        self.tasks[identifier] = Task(domain, title, key=f'task:{identifier}', export_path=export_path)
+        self.tasks[identifier] = Task(domain, title, key=f'task:{identifier}', export_path=export_path, disk=disk)
         QTimer.singleShot(2000, self, self.schedule_refresh)
         self.schedule_refresh()
         return identifier
@@ -122,22 +181,35 @@ class TaskActivity(QToolButton):
         percent = event.get("percent")
         if isinstance(percent, (int, float)):
             task.percent = max(0, min(100, percent))
+        elif "percent" in event:
+            task.percent = None
         task.detail = str(event.get("message") or event.get("stage") or "")
         self.schedule_refresh()
 
-    def finish(self, identifier, state="Complete"):
+    def finish(self, identifier, state="Complete", *, report=None):
         task = self.tasks.pop(identifier, None)
         if task:
             task.state = state
             task.detail = ""
-            self.remember_result(task)
+            if report is not None and task.title == ORGANIZE_PROJECTS:
+                self.tracking.discard(task.key)
+                if report.get('unchanged'):
+                    self.desktop.discard(task.key)
+                elif task.key not in self.hidden:
+                    summary = (f"{report['projects']} projects · {report['jobs']} jobs · "
+                               f"{len(report['deferred'])} deferred · {len(report['unresolved'])} unresolved · "
+                               f"{report['review']} to review")
+                    self.desktop.publish(task.key, task.domain, task.title, state, None, summary, False, report=True)
+                    self.desktop.flush()
+            else:
+                self.remember_result(task)
             self.hidden.discard(task.key)
             self.schedule_refresh()
 
     def remember_result(self, task):
         if task.key in self.hidden:
             return
-        if task.domain in {'Export', 'Backup'} or task.key in self.tracking:
+        if task.domain in {'Export', 'Backup'} or task.key in self.tracking or task.state == 'Failed':
             self.tracking.discard(task.key)
             if task.export_path:
                 self.export_notices[task.key] = task.export_path
@@ -147,7 +219,7 @@ class TaskActivity(QToolButton):
         self.desktop.discard(key)
         self.tracking.discard(key)
         active = next((job for job in self.tasks.values() if job.key == key), None)
-        if key in self.render_keys.values() or active:
+        if key == "render:activity" or active:
             self.hidden.add(key)
         path = self.export_notices.pop(key, '')
         if active and active.export_path:
@@ -159,28 +231,45 @@ class TaskActivity(QToolButton):
                 bar.clearMessage()
 
     def sync_queue(self):
+        waiting = running = 0
+        active_ids = set()
+        current = None
         for job in self.queue.jobs:
-            key = self.render_keys.get(job.id)
-            if job.state in ACTIVE_STATES:
-                if key is None:
-                    key = f'render:{job.id}:{next(self.ids)}'
-                    self.render_keys[job.id] = key
-                if key not in self.hidden:
-                    waiting = job.state == 'Waiting'
-                    stage = ('Waiting in queue' if waiting else
-                             job.render_stage[1] if job.state == 'Rendering' and job.render_stage else job.state)
-                    self.desktop.publish(key, 'Render', job.title, job.state,
-                                         None if waiting else job.percent, stage, True)
-            elif key is not None:
-                self.render_keys.pop(job.id)
-                if key not in self.hidden:
-                    self.desktop.publish(key, 'Render', job.title, job.state, job.percent, '', False)
-                self.hidden.discard(key)
-        present = {job.id for job in self.queue.jobs}
-        for job_id in self.render_keys.keys() - present:
-            key = self.render_keys.pop(job_id)
-            self.hidden.discard(key)
+            if job.state not in ACTIVE_STATES:
+                if job.id in self.active_renders:
+                    self.render_results[job.state] += 1
+                continue
+            active_ids.add(job.id)
+            if job.state == "Waiting":
+                waiting += 1
+            else:
+                running += 1
+                if current is None:
+                    current = job
+        self.active_renders = active_ids
+
+        key = "render:activity"
+        if active_ids:
+            if key not in self.hidden:
+                counts = f"{running} running · {waiting} waiting"
+                if current is None:
+                    stage = counts
+                else:
+                    detail = current.render_stage[1] if current.render_stage else current.state
+                    stage = f"{counts} · {current.title} · {detail}"
+                self.desktop.publish(key, "Render", "Render queue",
+                                     current.state if current else "Waiting",
+                                     current.percent if current is not None and running == 1 else None, stage, True)
+        else:
             self.desktop.discard(key)
+            self.hidden.discard(key)
+            if self.render_results:
+                state = "Finished with errors" if self.render_results["Failed"] else "Finished"
+                summary = " · ".join(f"{total} {status.lower()}"
+                                     for status, total in self.render_results.items() if total)
+                self.desktop.publish("render:summary", "Render", "Render queue", state,
+                                     None, summary, False)
+                self.render_results.clear()
         self.schedule_refresh()
 
     def open_from_desktop(self):
@@ -199,7 +288,7 @@ class TaskActivity(QToolButton):
     def refresh(self):
         active = list(self.tasks.values())
         for task in active:
-            if task.key not in self.hidden and task.state == 'Running' and (
+            if task.key not in self.hidden and task.state in {'Queued', 'Running'} and (
                     task.domain in {'Export', 'Backup'} or monotonic() - task.created >= 1.9):
                 self.tracking.add(task.key)
                 self.desktop.publish(task.key, task.domain, task.title, task.state, task.percent, task.detail, True)
@@ -222,22 +311,29 @@ class TaskActivity(QToolButton):
         self.advance_icon()
         if not self.popup.isVisible():
             return
-        position = self.tree.verticalScrollBar().value()
-        selected = self.tree.currentItem()
-        selected_key = selected.data(0, Qt.ItemDataRole.UserRole) if selected else None
-        self.tree.clear()
-        for task in active:
+        keys = [task.key for task in active]
+        if keys != getattr(self, "_tree_keys", None):
+            position = self.tree.verticalScrollBar().value()
+            selected = self.tree.currentItem()
+            selected_key = selected.data(0, Qt.ItemDataRole.UserRole) if selected else None
+            self.tree.clear()
+            self._tree_keys = keys
+            for key in keys:
+                item = QTreeWidgetItem(self.tree)
+                item.setData(0, Qt.ItemDataRole.UserRole, key)
+                if key == selected_key:
+                    self.tree.setCurrentItem(item)
+            self.tree.verticalScrollBar().setValue(position)
+        for row, task in enumerate(active):
+            item = self.tree.topLevelItem(row)
             title = f"{task.domain} · {task.title}"
-            item = QTreeWidgetItem([title, task.progress_text(), task.detail])
-            item.setToolTip(0, title)
-            item.setToolTip(2, task.detail)
-            item.setData(0, Qt.ItemDataRole.UserRole, task.key)
-            self.tree.addTopLevelItem(item)
-            if task.key == selected_key:
-                self.tree.setCurrentItem(item)
-        self.tree.verticalScrollBar().setValue(position)
+            for column, value in enumerate((title, task.progress_text(), task.detail)):
+                if item.text(column) != value:
+                    item.setText(column, value)
+                    if column != 1:
+                        item.setToolTip(column, value)
         self.tree.setVisible(bool(active))
-        self.empty.setVisible(not active)
+        self.empty.setVisible(not active and self.organization.isHidden())
 
     def advance_icon(self):
         busy = self.animation.isActive()
@@ -253,6 +349,10 @@ class TaskActivity(QToolButton):
         ring = QRectF(3, 3, 14, 14)
         if busy:
             painter.drawArc(ring, self.phase * 16, 245 * 16)
+        elif self.organization_state in ('Needs attention','Waiting for jobs','Paused'):
+            painter.drawEllipse(ring)
+            painter.drawLine(QPoint(10,6),QPoint(10,10))
+            painter.drawPoint(QPoint(10,14))
         else:
             painter.drawEllipse(ring)
             painter.drawLine(QPoint(7, 10), QPoint(9, 12))
@@ -271,3 +371,100 @@ class TaskActivity(QToolButton):
                         max(available.top(), anchor.y() - self.popup.height()))
         self.popup.show()
         self.refresh()
+
+
+ORGANIZE_PROJECTS = "Organize projects and revisions"
+
+
+class ClosingProgress(QDialog):
+    """Show live disk activity even after the main window has been hidden."""
+
+    def __init__(self, owner):
+        super().__init__(None, Qt.WindowType.Dialog | Qt.WindowType.CustomizeWindowHint |
+                         Qt.WindowType.WindowTitleHint)
+        self.owner = owner
+        self.started = monotonic()
+        self.setWindowTitle("Closing Prompt Director")
+        self.setModal(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setStyleSheet("""
+            QDialog { background: #171a21; }
+            QLabel { color: #b8c3d5; background: transparent; }
+            QLabel#closeProgressLabel { font-weight: 600; color: #f4f8ff; }
+            QLabel#closePercent { color: #75d9ea; font-weight: 600; }
+            QProgressBar { background: #303846; border: none; border-radius: 4px; }
+            QProgressBar::chunk { background: #50c6dc; border-radius: 4px; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(10)
+        heading = QHBoxLayout()
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(20, 20)
+        heading.addWidget(self.icon_label)
+        self.title = QLabel()
+        self.title.setObjectName("closeProgressLabel")
+        heading.addWidget(self.title, 1)
+        self.percent = QLabel()
+        self.percent.setObjectName("closePercent")
+        heading.addWidget(self.percent)
+        layout.addLayout(heading)
+        self.detail = QLabel()
+        self.detail.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.detail)
+        self.bar = QProgressBar()
+        self.bar.setObjectName("closeProgressBar")
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(8)
+        layout.addWidget(self.bar)
+        footer = QHBoxLayout()
+        self.status = QLabel()
+        self.elapsed = QLabel()
+        footer.addWidget(self.status, 1)
+        footer.addWidget(self.elapsed)
+        layout.addLayout(footer)
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.line_width = max(430, self.fontMetrics().horizontalAdvance("M") * 42)
+        self.refresh()
+        self.setFixedSize(self.line_width + 44, self.sizeHint().height())
+        self.timer = QTimer(self, interval=110)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start()
+
+    def reject(self):
+        # Escape must not dismiss the only visible window during shutdown.
+        if not self.owner._close_after_jobs or not self.owner._pending_disk_jobs:
+            super().reject()
+
+    def refresh(self):
+        activity = self.owner.task_activity
+        pending = self.owner._pending_disk_jobs
+        tasks = [t for t in activity.tasks.values() if t.disk]
+        running = [t for t in tasks if t.state == "Running"]
+        task = next((t for t in running if t.title == ORGANIZE_PROJECTS),
+                    next(iter(running or tasks), None))
+        self.icon_label.setPixmap(activity.icon().pixmap(20, 20))
+        if not pending:
+            title, detail, percent = "Finished", "Closing Prompt Director…", 100
+        elif task:
+            title = "Reorganizing project folders" if task.title == ORGANIZE_PROJECTS else task.title
+            detail = task.detail or ("Waiting to start…" if task.state == "Queued" else "Working…")
+            percent = task.percent
+        else:
+            title, detail, percent = "Finishing background tasks", "Waiting for disk operations…", None
+        self.title.setText(self.title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight,
+                                                               self.line_width - 104))
+        self.detail.setText(self.detail.fontMetrics().elidedText(detail, Qt.TextElideMode.ElideRight,
+                                                               self.line_width))
+        self.bar.setAccessibleName(title)
+        self.bar.setAccessibleDescription(detail)
+        if percent is None:
+            self.bar.setRange(0, 0)
+            self.percent.clear()
+        else:
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(int(percent * 10))
+            self.percent.setText(f"{int(percent)}%")
+        self.status.setText(f"{pending} tasks remaining" if pending > 1 else "Director will close automatically.")
+        seconds = int(monotonic() - self.started)
+        self.elapsed.setText(f"Elapsed {seconds // 60:02d}:{seconds % 60:02d}")

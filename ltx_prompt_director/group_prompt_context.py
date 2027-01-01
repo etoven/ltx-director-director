@@ -181,7 +181,7 @@ def _relationships(record,candidate,direction):
     return result
 
 
-def augment(inputs,rules,provider,reference_encoder):
+def augment(inputs,rules,provider,reference_encoder, *, compact=False):
     records=GROUP_PROMPT_CONTEXT.get()
     if not records:return inputs,rules
     from .minimax_reference import reference_inventory
@@ -234,6 +234,8 @@ def augment(inputs,rules,provider,reference_encoder):
                 continuity_label=label,context_label=context_label,segment_relationships=relationships,
                 prompt_label='READ-ONLY VISUAL CONTINUITY — NO NEW OUTPUT SEGMENT'))
         context.append(description)
+    if compact:
+        return result, rules
     rules+='''\n\nGROUP STARTING AND ENDING CONTINUITY (read-only context, not extra output segments):
 Incoming continuity frame: continue from this visual state. Outgoing continuity frame: lead into this visual state. For Generate and Refine, describe an exact incoming appearance in the group's first text segment's prompt text itself, and develop toward the exact outgoing appearance in its last text segment. Preserve authored motion, timing, dialogue, media, settings and the user's editing scope. Global-only output remains global instructions.
 Each image is labeled with its direction and the number of authored segments strictly between each target segment and the continuity frame, including across group boundaries. Read their ordered prompts/actions to understand the intervening progression. Zero means immediately before/after that segment. A distant Earlier/Later visual context frame is not an exact boundary state: account for intervening actions rather than copying that distant appearance directly or skipping those actions. An exact incoming group boundary describes the opening state at local time zero. A cut does not force a continuous shot.

@@ -32,7 +32,9 @@ def allowance(request):
     frames=video_request_frames(request);width=request['width'];height=request['height']
     refs=render_conditioning_inputs(request.get('conditioning',[]),request.get('references',[]),request['profile'].get('video_variant','fl2va'))
     tokens=(((frames-5)//17)*5+2)*(height//32)*(width//32)
-    estimate=max(3,(tokens+reference_token_budget(refs,width,height,frames)+2048)*21504*2*2.5/_GIB)+1
+    budget = reference_token_budget(refs, width, height, frames,
+                                    incoming_images=request['profile'].get('video_variant') == 'ref2va')
+    estimate=max(3,(tokens+budget+2048)*21504*2*2.5/_GIB)+1
     return max(estimate,_PEAKS.get(workload(request),0)+1)
 
 

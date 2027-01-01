@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .director_controls import ActionButton, DirectorComboBox, DirectorButtonBox
+from .menu_strings import MENU_TEXT, DOCK
 from bisect import bisect_right
 from itertools import accumulate
 import base64
@@ -25,20 +27,20 @@ from .video_overlays import VideoControlOverlay
 from .video_runtime import configure_playback
 configure_playback()
 
-from PySide6.QtCore import QBuffer, QIODevice, QDateTime, QEasingCurve, QEvent, QEventLoop, QItemSelectionModel, QMimeData, QObject, QRunnable, QPoint, QRectF, QSettings, QSize, QSizeF, QStandardPaths, Qt, QThreadPool, QTimer, QUrl, QVariantAnimation, Signal, Slot
-from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QCursor, QDrag, QIcon, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QTextCharFormat, QTextCursor, QTextOption
+from PySide6.QtCore import QBuffer, QIODevice, QDateTime, QEasingCurve, QEvent, QEventLoop, QItemSelectionModel, QMimeData, QObject, QRunnable, QPoint, QRectF, QSettings, QSize, QSizeF, QStandardPaths, Qt, QThreadPool, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QCursor, QDrag, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QPixmapCache, QTextCharFormat, QTextCursor, QTextOption
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSlider, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QColorDialog, QDateTimeEdit, QDockWidget, QGraphicsScene, QGraphicsView, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
+    QDateTimeEdit, QDockWidget, QGraphicsScene, QGraphicsView, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
     QListWidget, QListWidgetItem, QSplitter, QStackedLayout, QStackedWidget, QTabBar, QTabWidget, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QProgressBar, QPlainTextEdit, QStatusBar, QStyle, QStyledItemDelegate, QStyleOptionSlider, QStyleOptionViewItem, QTextEdit, QToolBar, QToolButton, QToolTip, QVBoxLayout, QWidget, QWidgetAction,
 )
 
 from . import __version__
 from .chatgpt_auth import ChatGPTAuth
-from .chatgpt_widgets import ChatGPTSettingsPanel
+from .application_settings import SettingsDialog, TagEditor
 from .ai_stream import STREAM_SINK
 from .stream_widgets import ReasoningActivityDock, LiveOutputPane
 from .ai_inline_diff import LiveTypingPreview, rich_diff_html, typing_batch_size
@@ -46,8 +48,8 @@ from .diff_review import ParagraphDiffReview, reset_plain_review_text
 from .segment_plan import (supports_structured_edit, generate_combined, sync_timeline_to_prompt, sync_combined_from_timeline, preview_operations,
                            build_segment_objects, stream_operations, completed_stream_records,
                            explicit_existing_image_edit)
-from .artwork_tools import IMAGE_MODEL_CHOICES, available_artwork_tools, render_artwork
-from .cache_maintenance import cover_path, mark_ready, needs_refresh, warm_metadata
+from .artwork_tools import available_artwork_tools, render_artwork
+from .cache_maintenance import cover_path
 from .ai import AIResponseFormatError, GEMINI_MODELS, build_minimax_h3_prompt, build_minimax_h3_reference_prompt, build_prompts, minimax_h3_cache_key, provider_error_message, WORKSPACE_INSTRUCTIONS, refine_minimax_text_prompt, refine_minimax_h3_prompt, refine_minimax_h3_reference_prompt, refine_segment_prompt, generate_segment_prompt, refine_global_prompt, generate_global_direction, refine_sequence_prompts, refine_timing, retryable_connection_error
 from .media import APP_CACHE, MEDIA_SUFFIXES, TIMELINE_VIDEO_SUFFIXES, comfy_input_references, copy_media_for_export, data_url, extract_audio_for_export, media_mime_from_header, media_suffix, prepare_media, safe_media_filename, store_project_media, thumbnail_for_image, unique_media_filename, video_source_dimensions, write_data_url
 from .project_archive import clear_archived_source, localize_project_media, materialize_source, project_audio_clips, project_segments, project_thumbnail_data, read_project, save_project_archive, source_dimensions
@@ -62,16 +64,17 @@ from .responsive_layout import ControlRow
 from .catalog import MediaCatalog
 from .comfy_export import export_minimax_workflow
 from .media_labels import add_thumbnail_labels
-from .workspaces import is_obsolete_stock_definition, WorkspaceStore
+from .preview_reveal import PreviewReveal, loading_shimmer
+from .motion import Motion
+from .workspaces import is_obsolete_stock_definition, WorkspaceStore, resolve_project_workflows
 from .timing_limits import sequence_limit, fit_sequence, shot_limit, SHOT_COUNT_LIMIT
-from .workspace_editor import WorkspaceEditor
 from .shot_sequence import DEFAULTS as SHOT_DEFAULTS, settings as shot_settings, ensure_collection_sequences, shot_layout
 from .shot_sequence_widgets import ShotSequencePanel
 from .models import Segment, order_segments_by_ids, split_segment, split_segment_parts, roll_segment_boundary, text_segment_from_ltx
 from .segment_split import divide_segment_prompt
 from .timeline_timing import TIMING_FIELDS, plan_sequence_timing, retimed_segments
 from .project_data import ARCHIVE_COLOR, DEFAULT_PROJECT_TAGS, load_other_tags, load_project_tags, new_note, normalize_notes, normalize_project_labels
-from .ai import refine_shared_production_prompt
+from .ai import refine_shared_production_prompt, refine_editor_text
 from .spellcheck import install_spellcheck
 from .prompt_tags import prompt_content, consume_global_refinements, install_prompt_tags, render_prompt_notes, insert_note
 from .quick_fixes import QuickFixEditor, load_presets, preset_groups
@@ -79,13 +82,13 @@ from .effects_library import MIME as EFFECT_MIME, load_effects, refinement
 from .effects_widgets import EffectsPanel
 from .file_dialogs import choose_files, choose_media_files, choose_document_open, choose_document_save, choose_directory
 from .local_generation import LOCAL_PROGRESS, LOCAL_CANCEL, load_profile, save_profile, run_request, validate_profile
-from .local_widgets import LocalModelsPanel, ImageGenerationPanel, ProgressPill, GenerationLog
+from .local_widgets import ProgressPill, GenerationLog
 from .inline_cues import PromptTextEdit
 from .prompt_timecodes import retime_prompt
 from .prompt_sections import document_sections
 from .segment_prompt_review import SegmentPromptReview
 from .audio_timeline import AudioTimelinePanel
-from .studio_ui import StudioController, style_card, STUDIO_STYLE, icon as studio_icon, snap as studio_snap_time
+from .studio_ui import StudioController, style_card, STUDIO_STYLE, icon as studio_icon, snap as studio_snap_time, h3_snap_enabled, h3_target
 from .audio_tracks import audio_export_records
 
 FPS = 24
@@ -93,11 +96,10 @@ MIN_DURATION = 0.01
 PROJECT_CARD_COLOR_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
 
+from . import project_paths as storage_paths
+
 def project_library_path() -> Path:
-    root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-    path = Path(root) / "projects"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return storage_paths.library()
 
 
 def safe_export_name(value: str) -> str:
@@ -112,6 +114,28 @@ def pixmap_from_data_url(value: str) -> QPixmap:
     except (IndexError, ValueError):
         pass
     return pixmap
+
+
+def read_library_covers(groups):
+    """Decode bounded preview images without allocating GUI pixmaps in the worker."""
+    result = []
+    for group in groups:
+        images = []
+        for value in group:
+            image = QImage()
+            if value:
+                try:
+                    image = QImage(str(cover_path(value)))
+                    if image.isNull():
+                        image.loadFromData(base64.b64decode(value.split(",", 1)[1]))
+                except (IndexError, ValueError):
+                    pass
+            if not image.isNull():
+                image = image.scaled(480, 320, Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation)
+            images.append(image)
+        result.append(images)
+    return result
 
 
 def read_tile_image(path):
@@ -199,7 +223,7 @@ class WorkerSignals(QObject):
     finished = Signal(object)
     failed = Signal(str)
     progress = Signal(int, int, str)
-    stream = Signal(str, str)
+    stream = Signal(str, object)
     local_event = Signal(object)
 
 
@@ -304,7 +328,10 @@ class BackgroundCallbacks(QObject):
         if self.task is not None:
             if self.cancel is not None and self.cancel.is_set():
                 state = "Cancelled"
-            self.owner.task_activity.finish(self.task, state)
+            if isinstance(result, dict) and 'storageVersion' in result and 'status' in result:
+                self.owner.task_activity.finish(self.task, result['status'], report=result)
+            else:
+                self.owner.task_activity.finish(self.task, state)
         try:
             callback(result)
         finally:
@@ -325,27 +352,31 @@ class BackgroundCallbacks(QObject):
         else:self.deleteLater()
 
 
-def _write_library_archive(path: str, payload: dict, segments: list[Segment], metadata_path: Path, meta: dict) -> dict:
+def _write_library_archive(path: str, payload: dict, segments: list[Segment], metadata_path: Path, meta: dict, title=None, parent=None, root=None, defer=False) -> dict:
+    root = root or storage_paths.library_parent(metadata_path)
+    metadata_path = storage_paths.metadata(root,meta['id'])
     try:latest=json.loads(metadata_path.read_text(encoding='utf-8'))
     except (OSError,ValueError):latest={}
     if int(latest.get('nameRevision') or 0)>int(meta.get('nameRevision') or 0):
         meta.update({key:latest[key] for key in ('name','nameOrigin','nameRevision') if key in latest})
         payload['library']=copy.deepcopy(meta)
-    directory = metadata_path.parent / "media" / str(meta["id"])
-    paths = localize_project_media(payload, directory, segments)
-    _remap_media_paths(meta, paths)
-    _remap_media_paths(payload.get('library'), paths)
-    save_project_archive(path, payload, segments)
-    metadata_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    return paths
+    from .revision_store import save
+    if latest.get('mergedInto'):
+        raise ValueError('This project has been preserved as a merged version.')
+    for field in ('collection','archived'):
+        if field in latest:
+            meta[field] = latest[field]
+    return save(root, meta, payload, segments, title, parent, relocate=not defer)
 
 
 def _remap_media_paths(value, paths):
     if isinstance(value, Segment):
         value.media_path = paths.get(value.media_path, value.media_path)
+        value.preview_path = paths.get(value.preview_path,value.preview_path)
+        _remap_media_paths(value.image_edit_state,paths)
     elif isinstance(value, dict):
         for key, item in value.items():
-            if key in {'path', 'media_path', 'audio_path', 'previewVideoPath'} and isinstance(item, str):
+            if key in {'path', 'media_path', 'audio_path', 'previewVideoPath','preview_path','mask_path','editor_source_path','painted_mask_path','first_frame','last_frame'} and isinstance(item, str):
                 value[key] = paths.get(item, item)
             else:
                 _remap_media_paths(item, paths)
@@ -358,7 +389,7 @@ def _remap_media_paths(value, paths):
 def _duplicate_library_project_files(source_meta: dict, root: Path, new_id: str) -> dict:
     """Clone a saved project and its attachments without sharing deletable files."""
     source_id = str(source_meta["id"])
-    source_metadata = root / f"{source_id}.meta.json"
+    source_metadata = storage_paths.metadata(root, source_id)
     if source_metadata.is_file():
         source_meta = json.loads(source_metadata.read_text(encoding="utf-8"))
     source_path = Path(str(source_meta.get("projectPath", "")))
@@ -367,7 +398,7 @@ def _duplicate_library_project_files(source_meta: dict, root: Path, new_id: str)
 
     original_name = str(source_meta.get("name") or "Untitled project").strip()
     existing = {str(item.get("name", "")).casefold()
-                for path in root.glob("*.meta.json")
+                for path in storage_paths.metadata_files(root)
                 for item in _read_duplicate_name(path)}
     new_name = f"{original_name} (Copy)"
     index = 2
@@ -389,7 +420,11 @@ def _duplicate_library_project_files(source_meta: dict, root: Path, new_id: str)
     created: list[Path] = []
     temporary = root / f".{new_id}.copying"
     try:
-        shutil.copy2(source_path, temporary)
+        from .project_transfer import _write_portable_project
+        if source_path.resolve().name == 'Project.LTXD':
+            _write_portable_project(temporary, source_meta)
+        else:
+            shutil.copy2(source_path, temporary)
         os.replace(temporary, archive_path)
         created.append(archive_path)
 
@@ -397,7 +432,9 @@ def _duplicate_library_project_files(source_meta: dict, root: Path, new_id: str)
             source = Path(str(path_value)) if path_value else None
             if source is None or not source.is_file():
                 return ""
-            destination_dir = root / folder
+            from .revision_store import folder_for
+            destination_dir = folder_for(root, new_id, new_name) / 'Assets' / (
+                'Video' if folder == 'previews' else 'Project Files')
             destination_dir.mkdir(parents=True, exist_ok=True)
             destination = destination_dir / (
                 f"{new_id}_{uuid4().hex[:8]}_{safe_media_filename(file_name, 'attachment', suffix=media_suffix(source, source.suffix))}"
@@ -443,7 +480,8 @@ def _duplicate_library_project_files(source_meta: dict, root: Path, new_id: str)
         metadata_temp.write_text(json.dumps(clone, indent=2), encoding="utf-8")
         os.replace(metadata_temp, metadata_path)
         created.append(metadata_path)
-        return clone
+        from .revision_store import adopt
+        return adopt(root,clone)
     except Exception:
         for path in reversed(created):
             path.unlink(missing_ok=True)
@@ -475,6 +513,13 @@ def read_project_groups(paths, directory=None):
     return result
 
 
+def prepare_project_open(path, directory):
+    payload = read_project(path, directory)
+    cache_key = uuid4().hex[:10]
+    return (payload, project_segments(payload, cache_key),
+            project_audio_clips(payload.get("conditioningAudio", {}), cache_key))
+
+
 def _prepare_media_batch(paths: list[str], directory: Path) -> tuple[list[tuple[str, str, str, int | None, int | None, str]], list[str]]:
     prepared, errors = [], []
     for index, path in enumerate(paths):
@@ -492,6 +537,10 @@ def _persist_library_archive(meta: dict, metadata_path: Path) -> None:
     """Update the archive in order; the UI already saved current gallery metadata."""
     from .render_cache import render_cache_from
     project_path = Path(meta.get("projectPath", ""))
+    if project_path.is_file() and project_path.resolve().name == 'Project.LTXD':
+        from .revision_store import update_library
+        update_library(project_path.resolve().parent, meta)
+        return
     if project_path.is_file() and zipfile.is_zipfile(project_path):
         with zipfile.ZipFile(project_path, "a") as archive:
             payload = json.loads(archive.read("project.json"))
@@ -576,6 +625,7 @@ class TimelineListWidget(QListWidget):
     files_replaced = Signal(list, int)
     projects_dropped = Signal(list)
     project_groups_dropped = Signal(list, int)
+    viewport_painted = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -605,27 +655,31 @@ class TimelineListWidget(QListWidget):
             return
         base = self._scroll_target if self._scroll_animation else bar.value()
         distance = round(-(degrees / 120) * 120)
-        self._scroll_target = max(bar.minimum(), min(bar.maximum(), base + distance))
+        self.animate_to(base + distance, 190)
+        event.accept()
+
+    def animate_to(self, target, duration):
+        bar = self.horizontalScrollBar()
+        self._scroll_target = max(bar.minimum(), min(bar.maximum(), target))
         if self._scroll_animation:
             self._scroll_animation.stop()
-        animation = QVariantAnimation(self)
-        animation.setDuration(190)
-        animation.setStartValue(bar.value())
-        animation.setEndValue(self._scroll_target)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        animation.valueChanged.connect(lambda value: bar.setValue(round(value)))
+            self._scroll_animation.deleteLater()
+        animation = Motion(self, duration, start=bar.value(), end=self._scroll_target,
+                           easing=QEasingCurve.Type.OutCubic)
+        animation.value_changed.connect(lambda value: bar.setValue(round(value)))
         animation.finished.connect(self._smooth_scroll_finished)
         self._scroll_animation = animation
         animation.start()
-        event.accept()
 
     def _cancel_smooth_scroll(self) -> None:
         if self._scroll_animation:
             self._scroll_animation.stop()
+            self._scroll_animation.deleteLater()
             self._scroll_animation = None
         self._scroll_target = self.horizontalScrollBar().value()
 
     def _smooth_scroll_finished(self) -> None:
+        self._scroll_animation.deleteLater()
         self._scroll_animation = None
         self._scroll_target = self.horizontalScrollBar().value()
 
@@ -755,6 +809,7 @@ class TimelineListWidget(QListWidget):
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
+        self.viewport_painted.emit()
         if self._drop_index < 0:
             return
         x = self.drop_indicator_x(self._drop_index)
@@ -767,6 +822,7 @@ class ProjectListWidget(QListWidget):
     drag_started = Signal()
     order_changed = Signal()
     files_dropped = Signal(list)
+    viewport_painted = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -780,12 +836,17 @@ class ProjectListWidget(QListWidget):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.verticalScrollBar().setSingleStep(24)
 
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        self.viewport_painted.emit()
+
     def wheelEvent(self, event) -> None:
         bar = self.verticalScrollBar()
         pixels = event.pixelDelta().y()
         if pixels:
             if self._scroll_animation:
                 self._scroll_animation.stop()
+                self._scroll_animation.deleteLater()
                 self._scroll_animation = None
             bar.setValue(bar.value() - pixels)
             self._scroll_target = bar.value()
@@ -800,18 +861,17 @@ class ProjectListWidget(QListWidget):
         self._scroll_target = max(bar.minimum(), min(bar.maximum(), base + distance))
         if self._scroll_animation:
             self._scroll_animation.stop()
-        animation = QVariantAnimation(self)
-        animation.setDuration(175)
-        animation.setStartValue(bar.value())
-        animation.setEndValue(self._scroll_target)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        animation.valueChanged.connect(lambda value: bar.setValue(round(value)))
+            self._scroll_animation.deleteLater()
+        animation = Motion(self, 175, start=bar.value(), end=self._scroll_target,
+                           easing=QEasingCurve.Type.OutCubic)
+        animation.value_changed.connect(lambda value: bar.setValue(round(value)))
         animation.finished.connect(self._scroll_finished)
         self._scroll_animation = animation
         animation.start()
         event.accept()
 
     def _scroll_finished(self) -> None:
+        self._scroll_animation.deleteLater()
         self._scroll_animation = None
         self._scroll_target = self.verticalScrollBar().value()
 
@@ -1090,8 +1150,8 @@ class ProjectVideoWidget(QGraphicsView):
 
 def video_frame_menu(surface, event):
     menu = QMenu(surface)
-    menu.addAction("Export Current Frame…", lambda: surface.export_frame_requested.emit())
-    menu.addAction("Copy Current Frame to Clipboard", lambda: surface.copy_frame_requested.emit())
+    menu.addAction(MENU_TEXT['projectvideowidget_export_current_frame'], lambda: surface.export_frame_requested.emit())
+    menu.addAction(MENU_TEXT['projectvideowidget_copy_current_frame_to_clipboard'], lambda: surface.copy_frame_requested.emit())
     menu.exec(event.globalPos())
     event.accept()
 
@@ -1290,12 +1350,13 @@ class FullscreenVideoDialog(QDialog):
         self.setFocus()
 
     def keyPressEvent(self, event):
-        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_K):
+        from .hotkey_bindings import matches
+        if matches(event,'play') or matches(event,'alternate'):
             self.play.click()
-        elif event.key() == Qt.Key.Key_F:
+        elif matches(event,'leave'):
             self.reject()
-        elif event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-            action = (QAbstractSlider.SliderAction.SliderSingleStepSub if event.key() == Qt.Key.Key_Left
+        elif matches(event,'back') or matches(event,'forward'):
+            action = (QAbstractSlider.SliderAction.SliderSingleStepSub if matches(event,'back')
                       else QAbstractSlider.SliderAction.SliderSingleStepAdd)
             self.seek.triggerAction(action)
         else:
@@ -1362,6 +1423,7 @@ class ProjectPreviewPanel(QWidget):
         self._source_generation = 0
         self.current_frame = None
         self._generation_autoplay=True
+        self._tiny_movie = False
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.audio.setMuted(False)
@@ -1378,7 +1440,7 @@ class ProjectPreviewPanel(QWidget):
         for video_output in (self.video, self.fullscreen_window.video):
             video_output.export_frame_requested.connect(self.export_current_frame)
             video_output.copy_frame_requested.connect(self.copy_current_frame)
-            video_output.videoSink().videoFrameChanged.connect(self.capture_frame,Qt.ConnectionType.QueuedConnection)
+            video_output.videoSink().videoFrameChanged.connect(self.capture_frame)
         self.fullscreen_window.video.fullscreen_requested.connect(self.fullscreen_window.reject)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -1574,6 +1636,11 @@ class ProjectPreviewPanel(QWidget):
         self.export.setAccessibleName("Export video")
 
     def set_rendering(self,rendering):
+        if rendering and self._rendering and self._tiny_movie:
+            # Progress notifications must not pause or reset an active sample.
+            return
+        if not rendering and self._tiny_movie:
+            self.end_tiny_movie()
         self._rendering=bool(rendering)
         if rendering:
             self._initial_media_pending=False;self._initial_media_autoplay=False
@@ -1595,28 +1662,49 @@ class ProjectPreviewPanel(QWidget):
         self.position.setVisible(visible)
         self.controls_overlay.set_available(bottom=visible)
 
-    @Slot(QVideoFrame)
-    def capture_frame(self, frame) -> None:
-        # Decoder callbacks queued before a source transition cannot replace a
-        # live RGB preview or force GPU-backed readback while it is sampling.
-        latent=getattr(self,'latent_player',None)
-        if latent is not None and latent.active:return
-        if self._static_latent_active and not self._awaiting_render_frame:return
-        if not frame.isValid():return
-        if self._memory_preview and self._awaiting_render_frame and self._initial_media_pending:
+    @property
+    def current_frame(self):
+        """Read back decoder pixels only for capture, casting or a held frame."""
+        pending = self._capture_candidate
+        if pending is not None:
+            self._capture_candidate = None
+            generation, frame = pending
+            if generation == self._source_generation:
+                from .video_runtime import video_frame_image
+                image = video_frame_image(frame)
+                if not image.isNull():
+                    self._captured_image = image
+        return self._captured_image
+
+    @current_frame.setter
+    def current_frame(self, image):
+        self._capture_candidate = None
+        self._captured_image = image
+
+    @Slot()
+    def capture_frame(self):
+        latent = getattr(self, 'latent_player', None)
+        if latent is not None and latent.active:
             return
-        from .video_runtime import video_frame_image
-        image = video_frame_image(frame)
-        if not image.isNull():
-            self.current_frame = image.copy()
-            if getattr(self, '_awaiting_render_frame', False):
-                self._awaiting_render_frame = False
-                self._static_latent_active = False
-                self.latent_image.hide()
-                self.empty.hide()
-                self.video.show()
-            if self.fullscreen_window.isVisible() and not self.fullscreen_window.still.isHidden():
-                self.fullscreen_window.show_video()
+        if self._static_latent_active and not self._awaiting_render_frame:
+            return
+        if self._initial_media_pending:
+            return
+        # Poll the active sink. Queued notifications may describe retired frames
+        # or the other video surface after switching fullscreen.
+        sink = self.player.videoSink()
+        frame = sink.videoFrame() if sink is not None else QVideoFrame()
+        if not frame.isValid():
+            return
+        self._capture_candidate = self._source_generation, frame
+        if self._awaiting_render_frame:
+            self._awaiting_render_frame = False
+            self._static_latent_active = False
+            self.latent_image.hide()
+            self.empty.hide()
+            self.video.show()
+        if self.fullscreen_window.isVisible() and not self.fullscreen_window.still.isHidden():
+            self.fullscreen_window.show_video()
 
     def hold_render_frame(self):
         if self.current_frame is not None and not self.current_frame.isNull():
@@ -1719,7 +1807,15 @@ class ProjectPreviewPanel(QWidget):
         total = max(0, int(milliseconds) // 1000)
         return f"{total // 60:02d}:{total % 60:02d}"
 
+    def end_tiny_movie(self):
+        if self._tiny_movie:
+            self._tiny_movie = False
+            self._initial_media_pending = self._initial_media_autoplay = False
+            self.player.pause()
+            self.player.setLoops(QMediaPlayer.Loops.Once)
+
     def release_memory_video(self):
+        self.end_tiny_movie()
         self.latent_player.close()
         if getattr(self, "_memory_buffer", None) is not None:
             self.player.stop()
@@ -1760,79 +1856,85 @@ class ProjectPreviewPanel(QWidget):
         self.choose.setEnabled(True)
         self.pending_preview_path = video_path
         self.preview_video_changed.emit()
-        path = Path(video_path)
-        try:
-            valid_preview = path.is_file() and path.suffix.casefold() in ProjectVideoWidget.VIDEO_SUFFIXES and path.stat().st_size > 0
-        except OSError:
-            valid_preview = False
-        stamp = None
-        if valid_preview:
-            try:
-                stat = path.stat()
-                stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-            except OSError:
-                valid_preview = False
-        previous_stamp = getattr(self, '_preview_file_stamp', None)
-        self._preview_file_stamp = stamp
-        current_path = Path(self.player.source().toLocalFile()) if self.player.source().isLocalFile() else None
-        same_preview = False
-        if valid_preview and current_path:
-            try:
-                same_preview = current_path.resolve() == path.resolve() and previous_stamp == stamp
-            except OSError:
-                same_preview = False
-        if same_preview:
-            self.player.setAudioOutput(self.audio)
-            self.export.setEnabled(True)
-            self.fullscreen.setEnabled(self.duration > 0)
-            if self.duration > 0:
-                self.empty.hide()
-                self.video.show()
-            return
-
         self._source_generation += 1
         generation = self._source_generation
-        self.player.stop()
-        self.current_frame = None
-        self.player.setSource(QUrl())
-        if valid_preview:
-            self.video.setVisible(preserve_frame)
-            self.empty.setText("Loading saved video preview…")
-            self.empty.setVisible(not self._static_latent_active)
-            self.export.setEnabled(True)
-            self.fullscreen.setEnabled(False)
-            if self.isVisible():
-                QTimer.singleShot(0, lambda p=str(path), token=generation: self.load_project_video(p, token))
-            else:
-                self.empty.setText("Saved video preview loads when this panel opens")
-        else:
+        path = Path(video_path)
+        candidate = bool(video_path and path.suffix.casefold() in ProjectVideoWidget.VIDEO_SUFFIXES)
+        same_path = candidate and self.player.source().toLocalFile() == video_path
+        previous_stamp = getattr(self, '_preview_file_stamp', None)
+
+        if not same_path:
+            self.player.stop()
+            self.current_frame = None
+            self.player.setSource(QUrl())
+        if not candidate:
             self.video.hide()
             self.empty.setText("Drop a rendered video here\nor use Add Video")
             self.empty.show()
             self.export.setEnabled(False)
             self.fullscreen.setEnabled(False)
+            return
+
+        self.export.setEnabled(True)
+        if not same_path:
+            self.video.setVisible(preserve_frame)
+            self.empty.setText("Loading saved video preview…" if self.isVisible()
+                               else "Saved video preview loads when this panel opens")
+            self.empty.setVisible(not self._static_latent_active)
+            self.fullscreen.setEnabled(False)
+
+        def file_stamp():
+            stat = path.stat()
+            return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+        def ready(stamp):
+            if generation != self._source_generation:
+                return
+            self._preview_file_stamp = stamp
+            if same_path and stamp == previous_stamp:
+                return
+            if same_path:
+                self.player.stop()
+                self.current_frame = None
+                self.player.setSource(QUrl())
+            self.load_project_video(video_path, generation)
+
+        def failed(_message):
+            if generation == self._source_generation:
+                self.media_error()
+
+        owner = self.window()
+        if hasattr(owner, 'start_disk_job'):
+            owner.start_disk_job(file_stamp, (), ready, failed, activity=False, allow_close_on_error=True)
+        elif not same_path:
+            QTimer.singleShot(0, lambda: self.load_project_video(video_path, generation))
 
     def load_project_video(self, path: str, generation: int) -> None:
-        """Activate saved preview media only after project/timeline loading has returned."""
+        """Give the media backend the URL after the panel is ready."""
         if generation != self._source_generation or not self.isVisible():
             return
-        source = Path(path)
-        if not source.is_file() or source.suffix.casefold() not in ProjectVideoWidget.VIDEO_SUFFIXES:
-            self.media_error()
+        url = QUrl.fromLocalFile(path)
+        if self.player.source() == url:
             return
         self._initial_media_pending = True
         self.player.setAudioOutput(self.audio)
-        self.player.setSource(QUrl.fromLocalFile(str(source)))
+        self.player.setSource(url)
 
     def set_preview_visible(self, visible: bool) -> None:
         if self.latent_player.active:
             self.latent_player.set_playing(visible and self._generation_autoplay)
             return
         if self._rendering:
-            self.player.pause();return
+            if self._tiny_movie:
+                self._initial_media_autoplay = visible and self._generation_autoplay
+                if self._initial_media_autoplay:
+                    self.player.play()
+                    return
+            self.player.pause()
+            return
         if visible:
             pending = getattr(self, "pending_preview_path", "")
-            if pending and Path(pending).is_file() and not self.player.source().isLocalFile():
+            if pending and Path(pending).suffix.casefold() in ProjectVideoWidget.VIDEO_SUFFIXES and not self.player.source().isLocalFile():
                 QTimer.singleShot(0, lambda p=pending, token=self._source_generation: self.load_project_video(p, token))
         else:
             self.player.pause()
@@ -1937,7 +2039,11 @@ class ProjectPreviewPanel(QWidget):
         if self.latent_player.active or status != self.player.mediaStatus():return
         if status in {QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia}:
             self.empty.hide()
-            self.video.setVisible(not self._static_latent_active or self._awaiting_render_frame)
+            audio_only = self.pending_preview_path and Path(self.pending_preview_path).suffix.lower() in {'.wav','.flac','.mp3','.ogg','.m4a','.aac'}
+            self.video.setVisible(not audio_only and (not self._static_latent_active or self._awaiting_render_frame))
+            if audio_only:
+                self.empty.setText('Audio ready · use playback controls')
+                self.empty.show()
             if getattr(self, '_awaiting_render_frame', False):
                 self.latent_image.show()
                 self.latent_image.raise_()
@@ -1945,7 +2051,12 @@ class ProjectPreviewPanel(QWidget):
             self.update_embedded_transport_visibility()
             if not getattr(self, "_initial_media_pending", False):return
             self._initial_media_pending = False
-            if getattr(self, "_memory_preview", False) or getattr(self,'_generation_preview_active',False):
+            if self._tiny_movie:
+                if self._initial_media_autoplay and self.isVisible():
+                    self.player.play()
+                else:
+                    self.player.pause()
+            elif getattr(self, "_memory_preview", False) or getattr(self,'_generation_preview_active',False):
                 self.player.setPosition(min(self.duration,self._initial_media_position) if self._initial_media_autoplay else min(self.duration,max(1,self._initial_media_position)))
                 if self._initial_media_autoplay:self.player.play()
                 else:self.player.pause()
@@ -2037,16 +2148,16 @@ class CatalogMediaViewer(QDialog):
         self.resize(1000, 720)
         layout = QVBoxLayout(self)
         tools = QHBoxLayout()
-        previous = QPushButton("← Previous")
+        previous = ActionButton("← Previous")
         previous.clicked.connect(lambda: self.navigate(-1))
-        following = QPushButton("Next →")
+        following = ActionButton("Next →")
         following.clicked.connect(lambda: self.navigate(1))
         self.caption = QLabel()
         self.caption.setTextFormat(Qt.TextFormat.PlainText)
         tools.addWidget(previous)
         tools.addWidget(self.caption, 1)
         tools.addWidget(following)
-        close = QPushButton("✕ Close")
+        close = ActionButton("✕ Close")
         close.clicked.connect(self.close)
         tools.addWidget(close)
         layout.addLayout(tools)
@@ -2065,6 +2176,15 @@ class CatalogMediaViewer(QDialog):
             output.setAcceptDrops(False)
         self.video.export_requested.connect(self.export_original)
         layout.addWidget(self.video, 1)
+        self.audio_player = QMediaPlayer(self)
+        self.audio_output = QAudioOutput(self)
+        self.audio_player.setAudioOutput(self.audio_output)
+        self.audio_play = ActionButton('Play audio')
+        self.audio_play.clicked.connect(self.toggle_audio)
+        self.audio_player.playbackStateChanged.connect(lambda state: self.audio_play.setText(
+            'Pause audio' if state == QMediaPlayer.PlaybackState.PlayingState else 'Play audio'))
+        self.audio_player.errorOccurred.connect(lambda error, message: self.details.setText(message))
+        layout.addWidget(self.audio_play)
         self.details = QLabel()
         self.details.setTextFormat(Qt.TextFormat.PlainText)
         self.details.setWordWrap(True)
@@ -2088,7 +2208,16 @@ class CatalogMediaViewer(QDialog):
             QTimer.singleShot(0, self.update_image)
         return super().eventFilter(watched, event)
 
+    def toggle_audio(self):
+        if self.audio_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.audio_player.pause()
+        else:
+            self.audio_player.play()
+
     def show_entry(self):
+        from .catalog import catalog_audio
+        self.audio_player.stop()
+        self.audio_player.setSource(QUrl())
         self.video.fullscreen_window.reject()
         self.video.clear_project()
         entry = self.entries[self.index]
@@ -2096,10 +2225,14 @@ class CatalogMediaViewer(QDialog):
         self.details.setText(" · ".join(entry.get("tags", [])) + "\n" + entry.get("description", ""))
         path = Path(entry['path'])
         is_video = path.suffix.lower() in ProjectVideoWidget.VIDEO_SUFFIXES
-        self.image.setVisible(not is_video)
+        is_audio = catalog_audio(path)
+        self.audio_play.setVisible(is_audio)
+        self.image.setVisible(not is_video and not is_audio)
         self.video.setVisible(is_video)
         self.original = QPixmap()
-        if is_video:
+        if is_audio:
+            self.audio_player.setSource(QUrl.fromLocalFile(str(path)))
+        elif is_video:
             self.video.set_project(entry['name'], str(path))
             self.video.choose.setEnabled(False)
             self.video.set_preview_visible(True)
@@ -2128,8 +2261,8 @@ class CatalogMediaViewer(QDialog):
 
     def image_menu(self, point):
         menu = QMenu(self)
-        menu.addAction("Export Image", self.export_original)
-        action = menu.addAction("Copy Image to Clipboard", lambda: QApplication.clipboard().setPixmap(self.original))
+        menu.addAction(MENU_TEXT['catalogmediaviewer_export_image'], self.export_original)
+        action = menu.addAction(MENU_TEXT['catalogmediaviewer_copy_image_to_clipboard'], lambda: QApplication.clipboard().setPixmap(self.original))
         action.setEnabled(not self.original.isNull())
         menu.exec(self.image.mapToGlobal(point))
 
@@ -2268,71 +2401,6 @@ class MagicBuildOverlay(QWidget):
         event.accept()
 
 
-class TileLoadingSpinner(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.phase = 0
-        self.scale_factor = 1.0
-        self.set_scale(1.0)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.advance)
-
-    def set_scale(self, scale: float) -> None:
-        self.scale_factor = max(.75, min(2.0, scale))
-        self.setFixedSize(round(104 * self.scale_factor), round(58 * self.scale_factor))
-        self.update()
-
-    def advance(self) -> None:
-        self.phase = (self.phase + 1) % 12
-        self.update()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        scale = self.scale_factor
-        active = (self.phase // 4) % 3
-        for index, x in enumerate((4, 38, 72)):
-            lift = -4 if index == active else 0
-            rect = QRectF(x * scale, (10 + lift) * scale, 28 * scale, 38 * scale)
-            painter.setPen(QPen(QColor("#9edaff") if index == active else QColor("#56646c"), 2 * scale))
-            painter.setBrush(QColor("#315f7b") if index == active else QColor("#252d31"))
-            painter.drawRoundedRect(rect, 4 * scale, 4 * scale)
-            painter.setPen(QPen(QColor("#d8f1ff") if index == active else QColor("#78868d"), 2 * scale))
-            painter.drawLine(round((x + 6) * scale), round((37 + lift) * scale), round((x + 13) * scale), round((29 + lift) * scale))
-            painter.drawLine(round((x + 13) * scale), round((29 + lift) * scale), round((x + 22) * scale), round((39 + lift) * scale))
-            painter.drawEllipse(QRectF((x + 18) * scale, (17 + lift) * scale, 4 * scale, 4 * scale))
-
-
-class TimelineLoadingOverlay(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet("background:rgba(9,13,15,220);color:#d9efff")
-        layout = QVBoxLayout(self)
-        layout.addStretch()
-        self.spinner = TileLoadingSpinner(self)
-        layout.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignCenter)
-        label = QLabel("Loading timeline tiles…")
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        label.setStyleSheet("font-weight:bold;color:#d9efff")
-        layout.addWidget(label)
-        layout.addStretch()
-        self.hide()
-
-    def set_scale(self, scale: float) -> None:
-        self.spinner.set_scale(scale)
-
-    def show_loading(self) -> None:
-        self.setGeometry(self.parentWidget().rect())
-        self.raise_()
-        self.spinner.timer.start(80)
-        self.show()
-
-    def hide_loading(self) -> None:
-        self.spinner.timer.stop()
-        self.hide()
-
-
 class TimelineRuler(QWidget):
     bake_marker_requested = Signal(QPoint, float, int)
     bake_options = None
@@ -2342,6 +2410,7 @@ class TimelineRuler(QWidget):
 
     def __init__(self):
         super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.offset = 0
         self.scale = 65
         self.playhead = None
@@ -2681,6 +2750,97 @@ class ConditioningHeightHandle(TimelineHeightHandle):
             event.accept()
 
 
+class SegmentMediaPreview(QLabel):
+    """Keep the preview geometry fixed while a thumbnail is decoded."""
+
+    def __init__(self, kind, pending):
+        super().__init__()
+        self._image = QPixmap()
+        self._reveal = None
+        self._shimmer = None
+        icon = "preview" if kind == "video" else "import"
+        key = f"director-preview-placeholder:{icon}"
+        self._placeholder = QPixmapCache.find(key)
+        if self._placeholder is None:
+            self._placeholder = toolbar_icon(icon).pixmap(22, 22)
+            QPixmapCache.insert(key, self._placeholder)
+        self._opacity = 1.0
+        self._fade = None
+        self._pending = pending
+        self._unavailable = False
+        if pending:
+            self.setAccessibleDescription("Loading preview")
+
+    def restart_loading(self):
+        self._pending = True
+        self._image = QPixmap()
+        self._unavailable = False
+        self.show_loading()
+        self.update()
+
+    def show_loading(self):
+        if not self._pending or not Motion.enabled(self) or not self.isVisible():
+            return
+        if self._shimmer is None:
+            self._shimmer = Motion(self, 1150, loops=-1)
+            self._shimmer.value_changed.connect(lambda _: self.update())
+        self._shimmer.start()
+
+    def hideEvent(self, event):
+        if self._shimmer is not None:
+            self._shimmer.stop()
+        super().hideEvent(event)
+
+    def show_image(self, pixmap, *, animate=False):
+        if self._shimmer is not None:
+            self._shimmer.stop()
+        if self._fade is not None:
+            self._fade.stop()
+        self._image = pixmap
+        self._reveal = None
+        self._pending = False
+        self._unavailable = pixmap.isNull()
+        self.setAccessibleDescription("Preview unavailable" if self._unavailable else "")
+        self._opacity = 1.0
+        if animate and Motion.enabled(self) and not pixmap.isNull() and self.isVisible():
+            if self._fade is None:
+                self._fade = Motion(self, 400, easing=QEasingCurve.Type.OutCubic)
+                self._fade.value_changed.connect(self._set_opacity)
+            self._reveal = PreviewReveal(pixmap)
+            self._opacity = 0.0
+            self._fade.start()
+        self.update()
+
+    def _set_opacity(self, value):
+        self._opacity = value
+        if value >= 1.0:
+            self._reveal = None
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        center = self.rect().center()
+        painter = QPainter(self)
+        if self._pending and self._shimmer is not None and self._shimmer.running:
+            loading_shimmer(painter, self.rect(), self._shimmer.value)
+        if self._pending or self._unavailable or self._opacity < 1.0:
+            label = "Preview unavailable" if self._unavailable else "Loading…"
+            label_fits = self.height() >= 52 and self.fontMetrics().horizontalAdvance(label) + 10 < self.width()
+            offset = QPoint(0, 8) if label_fits else QPoint()
+            painter.setOpacity(.55 * (1.0 if self._image.isNull() else 1.0 - self._opacity))
+            painter.drawPixmap(center - self._placeholder.rect().center() - offset, self._placeholder)
+            if label_fits:
+                painter.setPen(self.palette().windowText().color())
+                painter.drawText(0, center.y() + 5, self.width(), 20, Qt.AlignmentFlag.AlignHCenter, label)
+        if not self._image.isNull():
+            origin = center - self._image.rect().center()
+            painter.setOpacity(1.0)
+            if self._reveal is None:
+                painter.drawPixmap(origin, self._image)
+            else:
+                self._reveal.draw(painter, origin, self._opacity)
+
+
 class SegmentCard(QFrame):
     duration_changed = Signal(float)
     delete_requested = Signal()
@@ -2694,6 +2854,10 @@ class SegmentCard(QFrame):
         self.segment = segment
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setObjectName("segmentCard")
+        self.working_outline = QFrame(self)
+        self.working_outline.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.working_outline.setStyleSheet('background:transparent;border:3px solid #45e2ff;border-radius:5px')
+        self.working_outline.hide()
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.outer_layout = QHBoxLayout(self)
         self.outer_layout.setContentsMargins(0, 0, 0, 0)
@@ -2745,7 +2909,8 @@ class SegmentCard(QFrame):
             lambda: self.review_decision.emit(self.segment.id, False))
         badges.addWidget(close)
         layout.addLayout(badges)
-        self.preview = QLabel()
+        self.preview = (QLabel() if segment.kind == "text" else
+                        SegmentMediaPreview(segment.kind, pending=defer_media and bool(segment.preview_path)))
         self.preview.setObjectName("segmentPreview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.source_pixmap = QPixmap() if defer_media else timeline_preview_pixmap(segment.preview_path)
@@ -3021,7 +3186,7 @@ class SegmentCard(QFrame):
         if self.segment.kind == "text":
             self.preview.setText(text or "Enter text prompt…")
 
-    def update_layout(self, preview_height: int, pixels_per_second: int) -> None:
+    def update_layout(self, preview_height: int, pixels_per_second: int, *, reveal_preview=False) -> None:
         studio = getattr(self, 'studio_ready', False)
         height = (40 if self.segment.kind == 'text' else 94) if studio else max(24, preview_height - 14)
         width = 174 if studio else max(36, int(self.segment.duration * pixels_per_second) - 14)
@@ -3035,7 +3200,7 @@ class SegmentCard(QFrame):
                 width, height, Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            self.preview.setPixmap(scaled)
+            self.preview.show_image(scaled, animate=reveal_preview)
         self.resize_handle.pixels_per_second = pixels_per_second
         self.resize_handle.duration = self.segment.duration
         self.update_trim_labels()
@@ -3045,10 +3210,11 @@ class SegmentCard(QFrame):
         from .local_conditioning import center_crop_box
 
         self.canvas_pixmap = self.source_pixmap
+        center_crop = self.resolution_engine in ("minimax_frames", "minimax_references") or self.segment.kind == "video"
         if encoder_size and not self.source_pixmap.isNull():
             from .local_latent_player import fit_project_frame
             self.canvas_pixmap = fit_project_frame(self.source_pixmap, encoder_size,
-                self.resolution_engine == "minimax_frames" or self.segment.kind == "video", thumbnail=True)
+                center_crop, thumbnail=True)
         if not self.source_resolution or not all(self.source_resolution):
             self.resolution_badge.hide()
             return
@@ -3062,15 +3228,17 @@ class SegmentCard(QFrame):
         details = f"Original {width} × {height} px"
         if encoder_size:
             cropped_width, cropped_height = width, height
-            if self.resolution_engine == "minimax_frames" or self.segment.kind == "video":
+            if center_crop:
                 left, top, right, bottom = center_crop_box(self.source_resolution, encoder_size)
                 cropped_width, cropped_height = right - left, bottom - top
-            crop = f"{cropped_width}×{cropped_height}"
+            input_width, input_height = (encoder_size if self.resolution_engine == "minimax_references"
+                                         else (cropped_width, cropped_height))
+            crop = f"{input_width}×{input_height}"
             self.resolution_text = f"{source} → {crop} · {ratio}"
             self.resolution_compact_text = f"{crop} · {ratio}"
             self.resolution_short_source = f"{source} →"
             details += (f"\nCrop {cropped_width} × {cropped_height} px"
-                        f"\nVAE input {cropped_width} × {cropped_height} px · {ratio}")
+                        f"\nVAE input {input_width} × {input_height} px · {ratio}")
         self.preview.setToolTip(details)
         self.content.setToolTip(details)
         self.resolution_badge.setAccessibleName(details)
@@ -3105,6 +3273,7 @@ class SegmentCard(QFrame):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self.working_outline.setGeometry(self.rect())
         if getattr(self, 'studio_ready', False) and self.segment.kind != 'text':
             self.preview.setVisible(self.width() > 320)
         if getattr(self, 'studio_ready', False):
@@ -3124,298 +3293,6 @@ class SegmentCard(QFrame):
     def mouseReleaseEvent(self, event):
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         event.ignore()
-
-
-class TagEditor(QWidget):
-    def __init__(self, tags: list[dict[str, str]], parent=None, allow_empty: bool = False):
-        super().__init__(parent)
-        self.allow_empty = allow_empty
-        self.rows: list[tuple[QWidget, QLineEdit, QPushButton]] = []
-        self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(0, 0, 0, 0)
-        self.layout.setSpacing(4)
-        for tag in tags:
-            self.add_tag(tag["name"], tag["color"])
-        self.add_button = QPushButton("+ Add tag")
-        self.add_button.clicked.connect(lambda: self.add_tag("New tag", "#56616a"))
-        self.layout.addWidget(self.add_button)
-
-    @staticmethod
-    def style_color_button(button: QPushButton, color: str) -> None:
-        button.setProperty("tagColor", color)
-        button.setStyleSheet(f"background: {color}; border: 1px solid {QColor(color).lighter(150).name()}; border-radius: 4px;")
-
-    def add_tag(self, name: str, color: str) -> None:
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(5)
-        name_input = QLineEdit(name)
-        color_button = QPushButton()
-        color_button.setFixedWidth(42)
-        color_button.setToolTip("Choose tag color")
-        self.style_color_button(color_button, color)
-        color_button.clicked.connect(lambda: self.choose_color(color_button))
-        remove = QPushButton("×")
-        remove.setFixedWidth(28)
-        remove.setToolTip("Remove tag")
-        remove.clicked.connect(lambda: self.remove_tag(row))
-        layout.addWidget(name_input, 1)
-        layout.addWidget(color_button)
-        layout.addWidget(remove)
-        self.rows.append((row, name_input, color_button))
-        index = self.layout.count() - 1 if hasattr(self, "add_button") else self.layout.count()
-        self.layout.insertWidget(max(0, index), row)
-
-    def choose_color(self, button: QPushButton) -> None:
-        selected = QColorDialog.getColor(QColor(str(button.property("tagColor"))), self, "Choose tag color")
-        if selected.isValid():
-            self.style_color_button(button, selected.name())
-
-    def remove_tag(self, row: QWidget) -> None:
-        self.rows = [value for value in self.rows if value[0] is not row]
-        row.deleteLater()
-
-    def tags(self) -> list[dict[str, str]]:
-        result = []
-        names = set()
-        for _row, name_input, color_button in self.rows:
-            name = name_input.text().strip()
-            if not name:
-                raise ValueError("Every project tag needs a name.")
-            if name.casefold() in names:
-                raise ValueError(f"Duplicate project tag: {name}")
-            names.add(name.casefold())
-            result.append({"name": name, "color": str(color_button.property("tagColor"))})
-        if not result and not self.allow_empty:
-            raise ValueError("Add at least one project tag.")
-        return result
-
-
-class SettingsDialog(QDialog):
-    def __init__(self, settings: QSettings, parent=None):
-        super().__init__(parent)
-        self.settings = settings
-        self.setWindowTitle("Application Settings")
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        tabs = QTabWidget(); self.tabs = tabs
-        general = QWidget()
-        form = QFormLayout(general)
-        general_scroll = QScrollArea(); general_scroll.setWidgetResizable(True); general_scroll.setWidget(general)
-        tabs.addTab(general_scroll, "Application")
-        self.local_models = LocalModelsPanel(parent)
-        local_scroll = QScrollArea(); local_scroll.setWidgetResizable(True); local_scroll.setWidget(self.local_models)
-        tabs.addTab(local_scroll, "Local models")
-        def scroll_page(widget, title):
-            scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(widget); tabs.addTab(scroll, title)
-        scroll_page(ChatGPTSettingsPanel(parent.chatgpt_auth, settings, tabs), "ChatGPT plan")
-        self.workspace_editor = WorkspaceEditor(parent.workspace_store, parent, tabs)
-        scroll_page(self.workspace_editor, "Workspaces")
-        from .storage_widgets import StorageSettingsPanel
-        self.storage_panel=StorageSettingsPanel(parent,tabs)
-        scroll_page(self.storage_panel,"Storage and backups")
-        from .audio_widgets import AudioModelsPanel
-        self.audio_models = AudioModelsPanel(parent)
-        scroll_page(self.audio_models, 'Audio models')
-        from .network_settings import NetworkSettingsPanel
-        self.network_settings = NetworkSettingsPanel(settings)
-        scroll_page(self.network_settings, 'Render hosts')
-        self.resize(1280, 956); self.setMinimumSize(1040, 680)
-        self.provider = QComboBox()
-        self.provider.addItems(["gemini", "openai", "chatgpt", "local"])
-        self.provider.setCurrentText(settings.value("provider", "gemini"))
-        self.model = QComboBox()
-        self.model.addItems(GEMINI_MODELS)
-        self.model.setCurrentText(settings.value("gemini_model", GEMINI_MODELS[0]))
-        # Session-only keys remain available when reopening Settings even if
-        # the user declined persistent on-disk credential storage.
-        self.gemini = QLineEdit(str(parent.session_keys.get("gemini") or
-                                     settings.value("gemini_key", "") or ""))
-        self.openai = QLineEdit(str(parent.session_keys.get("openai") or
-                                     settings.value("openai_key", "") or ""))
-        self.gemini.setEchoMode(QLineEdit.EchoMode.Password)
-        self.openai.setEchoMode(QLineEdit.EchoMode.Password)
-        self.openai_model = QComboBox()
-        self.openai_model.setEditable(True)
-        self.openai_model.addItems(["gpt-6", "gpt-6-mini", "gpt-5.4-mini"])
-        self.openai_model.setCurrentText(str(settings.value("openai_model", "gpt-5.4-mini")))
-        self.openai_model.setToolTip("OpenAI API-key model; enter any model available to your API account")
-        self.image_gen_model = QComboBox()
-        for label, model_id in IMAGE_MODEL_CHOICES:
-            self.image_gen_model.addItem(label, model_id)
-        saved_image_model = str(settings.value("artwork/default_model", "auto") or "auto")
-        selected_index = self.image_gen_model.findData(saved_image_model)
-        self.image_gen_model.setCurrentIndex(max(0, selected_index))
-        self.image_gen_model.setToolTip(
-            "Default model for timeline artwork requested by segment JSON. "
-            "Automatic retains the previous provider preference. Specific "
-            "cloud models require that provider's API key. Local Flux uses the files "
-            "configured in Local models. ChatGPT plan OAuth "
-            "cannot generate image files. Image API usage is billed separately."
-        )
-        from .video_runtime import hardware_playback_enabled
-        self.video_hardware_acceleration = QCheckBox("Use video hardware acceleration (restart required)")
-        self.video_hardware_acceleration.setChecked(hardware_playback_enabled(settings))
-        self.video_hardware_acceleration.setToolTip(
-            "Accelerate video decoding and texture conversion using the GPU. "
-            "Off by default for playback stability. Save and restart Director to apply. "
-            "Does not change GPU use for model generation. Explicit Qt environment overrides take priority."
-        )
-        self.remember = QCheckBox("Store API keys persistently on this computer")
-        self.remember.setChecked(settings.value("remember_keys", False, bool))
-        self.timeout = QSpinBox()
-        self.timeout.setRange(30, 900)
-        self.timeout.setSingleStep(10)
-        self.timeout.setSuffix(" seconds")
-        self.timeout.setValue(settings.value("api_timeout", 400, int))
-        self.retries = QSpinBox()
-        self.retries.setRange(0, 10)
-        self.retries.setValue(settings.value("api_retries", 2, int))
-        self.retries.setToolTip("Additional attempts after the initial API request")
-        self.retry_cooldown = QSpinBox()
-        self.retry_cooldown.setRange(0, 300)
-        self.retry_cooldown.setSingleStep(5)
-        self.retry_cooldown.setSuffix(" seconds")
-        self.retry_cooldown.setValue(settings.value("api_retry_cooldown", 10, int))
-        self.retry_cooldown.setToolTip("Time to wait before each retry; set to 0 to retry immediately")
-        text_scale = settings.value("ui_text_scale", 100, int)
-        self.ui_text_scale = QSlider(Qt.Orientation.Horizontal)
-        self.ui_text_scale.setRange(75, 200)
-        self.ui_text_scale.setSingleStep(5)
-        self.ui_text_scale.setPageStep(25)
-        self.ui_text_scale.setTickInterval(25)
-        self.ui_text_scale.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.ui_text_scale.setValue(text_scale)
-        self.ui_text_scale.setToolTip("Scale text throughout the main application window")
-        self.ui_text_scale_value = QLabel(f"{text_scale}%")
-        self.ui_text_scale_value.setMinimumWidth(44)
-        self.ui_text_scale_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.ui_text_scale.valueChanged.connect(lambda value: self.ui_text_scale_value.setText(f"{value}%"))
-        text_scale_row = QWidget()
-        text_scale_layout = QHBoxLayout(text_scale_row)
-        text_scale_layout.setContentsMargins(0, 0, 0, 0)
-        text_scale_layout.addWidget(self.ui_text_scale, 1)
-        text_scale_layout.addWidget(self.ui_text_scale_value)
-        downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation) or str(Path.home())
-        self.segment_save_dir = QLineEdit(str(settings.value("segment_export_dir", settings.value("segment_save_dir", downloads))))
-        self.segment_save_browse = QPushButton("Browse…")
-        self.segment_save_browse.clicked.connect(self.choose_segment_save_directory)
-        save_directory_row = QWidget()
-        save_directory_layout = QHBoxLayout(save_directory_row)
-        save_directory_layout.setContentsMargins(0, 0, 0, 0)
-        save_directory_layout.addWidget(self.segment_save_dir, 1)
-        save_directory_layout.addWidget(self.segment_save_browse)
-        self.comfy_root_dir = QLineEdit(str(settings.value("comfy_root_dir", "")))
-        self.comfy_root_dir.setPlaceholderText("Choose the ComfyUI root directory")
-        self.comfy_root_browse = QPushButton("Browse…")
-        self.comfy_root_browse.clicked.connect(self.choose_comfy_root_directory)
-        comfy_directory_row = QWidget()
-        comfy_directory_layout = QHBoxLayout(comfy_directory_row)
-        comfy_directory_layout.setContentsMargins(0, 0, 0, 0)
-        comfy_directory_layout.addWidget(self.comfy_root_dir, 1)
-        comfy_directory_layout.addWidget(self.comfy_root_browse)
-        self.project_status_tags = TagEditor(parent.project_status_tags())
-        self.project_status_tags.setToolTip("A project can have one status. Its status controls the project card color.")
-        self.project_other_tags = TagEditor(load_other_tags(settings.value("project_other_tags", "")), allow_empty=True)
-        self.project_other_tags.setToolTip("A project can have any number of these labels. They appear as thumbnail pills.")
-        form.addRow("Provider", self.provider)
-        form.addRow("Gemini model", self.model)
-        form.addRow("Gemini API key", self.gemini)
-        form.addRow("OpenAI API key", self.openai)
-        form.addRow("OpenAI model", self.openai_model)
-        form.addRow("Default image generation model", self.image_gen_model)
-        form.addRow("API timeout", self.timeout)
-        form.addRow("Connection retries", self.retries)
-        form.addRow("Retry cooldown", self.retry_cooldown)
-        form.addRow("Video playback", self.video_hardware_acceleration)
-        form.addRow("UI text scale (DPI)", text_scale_row)
-        form.addRow("Default download folder", save_directory_row)
-        form.addRow("ComfyUI working directory", comfy_directory_row)
-        form.addRow("Status tags (choose one)", self.project_status_tags)
-        form.addRow("Other tags (choose many)", self.project_other_tags)
-        form.addRow("", self.remember)
-        from .settings_design import SettingsSurface
-        scale = max(.75, min(2, text_scale / 100))
-        self.surface = SettingsSurface(self, tabs, self.local_models, scale)
-        outer.addWidget(self.surface)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        self.buttons = buttons
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        self.surface.attach_buttons(buttons)
-        geometry = settings.value("dialogs/settings_geometry")
-        if geometry:
-            self.restoreGeometry(geometry)
-
-    def accept(self) -> None:
-        try:
-            network_hosts = self.network_settings.value()
-        except ValueError as error:
-            QMessageBox.warning(self, 'Invalid render host', str(error))
-            self.surface.select(6)
-            return
-        try:
-            project_status_tags = self.project_status_tags.tags()
-            project_other_tags = self.project_other_tags.tags()
-            names = [tag["name"].casefold() for tag in project_status_tags + project_other_tags]
-            if len(names) != len(set(names)) or "archive" in names:
-                raise ValueError("Status and other tag names must be unique, and Archive is reserved.")
-        except ValueError as error:
-            QMessageBox.warning(self, "Invalid project tags", str(error))
-            return
-        if not self.workspace_editor.save():
-            self.surface.select_workspace_section(0)
-            return
-        save_profile(self.settings, self.local_models.value())
-        self.audio_models.save()
-        self.network_settings.save(network_hosts)
-        network = getattr(self.parent(), 'network_render', None)
-        if network:network.reload_manual_hosts()
-        self.settings.setValue("provider", self.provider.currentText())
-        self.settings.setValue("gemini_model", self.model.currentText())
-        self.settings.setValue("openai_model", self.openai_model.currentText())
-        self.settings.setValue("artwork/default_model", self.image_gen_model.currentData())
-        self.settings.setValue("remember_keys", self.remember.isChecked())
-        self.settings.setValue("api_timeout", self.timeout.value())
-        self.settings.setValue("api_retries", self.retries.value())
-        self.settings.setValue("api_retry_cooldown", self.retry_cooldown.value())
-        from .video_runtime import HARDWARE_PLAYBACK_KEY
-        self.settings.setValue(HARDWARE_PLAYBACK_KEY, self.video_hardware_acceleration.isChecked())
-        self.settings.setValue("ui_text_scale", self.ui_text_scale.value())
-        self.settings.setValue("segment_export_dir", self.segment_save_dir.text().strip())
-        self.settings.setValue("comfy_root_dir", self.comfy_root_dir.text().strip())
-        self.settings.setValue("project_status_tags", json.dumps(project_status_tags))
-        self.settings.setValue("project_other_tags", json.dumps(project_other_tags))
-        self.settings.setValue("project_tags", json.dumps(project_status_tags))
-        self.settings.setValue("dialogs/settings_geometry", self.saveGeometry())
-        if self.remember.isChecked():
-            self.settings.setValue("gemini_key", self.gemini.text().strip())
-            self.settings.setValue("openai_key", self.openai.text().strip())
-        else:
-            self.settings.remove("gemini_key")
-            self.settings.remove("openai_key")
-        self.parent().session_keys = {"gemini": self.gemini.text().strip(), "openai": self.openai.text().strip()}
-        super().accept()
-
-    def done(self, result):
-        self.surface.dispose()
-        self.local_models.dispose()
-        super().done(result)
-
-    def choose_segment_save_directory(self) -> None:
-        selected = choose_directory(self, "Choose default download folder", self.segment_save_dir.text().strip() or str(Path.home()))
-        if selected:
-            self.segment_save_dir.setText(selected)
-
-    def choose_comfy_root_directory(self) -> None:
-        selected = choose_directory(self, "Choose ComfyUI root directory", self.comfy_root_dir.text().strip() or str(Path.home()))
-        if selected:
-            self.comfy_root_dir.setText(selected)
-
-    def reject(self) -> None:
-        self.settings.setValue("dialogs/settings_geometry", self.saveGeometry())
-        super().reject()
 
 
 class ProjectNoteRow(QFrame):
@@ -3463,51 +3340,6 @@ class ProjectNoteRow(QFrame):
         super().mousePressEvent(event)
 
 
-class PreviewCacheDialog(QDialog):
-    """On first run or after cache expiry, prepare project covers without freezing UI."""
-
-    def __init__(self, metadata_files: list[Path], parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Preparing project previews")
-        self.setWindowModality(Qt.WindowModality.WindowModal)
-        self.setMinimumWidth(370)
-        self.files = metadata_files
-        self.position = 0
-        layout = QVBoxLayout(self)
-        self.description = QLabel("Updating the preview cache for saved projects…")
-        self.description.setWordWrap(True)
-        layout.addWidget(self.description)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, max(1, len(metadata_files)))
-        self.progress.setValue(0)
-        layout.addWidget(self.progress)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.advance)
-
-    def start(self) -> None:
-        self.open()
-        self.timer.start(0)
-
-    def advance(self) -> None:
-        if self.position < len(self.files):
-            path = self.files[self.position]
-            try:
-                warm_metadata(path)
-            except (OSError, ValueError, TypeError):
-                pass  # A broken thumbnail should not block access to the project.
-            self.position += 1
-            self.progress.setValue(self.position)
-            self.description.setText(f"Preparing project previews: {self.position} of {len(self.files)}")
-        else:
-            self.timer.stop()
-            mark_ready()
-            self.accept()
-
-    def reject(self) -> None:
-        self.timer.stop()
-        super().reject()
-
-
 class ProjectDetailsDialog(QDialog):
     def __init__(self, suggested_description: str, parent=None, name: str = "", collection: str = "", collections: list[str] | None = None,
                  thumbnail_options: list[tuple[str, str]] | None = None, thumbnail_data: str = "", thumbnail_source: str = "",
@@ -3518,6 +3350,7 @@ class ProjectDetailsDialog(QDialog):
         self.download_folder.setPlaceholderText("Use the application download folder")
         self.setMinimumWidth(430)
         form = QFormLayout(self)
+        form.setContentsMargins(24, 24, 24, 24)
         self.name = QLineEdit()
         self.name.setPlaceholderText("Project name")
         self.name.setText(name)
@@ -3526,7 +3359,7 @@ class ProjectDetailsDialog(QDialog):
         self.description.setPlaceholderText("Short description shown in the project library")
         self.description.setPlainText(suggested_description[:240])
         self.description.setFixedHeight(90)
-        self.collection = QComboBox()
+        self.collection = DirectorComboBox()
         self.collection.setEditable(True)
         self.collection.addItem("No collection", "")
         for value in sorted(set(collections or []), key=str.casefold):
@@ -3562,7 +3395,7 @@ class ProjectDetailsDialog(QDialog):
             item.setSizeHint(QSize(116, 132))
             self.thumbnail_list.addItem(item)
             self.thumbnail_list.setCurrentItem(item)
-        self.custom_thumbnail_button = QPushButton("Upload custom thumbnail…")
+        self.custom_thumbnail_button = ActionButton("Upload custom thumbnail…")
         self.custom_thumbnail_button.clicked.connect(self.choose_custom_thumbnail)
         thumbnail_layout.addWidget(self.thumbnail_list)
         thumbnail_layout.addWidget(self.custom_thumbnail_button)
@@ -3580,7 +3413,7 @@ class ProjectDetailsDialog(QDialog):
         self.note_input = QLineEdit()
         self.note_input.setPlaceholderText("Type a note and press Enter…")
         self.note_input.returnPressed.connect(self.commit_note)
-        add_note = QPushButton("Add")
+        add_note = ActionButton("Add")
         add_note.clicked.connect(self.commit_note)
         note_entry.addWidget(self.note_date)
         note_entry.addWidget(self.note_input, 1)
@@ -3597,7 +3430,7 @@ class ProjectDetailsDialog(QDialog):
         form.addRow("Download folder", self.download_folder)
         form.addRow("Thumbnail", thumbnail_box)
         form.addRow("Notes", notes_box)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons = DirectorButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
@@ -3678,7 +3511,7 @@ class ProjectDetailsDialog(QDialog):
         name = f"{self.name.text().strip() or 'Untitled'} - {item.text()}"
         directory = self.download_folder.text().strip()
         menu = QMenu(self.thumbnail_list)
-        menu.addAction('Export Image', lambda: self.parent().export_thumbnail_image(image, name, directory))
+        menu.addAction(MENU_TEXT['projectdetailsdialog_export_image'], lambda: self.parent().export_thumbnail_image(image, name, directory))
         menu.exec(self.thumbnail_list.viewport().mapToGlobal(position))
 
     def refresh_notes(self) -> None:
@@ -3900,7 +3733,7 @@ class ProjectPropertiesPanel(QWidget):
         if not self.project_id:
             return None
         try:
-            return json.loads((project_library_path() / f"{self.project_id}.meta.json").read_text(encoding="utf-8"))
+            return json.loads((storage_paths.metadata(project_library_path(), self.project_id)).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
 
@@ -4018,17 +3851,15 @@ class AIWorkingMarquee(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._phase = 0
         self._title = "✦ AI working…"
-        self._clock = QTimer(self)
-        self._clock.setInterval(65)
-        self._clock.timeout.connect(self._animate)
+        self._clock = Motion(self, 715, end=22.0, loops=-1)
+        self._clock.value_changed.connect(self._animate)
         self.hide()
 
     def begin(self, title="✦ AI working…"):
         self._title = title
         self.setAccessibleName(title)
-        self._phase = 0
         self.show()
-        if not self._clock.isActive():
+        if not self._clock.running:
             self._clock.start()
         self.update()
 
@@ -4036,8 +3867,8 @@ class AIWorkingMarquee(QFrame):
         self._clock.stop()
         self.hide()
 
-    def _animate(self):
-        self._phase = (self._phase + 2) % 22
+    def _animate(self, value):
+        self._phase = round(value) % 22
         self.update()
 
     def paintEvent(self, event):
@@ -4252,6 +4083,16 @@ class MainWindow(QMainWindow):
         self._viewport_timer.setSingleShot(True);self._viewport_timer.setInterval(0)
         self._viewport_timer.timeout.connect(self.keep_window_on_screen)
         self.settings = QSettings()
+        from .gemini_transport import model_name
+        saved_model = self.settings.value("gemini_model", "", str)
+        if saved_model:
+            try:
+                canonical = model_name(saved_model)
+            except ValueError:
+                pass  # Keep custom IDs visible for correction in Settings.
+            else:
+                if canonical != saved_model:
+                    self.settings.setValue("gemini_model", canonical)
         self._settings_sync_timer = QTimer(self)
         self._settings_sync_timer.setSingleShot(True)
         self._settings_sync_timer.setInterval(250)
@@ -4320,8 +4161,17 @@ class MainWindow(QMainWindow):
         self._close_after_jobs = False
         self._close_saves_queued = False
         self._closing_progress = None
-        self._closing_total = 0
+        self._segment_previews = {}
+        self._segment_preview_running = False
+        self._segment_preview_timer = QTimer(self, singleShot=True, interval=16)
+        self._segment_preview_timer.timeout.connect(self.load_segment_preview_batch)
+        self._library_cover_queue = {}
+        self._library_cover_running = False
+        self._library_cover_timer = QTimer(self, singleShot=True, interval=16)
+        self._library_cover_timer.timeout.connect(self.load_library_cover_batch)
         self._open_serial = 0
+        self._opening_project_pane = None
+        self._project_fades = []
         self._revealed_project_id: str | None = None
         self._timeline_signature = ()
         self._loading = True
@@ -4329,7 +4179,7 @@ class MainWindow(QMainWindow):
         splash = getattr(QApplication.instance(), '_director_splash', None)
         if splash:
             splash.set_status('Creating timeline and project panels…')
-            QApplication.processEvents()
+        self.setStyleSheet(self._workspace_css(self._workspace_scale()))
         from .render_queue import RenderQueue
         self.render_queue=RenderQueue(self.start_render_worker, self)
         self._build_ui()
@@ -4359,19 +4209,20 @@ class MainWindow(QMainWindow):
                 install_prompt_tags(editor)
         if splash:
             splash.set_status('Preparing text tools and appearance…')
-            QApplication.processEvents()
         self.magic_overlay = MagicBuildOverlay(self)
         self.inline_typing = LiveTypingPreview(self)
         self.paragraph_review = ParagraphDiffReview(self)
         self.paragraph_review.decisionMade.connect(self.segment_review_decided)
+        self.paragraph_review.stagedDecision.connect(self.save_segment_proposal_decisions)
         self.segment_prompt_review = SegmentPromptReview(self)
         self.reasoning_dock = ReasoningActivityDock(self)
+        self.render_queue.job_event.connect(self.reasoning_dock.image_event)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.reasoning_dock)
         for dock in self.findChildren(QDockWidget, options=Qt.FindChildOption.FindDirectChildrenOnly):
             dock.setProperty('adobePanel', True)
             dock.dockLocationChanged.connect(lambda *_: self._viewport_timer.start())
             dock.visibilityChanged.connect(lambda *_: self._viewport_timer.start())
-        self._apply_theme()
+        self._apply_theme_metrics(self._workspace_scale())
         geometry = self.settings.value("window/geometry")
         state = self.settings.value("window/state")
         if state:
@@ -4396,11 +4247,10 @@ class MainWindow(QMainWindow):
         self.panel_rails=PanelRails(self,[
             ('Projects',toolbar_icon('projects'),self.project_dock,'left'),
             ('Timeline',toolbar_icon('preview'),self.timeline_dock,'right'),
-            ('Effects Library',toolbar_icon('catalog'),self.effects_dock,'left'),
+            ('Instructions & Effects',toolbar_icon('catalog'),self.effects_dock,'left'),
             ('Media Catalog',toolbar_icon('library-catalog'),self.catalog_dock,'left'),
             ('Reference Media',toolbar_icon('references'),self.minimax_panel.reference_dock,'right'),
             ('Video Preview',toolbar_icon('preview'),self.project_preview_dock,'right'),
-            ('Image Generation',prompt_action_icon('action-generate'),self.image_generation_dock,'right'),
             *[(dock.windowTitle(), toolbar_icon('downloads'), dock, 'right') for dock in self.audio_generation_docks.values()],
             ('Project Files',toolbar_icon('project-files'),self.project_files_dock,'right'),
             ('Properties',toolbar_icon('settings'),self.project_properties_dock,'right'),
@@ -4419,15 +4269,29 @@ class MainWindow(QMainWindow):
         self.tabifiedDockWidgetActivated.connect(lambda *_: self.queue_project_panel_width_restore())
         from .project_history import ProjectHistory
         self.project_history = ProjectHistory(self)
+        from .timeline_keys import TimelineKeys
+        self.timeline_keys = TimelineKeys(self)
         from .timeline_groups import TimelineGroups
         self.timeline_groups = TimelineGroups(self)
         QTimer.singleShot(0, self.restore_startup_workspace)
+        from .revision_migration import launch
+        QTimer.singleShot(3500, self, lambda: launch(self))
         self.update_window_title()
         # In particular on Wayland, restoring maximized geometry before moving
         # the toolbar into the header leaves Qt's toolbar layout in transition.
         # Finish all chrome/dock construction before applying the saved extent.
         if geometry:
             self.restoreGeometry(geometry)
+
+    def add_catalog_paths(self, paths):
+        from .catalog import catalog_audio
+        audio, visual = [], []
+        for path in paths:
+            (audio if catalog_audio(path) else visual).append(path)
+        if audio:
+            self.audio_panel.add_paths(audio)
+        if visual:
+            self.add_media_paths(visual)
 
     def open_catalog_viewer(self, entry):
         entries = [self.media_catalog.tiles.item(i).data(Qt.ItemDataRole.UserRole)
@@ -4450,11 +4314,12 @@ class MainWindow(QMainWindow):
                 self.addAction(action)
             return action
 
-        self.new_project_action = command("New Project", "new", self.new_project, QKeySequence.StandardKey.New)
-        self.open_project_action = command("Open", "open", self.open_project, QKeySequence.StandardKey.Open)
+        from .hotkey_bindings import binding
+        self.new_project_action = command("New Project", "new", self.new_project, binding(self.settings, "new"))
+        self.open_project_action = command("Open", "open", self.open_project, binding(self.settings, "open"))
         self.save_project_action = command("Save to Library", "save", self.save_library_project,
-                                           QKeySequence.StandardKey.Save)
-        self.save_all_action = command("Save All", "save-all", self.save_all_projects, "Ctrl+Shift+S")
+                                           binding(self.settings, "save"))
+        self.save_all_action = command("Save All", "save-all", self.save_all_projects, binding(self.settings, "save_all"))
         self._build_project_dock()
         self._build_project_preview_dock()
         self._build_project_files_dock()
@@ -4464,9 +4329,10 @@ class MainWindow(QMainWindow):
         self.catalog_dock = QDockWidget("Media Catalog", self)
         self.catalog_dock.setObjectName("mediaCatalogDock")
         self.media_catalog = MediaCatalog(self)
-        self.media_catalog.add_to_timeline.connect(self.add_media_paths)
+        self.media_catalog.add_to_timeline.connect(self.add_catalog_paths)
         self.media_catalog.view_requested.connect(self.open_catalog_viewer)
         from .image_upscale_ui import edit_catalog
+        self.media_catalog.model_edit_requested.connect(lambda entry, family: edit_catalog(self, entry, family=family))
         self.media_catalog.edit_requested.connect(lambda entry: edit_catalog(self, entry))
         self.catalog_dock.setWidget(self.media_catalog)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.catalog_dock)
@@ -4603,9 +4469,8 @@ class MainWindow(QMainWindow):
         help_button.setAccessibleName("Help and setup")
         help_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         help_menu = QMenu(help_button)
-        help_menu.addAction("Interactive illustrated manual", self.open_interactive_help)
-        help_menu.addAction("Setup wizard…", self.show_onboarding)
-        help_menu.addAction("Image generation panel", lambda: self.image_generation_dock.show())
+        help_menu.addAction(MENU_TEXT['mainwindow_interactive_illustrated_manual'], self.open_interactive_help)
+        help_menu.addAction(MENU_TEXT['mainwindow_setup_wizard'], self.show_onboarding)
         panels_menu = QMenu('Panels', toolbar)
         for dock in self.prompt_surface.docks.values() if hasattr(self, 'prompt_surface') else ():
             panels_menu.addAction(dock.toggleViewAction())
@@ -4753,6 +4618,7 @@ class MainWindow(QMainWindow):
         self.main_track_label.setFixedWidth(38)
         track_row.addWidget(self.main_track_label)
         self.timeline = TimelineListWidget()
+        self.timeline.viewport_painted.connect(self.schedule_segment_previews)
         self.timeline.setObjectName("timeline")
         self.timeline.setProperty("dropActive", False)
         self.timeline.setViewMode(QListWidget.ViewMode.ListMode)
@@ -4775,7 +4641,6 @@ class MainWindow(QMainWindow):
         self.timeline.projects_dropped.connect(self.project_files_dropped)
         self.timeline.project_groups_dropped.connect(self.append_project_groups)
         self.timeline.horizontalScrollBar().valueChanged.connect(self.ruler.set_offset)
-        self.timeline_loading = TimelineLoadingOverlay(self.timeline.viewport())
         track_row.addWidget(self.timeline, 1)
         from .extension_timeline import ExtensionBrackets
         self.extension_brackets = ExtensionBrackets(self)
@@ -5014,7 +4879,16 @@ class MainWindow(QMainWindow):
         self.length_label = length_label
         length_label.hide()
         length_label.setObjectName("groupLabel")
-        self.requested_length = QDoubleSpinBox()
+        class GroupLength(QDoubleSpinBox):
+            def stepBy(control, steps):
+                if not hasattr(self, 'studio_snap') or not h3_snap_enabled(self, self._active_render_group):
+                    return super().stepBy(steps)
+                current = round(control.value() * FPS)
+                index = (current - 5) / 17
+                base = math.floor(index) if steps > 0 else math.ceil(index)
+                control.setValue(max(0, 5 + 17 * (base + steps)) / FPS)
+
+        self.requested_length = GroupLength()
         self.requested_length.setObjectName("timelineSpin")
         self.requested_length.setRange(0, sys.float_info.max)
         self.requested_length.setSingleStep(1 / FPS)
@@ -5344,19 +5218,14 @@ class MainWindow(QMainWindow):
         self._video_block_frames = {}
         self._video_generation_counts = {}
         self._local_video_busy = False
-        self.image_generation_dock = QDockWidget("IMAGE GENERATION", self)
-        self.image_generation_dock.setObjectName("imageGenerationDock")
-        self.image_generation_panel = ImageGenerationPanel()
         self._local_artwork_cancel = {}
-        self.image_generation_panel.cancel_requested.connect(self.cancel_local_artwork)
-        self.image_generation_dock.setWidget(self.image_generation_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.image_generation_dock)
-        self.image_generation_dock.hide()
-        from .render_widgets import RenderQueuePanel
+        from .render_widgets import RenderQueuePanel, render_icon
         self.render_queue_dock=QDockWidget('RENDER QUEUE',self)
         self.render_queue_dock.setObjectName('renderQueueDock')
         self.render_queue_dock.setMinimumWidth(200)
         self.render_queue_panel=RenderQueuePanel(self.render_queue,self)
+        from .preview_controls import add_preview_controls
+        add_preview_controls(self.render_queue_panel, self.settings)
         self.render_queue_panel.project_requested.connect(self.open_render_project)
         self.render_queue_panel.refresh_requested.connect(self.refresh_waiting_render)
         self.render_queue_panel.render_next_requested.connect(self.render_tile_next)
@@ -5366,20 +5235,57 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,self.render_queue_dock)
         self.render_queue_dock.hide()
         self.render_queue.changed.connect(self.update_render_controls)
-        panel = self.project_preview_panel
-        row = QHBoxLayout()
-        self.local_video_generate = QPushButton("✦ Generate locally")
+        self.render_preview_panel = panel = ProjectPreviewPanel(self.render_queue_panel)
+        panel.choose.hide()
+        panel.export.hide()
+        panel.setAcceptDrops(False)
+        panel.video.setAcceptDrops(False)
+        panel.stop_requested.connect(panel.player.stop)
+        split = self.render_player_split = QSplitter(Qt.Orientation.Vertical)
+        split.setObjectName('renderPlayerSplit')
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(8)
+        split.setStyleSheet(
+            'QSplitter#renderPlayerSplit::handle {background:#364351; border-top:1px solid #617787; border-radius:3px;}'
+            'QSplitter#renderPlayerSplit::handle:hover {background:#478b98;}')
+        split.addWidget(panel)
+        split.addWidget(self.render_queue_panel.controls)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.handle(1).setToolTip('Drag to resize the render player')
+        self.render_queue_panel.layout().addWidget(split, 1)
+        self.render_queue_dock.visibilityChanged.connect(
+            lambda visible: panel.set_preview_visible(visible and not panel.isHidden()))
+        self.render_queue_dock.visibilityChanged.connect(self.render_preview_visibility)
+        row = self.render_queue_panel.action_row
+        self.local_video_generate = QPushButton(render_icon('rendering'), 'Generate')
+        self.local_video_generate.setObjectName('queueGenerate')
+        self.local_video_generate.setMinimumHeight(30)
+        self.local_video_generate.setStyleSheet("""
+            QPushButton#queueGenerate {background:#1e4955; border:1px solid #397583;
+                border-radius:5px; padding:0 10px; color:#e1f8ff; font-weight:600;}
+            QPushButton#queueGenerate:hover {background:#285d6b;}
+            QPushButton#queueGenerate:pressed {background:#173b45;}
+        """)
         self.local_video_generate.setToolTip("Queue a video render with the current prompt and settings. You can queue another take during rendering.")
         self.local_video_generate.clicked.connect(lambda: self.generate_local_video(force_render=True))
-        self.local_video_cancel_button = QPushButton("Cancel generation")
+        self.local_video_cancel_button = QPushButton(studio_icon('stop'), '')
+        self.local_video_cancel_button.setFixedSize(32, 30)
+        self.local_video_cancel_button.setAccessibleName('Cancel generation')
+        self.local_video_cancel_button.setToolTip('Cancel all queued and active videos for this project')
         self.local_video_cancel_button.clicked.connect(self.cancel_queued_video)
         self.local_video_cancel_button.hide()
         self.render_scope=QComboBox();self.render_scope.setObjectName('videoRenderScope');self.render_scope.addItem('All groups',None)
         self.render_scope.setToolTip('Render all groups, a chosen group, or only groups without an attached video.')
-        row.addWidget(self.local_video_generate);row.addWidget(self.render_scope); row.addWidget(self.local_video_cancel_button)
-        panel.layout().insertLayout(1, row)
+        self.render_scope.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.render_scope.setMinimumWidth(68)
+        self.render_scope.setFixedHeight(30)
+        row.insertWidget(0, self.local_video_generate)
+        row.insertWidget(1, self.render_scope, 1)
+        row.insertWidget(2, self.local_video_cancel_button)
         self.local_video_pill = ProgressPill(panel, anchor=panel.video_surface, top_left=True)
         self.local_video_log = GenerationLog()
+        self.render_queue.job_event.connect(self.on_render_queue_event)
         log = self.local_video_log
         log.toggle.setText("Verbose")
         log.toggle.setToolTip("Show verbose render output")
@@ -5395,15 +5301,13 @@ class MainWindow(QMainWindow):
         self.preview_log_split.setStyleSheet(
             'QSplitter#previewLogSplit::handle{background:#2d3642;border-top:1px solid #627287;border-bottom:1px solid #141a22}'
             'QSplitter#previewLogSplit::handle:hover{background:#526780}')
-        preview_layout = panel.layout()
-        video_index = preview_layout.indexOf(panel.preview_display)
-        preview_layout.removeWidget(panel.preview_display)
-        self.preview_log_split.addWidget(panel.preview_display)
+        preview_layout = self.render_queue_panel.controls.layout()
+        self.preview_log_split.addWidget(self.render_queue_panel.list)
         self.preview_log_split.addWidget(log)
         self.preview_log_split.setStretchFactor(0, 4)
         self.preview_log_split.setStretchFactor(1, 1)
-        self.preview_log_split.handle(1).setToolTip("Resize Video Preview and verbose output")
-        preview_layout.insertWidget(video_index, self.preview_log_split, 1)
+        self.preview_log_split.handle(1).setToolTip("Resize queue and verbose output")
+        preview_layout.addWidget(self.preview_log_split, 2)
         log.toggle.toggled.connect(self.update_preview_log_split)
         self.preview_log_split.splitterMoved.connect(self.save_preview_log_split)
         self.update_preview_log_split(log.toggle.isChecked())
@@ -5411,6 +5315,30 @@ class MainWindow(QMainWindow):
         self.network_render=NetworkRenderController(self)
         from .cast_preview import CastPreviewController
         self.cast_preview=CastPreviewController(self)
+        toggle = self.render_queue_panel.preview_toggle
+        toggle.setChecked(self.settings.value('window/renderPlayerVisible', True, type=bool))
+        self.set_render_player_visible(toggle.isChecked())
+        toggle.toggled.connect(self.set_render_player_visible)
+        split.splitterMoved.connect(self.save_render_player_height)
+
+    def save_render_player_height(self, *_):
+        height = self.render_player_split.sizes()[0]
+        if height > 0:
+            self.settings.setValue('window/renderPlayerHeight', height)
+            self.queue_settings_sync()
+
+    def set_render_player_visible(self, visible):
+        toggle = self.render_queue_panel.preview_toggle
+        description = 'Hide render player' if visible else 'Show render player'
+        toggle.setToolTip(description)
+        toggle.setAccessibleName(description)
+        panel = self.render_preview_panel
+        panel.setVisible(visible)
+        if visible:
+            height = self.settings.value('window/renderPlayerHeight', 260, type=int)
+            self.render_player_split.setSizes([height, max(1, self.render_player_split.height() - height - 8)])
+        panel.set_preview_visible(visible and self.render_queue_dock.isVisible())
+        self.settings.setValue('window/renderPlayerVisible', visible)
 
     def update_preview_log_split(self, expanded):
         handle = self.preview_log_split.handle(1)
@@ -5483,33 +5411,102 @@ class MainWindow(QMainWindow):
                 card.set_group_color(palette.get(tag.casefold()))
 
     def open_render_project(self, project_id, group=None):
+        self._tile_navigation = token = object()
+
         def reveal_group():
-            if group is None or project_id != self.current_project_id:
+            if token is not self._tile_navigation or group is None or project_id != self.current_project_id:
                 return
             sequence = self.workspace_engine == 'shot_sequence'
             segments = self.shot_sequence_panel.sequence_shots if sequence else self.segments
-            row = next((i for i, segment in enumerate(segments)
-                        if str(segment.render_group) == str(group)), None)
-            if row is None:
+            rows = [i for i, segment in enumerate(segments) if str(segment.render_group) == str(group)]
+            if not rows:
                 return
             self.timeline_dock.show()
             self.timeline_dock.raise_()
+            view = self.shot_sequence_panel.shots if sequence else self.timeline
+            if rows[-1] >= view.count() or (sequence and rows[-1] >= len(view.clips)):
+                return
+            row = view.currentRow() if view.currentRow() in rows else rows[0]
+            bar = view.horizontalScrollBar()
+            start = bar.value()
             if sequence:
-                shots = self.shot_sequence_panel.shots
-                if row < shots.count() and row < len(shots.clips):
-                    shots.setCurrentRow(row)
-                    rect = shots.clip_rect(row)
-                    shots.ensureVisible(round(rect.left()), round(rect.center().y()))
+                view.setCurrentRow(row)
             else:
-                item = self.timeline.item(row)
-                if item is not None:
-                    self.timeline.setCurrentItem(item, QItemSelectionModel.SelectionFlag.ClearAndSelect)
-                    self.timeline.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
+                view._cancel_smooth_scroll()
+                self.select_timeline_group(segments[row].render_group, row=row)
+            # Qt auto-reveals current items. Restore the starting position before painting.
+            bar.setValue(start)
+
+            def center():
+                if (token is not self._tile_navigation or self.current_project_id != project_id
+                        or view.currentRow() != row or rows[-1] >= view.count()
+                        or bar.value() != start):
+                    return
+                width = view.viewport().width()
+                first, last = rows[0], rows[-1]
+                if sequence:
+                    if last >= len(view.clips):
+                        return
+                    initial = view.scale
+                    begin = min(view.clips[i]['start'] for i in rows)
+                    end = max(view.clips[i]['end'] for i in rows)
+                    available = width - view.LEFT
+                    scale = min(500, max(1, available - 24) / max(.001, end - begin))
+                    target = (begin + end) * scale / 2 - available / 2
+                    previous = getattr(view, '_tile_motion', None)
+                    if previous:
+                        previous.stop()
+                        previous.deleteLater()
+                else:
+                    initial = self.pixels_per_second
+                    durations = self.grouped_sequence.display_durations()
+                    chrome = self.extension_chrome()
+                    begin = sum(durations[:first])
+                    duration = sum(durations[first:last + 1])
+                    extra = sum(chrome[first:last + 1])
+                    scale = min(self.timeline_scale.maximum(), max(1, width - extra - 24) / max(.001, duration))
+                    target = (begin + duration / 2) * scale + sum(chrome[:first]) + (extra - width) / 2
+                    view._cancel_smooth_scroll()
+
+                animation = Motion(view, 400, easing=QEasingCurve.Type.InOutCubic)
+                if sequence:
+                    view._tile_motion = animation
+                    bar.sliderPressed.connect(animation.stop)
+                else:
+                    view._scroll_animation = animation
+                    view._scroll_target = max(0, round(target))
+                    animation.finished.connect(view._smooth_scroll_finished)
+
+                def move(progress):
+                    if (token is not self._tile_navigation or self.current_project_id != project_id
+                            or view.currentRow() != row or last >= view.count()):
+                        return
+                    zoom = initial + (scale - initial) * progress
+                    if sequence:
+                        view._fit = False
+                        view.scale = zoom
+                        view.resize_canvas()
+                    else:
+                        self.timeline_fit_mode = False
+                        self.autofit_tail_extension = 0
+                        self.pixels_per_second = zoom
+                        self.ruler.set_scale(zoom)
+                        blocked = self.timeline_scale.blockSignals(True)
+                        self.timeline_scale.setValue(max(1, round(zoom)))
+                        self.timeline_scale.blockSignals(blocked)
+                        self.update_timeline_layout(geometry_only=True, keep_scroll=True)
+                    bar.setValue(round(start + (max(0, target) - start) * progress))
+
+                animation.value_changed.connect(move)
+                animation.start()
+            QTimer.singleShot(0, view, center)
 
         if project_id == self.current_project_id:
             reveal_group()
         elif project_id:
             def opened():
+                if token is not self._tile_navigation:
+                    return
                 reveal_group()
                 selected = self.render_queue_panel.selected_job()
                 if selected and selected.project_id == project_id and selected.render_group == group:
@@ -5529,16 +5526,22 @@ class MainWindow(QMainWindow):
 
     def refresh_render_scope(self):
         if not hasattr(self,'render_scope'):return
-        selected=self.render_scope.currentData()
-        groups=list(self.render_groups())
+        groups = tuple(self.render_groups())
+        if self.render_scope.count() and groups == getattr(self, '_render_scope_groups', None):
+            return
+        self._render_scope_groups = groups
+        selected = self.render_scope.currentData()
         self.render_scope.blockSignals(True);self.render_scope.clear();self.render_scope.addItem('All groups',None)
-        for index,group in enumerate(groups):self.render_scope.addItem(f'Group {index+1} only',group)
+        for index,group in enumerate(groups):self.render_scope.addItem((self.render_group_options.get(str(group),{}).get('groupName') or f'Group {index+1}') + ' only',group)
         self.render_scope.addItem('Missing group videos only','__missing_group_videos__')
         found=self.render_scope.findData(selected)
         self.render_scope.setCurrentIndex(max(0,found));self.render_scope.setVisible(len(groups)>1)
         self.render_scope.blockSignals(False)
 
     def generate_missing_group_videos(self, *, force_render=False):
+        if hasattr(self, 'frame_preparation') and self.frame_preparation.defer(
+                self.generate_missing_group_videos, force_render=force_render):
+            return
         self.store_render_group()
         missing=[]
         for group,items in self.render_groups().items():
@@ -5568,6 +5571,9 @@ class MainWindow(QMainWindow):
 
     def generate_group_video_batch(self, *, force_render=False):
         """Queue generated groups while retaining full-length source-only clips."""
+        if hasattr(self, 'frame_preparation') and self.frame_preparation.defer(
+                self.generate_group_video_batch, force_render=force_render):
+            return
         self.store_render_group()
         candidates=[]
         for group,items in self.render_groups().items():
@@ -5620,19 +5626,22 @@ class MainWindow(QMainWindow):
                 if priority == 'next':
                     self.render_tile_next(pending)
                 else:
-                    self.render_queue.render_now(pending)
+                    self.render_queue_panel.render_now_with_focus(pending, tile_id=pending.id)
                 return
         job = self.generate_local_video(selected_group=group, force_render=True)
         if job is not None and job.state == 'Waiting':
             if priority == 'next':
                 self.render_queue.schedule_next(job)
             elif priority == 'now':
-                self.render_queue.render_now(job)
+                self.render_queue_panel.render_now_with_focus(job, tile_id=job.id)
 
     def generate_local_video(self, *, force_render=False, predecessor_jobs=None, join_project_group=True,
                              selected_group=None):
         if selected_group is None:
             selected_group = self.render_scope.currentData()
+        if hasattr(self, 'frame_preparation') and self.frame_preparation.defer(
+                self.generate_local_video, force_render=force_render, predecessor_jobs=predecessor_jobs, join_project_group=join_project_group, selected_group=selected_group):
+            return
         if selected_group is None and len(self.render_groups())>1:
             self.generate_group_video_batch(force_render=force_render);return
         if selected_group=='__missing_group_videos__':
@@ -5690,10 +5699,13 @@ class MainWindow(QMainWindow):
         request = dict(kind="video", profile=profile, prompt=prompt,
             duration=self.render_group_duration(grouped_segments[0][0]), width=width, height=height,
             steps=profile["video_steps"], seed=profile["video_seed"])
-        from .blend_conditioning import accepts_incoming_tail, append_incoming, append_outgoing, outgoing_spec, stored_group_clip
+        from .blend_conditioning import accepts_incoming_tail, append_incoming, append_outgoing, outgoing_spec, stored_group_clip, incoming_clip_duration
         outgoing_specs = {group: outgoing_spec(self, group, items, profile['video_variant'])
                           for (group, items), profile in zip(grouped_segments, group_profiles)}
         selected_incoming_side=self.extension_transition(selected_group).get('side','source') if selected_group is not None else 'source'
+        from .blend_conditioning import group_crop
+        group_crops = {key: group_crop(self, key) for key, _ in all_groups}
+        selected_crop=None
         selected_continuation=None
         continuation_job=None
         if selected_group is not None:
@@ -5702,6 +5714,7 @@ class MainWindow(QMainWindow):
             if (position and accepts_incoming_tail(conditioning_segments) and transition['blend'] != 'cut'
                     and transition['overlap'] > 0):
                 previous=all_groups[position-1][0]
+                selected_crop = group_crops.get(previous)
                 previous_options=self.render_group_options.get(str(previous),{})
                 clip=stored_group_clip(self.render_group_options, previous)
                 eligible = self.render_queue.jobs if predecessor_jobs is None else predecessor_jobs
@@ -5712,26 +5725,27 @@ class MainWindow(QMainWindow):
                 if continuation_job is not None:
                     # Resolve the output only when the queue has completed this
                     # dependency; attaching it to the preview is asynchronous.
-                    selected_continuation=(None,self.render_group_duration(previous),transition['overlap'],profile['video_variant'],0)
+                    parent_length = self.render_group_duration(previous)
+                    selected_continuation=(None,parent_length,transition['overlap'],profile['video_variant'],0)
                 elif clip:
-                    previous_duration=float(clip.get('duration') or self.render_group_duration(previous))
+                    previous_duration=incoming_clip_duration(clip, self.render_group_duration(previous), profile['video_variant'])
                     selected_continuation=(clip['path'],previous_duration,transition['overlap'],profile['video_variant'],float(clip.get('trim_start') or 0))
         block_durations = [self.render_group_duration(group) for group,items in grouped_segments] if extensions else [float(request['duration'])]
-        from .local_generation import video_limit_frames,align_h3_frames
-        if extensions and any(not length>0 or align_h3_frames(length)>video_limit_frames(block_profile)
+        from .local_generation import video_limit_frames,align_h3_frames,video_request_frames
+        if extensions and any(not length>0 or video_request_frames(dict(profile=block_profile,duration=length))>video_limit_frames(block_profile)
                               for length,block_profile in zip(block_durations,group_profiles)):
             QMessageBox.information(self,'Video extensions','Set each generated block within the selected render host’s maximum frame count using the timeline length control.')
             return
         blend_settings=[self.extension_transition(group) for group,items in grouped_segments[1:]]
         if extensions: request['duration'] = block_durations[0]
-        request['frame_count']=align_h3_frames(request['duration'])
+        request['frame_count']=video_request_frames(dict(profile=profile,duration=request['duration']))
         workspace = (self.workspace_revision, self.current_project_id, self.project_type)
         import threading
         video_cancel=threading.Event()
         preview_key = self.video_preview_key(workspace)
         generation = self._video_generation_counts.get(preview_key,0)+1
         self._video_generation_counts[preview_key] = generation
-        previous_preview = getattr(self.project_preview_panel, "pending_preview_path", "")
+        previous_preview = getattr(self.render_preview_panel, "pending_preview_path", "")
         def current(): return self.resolve_video_key(preview_key)==self.video_preview_key()
         def event(value):
             job = self.render_queue.callback_job
@@ -5739,11 +5753,7 @@ class MainWindow(QMainWindow):
                 return
             if value.get('kind')=='preview':
                 self._video_preview_cache[self.resolve_video_key(preview_key)] = {**value,'generation':generation}
-            if not current(): return
-            self.local_video_log.receive_event(value)
-            if value.get("kind") == "progress": self.local_video_pill.update_event(value)
-            elif value.get("kind") == "preview":
-                self.show_video_render_preview(value)
+            if not current() and job is not getattr(self, '_queue_video_job', None): return
         def operation(cancel=video_cancel):
             from .local_conditioning import video_references
             from .project_archive import materialize_source
@@ -5753,7 +5763,7 @@ class MainWindow(QMainWindow):
             if selected_continuation:
                 path,duration,overlap,mode,trim_start=selected_continuation
                 if continuation_job is not None:path=continuation_job.output_path
-                append_incoming(conditioning, path, duration, overlap, mode, trim_start, selected_incoming_side)
+                append_incoming(conditioning, path, duration, overlap, mode, trim_start, selected_incoming_side, selected_crop)
             from .render_cache import cached_render
             append_outgoing(conditioning,outgoing_specs.get(grouped_segments[0][0]),request['duration'],profile['video_variant'])
             prepared={**request,'conditioning':conditioning,'references':extra_references}
@@ -5761,8 +5771,8 @@ class MainWindow(QMainWindow):
                                  lambda:run_request(prepared,cancel=cancel),cancel)
         def finish():
             self.update_render_controls()
-            if current():self.local_video_pill.hide()
-            if current(): self.project_preview_panel.player.setLoops(QMediaPlayer.Loops.Once)
+            if current() and self.accepts_video_preview(self.render_queue.callback_job):self.local_video_pill.hide()
+            if current(): self.render_preview_panel.player.setLoops(QMediaPlayer.Loops.Once)
         def cancelled():
             finish()
             if current():self.grouped_sequence.show_group()
@@ -5803,36 +5813,33 @@ class MainWindow(QMainWindow):
 
             if not current():
                 self.statusBar().showMessage("Queued video saved for its original project.", 8000); return
-            if not self._preview_is_pinned():
-                self.project_preview_panel.set_project(self.current_project_name or "Generated video", result["path"], preserve_frame=True)
+            if self.accepts_video_preview(self.render_queue.callback_job):
+                self.render_preview_panel.set_project(self.current_project_name or "Generated video", result["path"], preserve_frame=True)
             self._local_result_video = {"scope": result_scope, "path": result["path"]}
             self.statusBar().showMessage("Local video ready · " + result["path"], 12000)
         def failed(message):
             finish()
             if current():
-                self.local_video_log.receive_event({"kind": "error", "message": str(message)})
                 self.grouped_sequence.show_group()
                 self.statusBar().showMessage(str(message), 15000)
         def started():
             self.update_render_controls()
             if current():
-                if not self._preview_is_pinned():
-                    self.timeline_preview.cancel()
-                    self.grouped_sequence.timeline_active=False
-                self.local_video_log.clear();self.project_preview_dock.show()
-                self.project_preview_panel._generation_autoplay=True
+                self.render_queue_dock.show()
+                self.render_preview_panel._generation_autoplay=True
         if not extensions:
             from .queue_persistence import video_spec
+            from .render_widgets import video_details
             continuation=None
             if selected_continuation:
                 path,length,overlap,mode,trim=selected_continuation
-                continuation=dict(path=path or '',duration=length,overlap=overlap,trim_start=trim,side=selected_incoming_side)
+                continuation=dict(path=path or '',duration=length,overlap=overlap,trim_start=trim,side=selected_incoming_side,video_crop=selected_crop)
             portable=video_spec(request,conditioning_segments,extra_references,continuation=continuation,
                 previous_job=continuation_job.id if continuation_job is not None else '',workspace_type=self.project_type,
                 attachment_revision=attachment_revisions[str(grouped_segments[0][0])],outgoing=outgoing_specs.get(grouped_segments[0][0]))
             job = self.start_render_job(operation,(),ready,failed,title=self.current_project_name or 'Untitled video',
                 source='local',model='MiniMax H3',kind='Video',mode=profile['video_variant'],
-                details=f"{request['width']} × {request['height']} · {request['duration']} s · {request['steps']} steps",
+                details=video_details(request),
                 progress=event,cancel=video_cancel,started=started,cancelled=cancelled,
                 workspace_key=preview_key,generation_number=generation,render_group=grouped_segments[0][0],
                 dependencies=(continuation_job.id,) if continuation_job is not None else (),
@@ -5866,8 +5873,9 @@ class MainWindow(QMainWindow):
                         if segment.kind in ('image','video'):materialize_source(segment)
                     conditioning = video_references(block_segments,[],block_duration)
                     if borrow_previous:
-                        append_incoming(conditioning, previous.output_path, previous_duration, transition['overlap'],
-                                        block_profile['video_variant'], 0, transition.get('side','source'))
+                        parent_length = previous_duration
+                        append_incoming(conditioning, previous.output_path, parent_length, transition['overlap'],
+                                        block_profile['video_variant'], 0, transition.get('side','source'), group_crops.get(previous_group))
                     from .render_cache import cached_render
                     prepared={**request,'profile':block_profile,'prompt':block_prompt,'duration':block_duration,'frame_count':align_h3_frames(block_duration),
                               'conditioning':conditioning,'references':block_refs,'transition':transition,'dependencyRevision':dependency_revisions[str(group)]}
@@ -5887,7 +5895,7 @@ class MainWindow(QMainWindow):
                     finish()
                     self._video_block_frames.setdefault(self.resolve_video_key(preview_key),{})[str(group)]={key:result.get(key,'') for key in ('first_frame','last_frame')}
                     if current():
-                        for diagram in self.timeline.findChildren(QWidget,'extensionBlendDiagram'):diagram.update()
+                        self.position_extension_boxes()
                 from .queue_persistence import video_spec
                 continuation=(dict(path='',duration=block_durations[index-1],overlap=transition['overlap'],
                                    trim_start=0,side=transition.get('side','source')) if borrow_previous else None)
@@ -5897,7 +5905,7 @@ class MainWindow(QMainWindow):
                     attachment_revision=attachment_revisions[str(grouped_segments[index][0])],outgoing=outgoing_specs.get(grouped_segments[index][0]))
                 job = self.start_render_job(render_block, (), block_ready, failed,
                     title=self.current_project_name or 'Untitled video', source='local', model='MiniMax H3', kind='Video',mode=group_profiles[index]['video_variant'],
-                    details=(f"Previous block · trailing {transition['overlap']:g} s conditions time 0"
+                    details=(f"Previous block · trailing {transition['overlap']:.2f}s conditions time 0"
                              if index and transition['blend'] != 'cut' else 'Original timeline conditioning'),
                     progress=event, cancel=block_cancel, started=started, cancelled=cancelled,
                     group_id=group_id, group_title=group_title,
@@ -5913,7 +5921,7 @@ class MainWindow(QMainWindow):
     def persist_video_render_cache(self,workspace,cache):
         key=self.video_preview_key(workspace)
         if key[0]!='project':return
-        path=project_library_path()/f'{key[1]}.meta.json'
+        path=storage_paths.metadata(project_library_path(), key[1])
         try:meta=json.loads(path.read_text(encoding='utf-8'))
         except (OSError,ValueError):return
         meta['videoRenderCache']=copy.deepcopy(cache)
@@ -5935,17 +5943,20 @@ class MainWindow(QMainWindow):
 
     def accepts_video_preview(self, job):
         if job is None:
-            return True
-        if getattr(self, '_queue_preview', False):
-            return getattr(self, '_queue_video_job', None) is job
+            selected = self.render_queue_panel.selected_job()
+            return selected is None or selected.kind in ('Video','Group')
+        selected_job = self.render_queue_panel.selected_job()
+        if selected_job is not None and selected_job.kind not in ('Video','Group'):
+            return False
+        selected = getattr(self, '_queue_video_job', None)
+        if selected is not None and selected in self.render_queue.jobs:
+            return selected is job
         return job is next((entry for entry in self.render_queue.running_jobs
                             if entry.kind == 'Video' and entry.project_id == job.project_id
                             and entry.state == 'Rendering'), None)
 
     def show_video_render_preview(self,value,job=None):
-        panel = self.project_preview_panel
-        if getattr(self, '_editing_preview', False) or getattr(self,'_clip_preview',False):
-            return
+        panel = self.render_preview_panel
         if not self.accepts_video_preview(job or self.render_queue.callback_job):
             return
         panel.set_rendering(True)
@@ -5987,26 +5998,29 @@ class MainWindow(QMainWindow):
         panel._generation_preview_active = True
         panel._initial_media_pending = True
         panel._initial_media_position = 0
-        panel._initial_media_autoplay = False
+        panel._tiny_movie = value.get('preview_mode') == 'tiny'
+        panel._initial_media_autoplay = panel._tiny_movie and panel.isVisible() and panel._generation_autoplay
         panel.title.setText("Local video · live latent estimate · approximate colors" if value.get('preview_mode')=='noisy'
-            else "Local video · denoised draft estimate")
+            else "Local video · TinyVAE" if value.get("preview_mode") == "tiny" else "Local video · denoised draft estimate")
         panel.empty.hide(); panel.video.show()
         if panel._static_latent_active:
             panel.latent_image.show()
             panel.latent_image.raise_()
         panel.export.setEnabled(False)
         panel.player.setSource(QUrl.fromLocalFile(value["path"]))
-        panel.player.setLoops(QMediaPlayer.Loops.Once)
+        panel.player.setLoops(QMediaPlayer.Loops.Infinite if panel._tiny_movie else QMediaPlayer.Loops.Once)
+        if panel._initial_media_autoplay:
+            panel.player.play()
 
     def restore_video_render_preview(self):
-        panel=self.project_preview_panel
+        panel=self.render_preview_panel
         # A library/selection refresh must not reload the last sampling event.
         if panel._rendering and getattr(panel,'_render_workspace_key',None)==self.video_preview_key():
             return True
         value = self._video_preview_cache.get(self.video_preview_key())
         if not value or not Path(value.get('path','')).is_file():return False
         if value['kind']=='final':
-            panel = self.project_preview_panel
+            panel = self.render_preview_panel
             panel.set_project(self.current_project_name or 'Generated video',value['path'],
                               preserve_frame=getattr(panel, '_render_workspace_key', None)==self.video_preview_key())
             self._local_result_video = {'scope':(self.workspace_revision,self.current_project_id,self.project_type),'path':value['path']}
@@ -6038,7 +6052,7 @@ class MainWindow(QMainWindow):
                 segments = copy.deepcopy(self.segments)
                 project_name = self.current_project_name
             else:
-                project = library_root / f'{job.project_id}.LTXD'
+                project = storage_paths.archive(library_root, job.project_id)
         job.portable['input_bundle'] = True
         job.packing_inputs = True
         job.message = 'Saving render inputs…'
@@ -6046,10 +6060,13 @@ class MainWindow(QMainWindow):
         def done(error=None):
             job.packing_inputs = False
             if job.state != 'Waiting':
+                if job.state in ('Cancelled','Failed'):
+                    self.render_queue.keep_submission(job)
                 return
             job.message = ''
             if error:
                 job.state = 'Failed'
+                self.render_queue.keep_submission(job)
                 job.error = f'Could not save queued video inputs: {error}'
                 job.portable.pop('input_bundle', None)
                 if job.failed:
@@ -6064,9 +6081,12 @@ class MainWindow(QMainWindow):
             self.render_queue.changed.emit()
             self.render_queue._advance()
 
-        metadata = library_root / f'{job.project_id}.meta.json'
+        metadata = storage_paths.metadata(library_root, job.project_id)
         from zipfile import BadZipFile
         spec = copy.deepcopy(job.portable)
+        spec['source_group'] = int(job.render_group or 0)
+        if job.project_id == self.current_project_id:
+            job.portable['group_name'] = self.render_group_options.get(str(spec['source_group']),{}).get('groupName','')
         try:
             pinned = capture_keyframe_sources(spec, segments) if source is None else None
         except (OSError, ValueError, KeyError, BadZipFile) as error:
@@ -6079,6 +6099,7 @@ class MainWindow(QMainWindow):
         from .video_job_bundle import job_directory, render_inputs
 
         directory = job_directory(job.id)
+        job.preview_run = uuid4().hex
         previous = job.portable.get('previous_job')
         # Render Again remaps the queue dependency to the new take.
         if job.dependencies and previous not in job.dependencies:
@@ -6091,14 +6112,15 @@ class MainWindow(QMainWindow):
         group = int(job.render_group or 0)
         if job.project_id == self.current_project_id:
             self.store_render_group()
-            timeline = dict(segments=copy.deepcopy(self.segments), renderGroupOptions=copy.deepcopy(self.render_group_options),
+            timeline = dict(conditioningAudio=dict(enabled=self.audio_panel.enabled.isChecked(), clips=self.audio_panel.conditioning_records()),
+                            segments=copy.deepcopy(self.segments), renderGroupOptions=copy.deepcopy(self.render_group_options),
                             groupedSequence=copy.deepcopy(self.grouped_sequence.record()),
-                            shotSequenceMode=self.workspace_engine == 'shot_sequence')
+                            shotSequence=copy.deepcopy(self.shot_sequence_settings), shotSequenceMode=self.workspace_engine == 'shot_sequence')
         else:
             timeline = copy.deepcopy(self.project_sessions.get(job.project_id, {}).get('state'))
-        project = project_library_path() / f'{job.project_id}.LTXD'
+        project = storage_paths.archive(project_library_path(), job.project_id)
         dispatch_revision = [job.portable.get('attachment_revision', 0)]
-        def incoming(spec):
+        def resolve_edges(spec):
             from .render_groups import queued_timeline_inputs
             state = timeline
             if state is None:
@@ -6114,8 +6136,9 @@ class MainWindow(QMainWindow):
                     option = options.setdefault(key, {})
                     if 'clip' in entry and entry.get('revision', 0) >= option.get('attachmentRevision', 0):
                         option.update(clip=entry['clip'], attachmentRevision=entry.get('revision', 0))
-                state = dict(segments=project_segments(payload, uuid4().hex), renderGroupOptions=options,
-                             groupedSequence=payload.get('groupedSequence'), workspaceDefinition=payload.get('workspaceDefinition'))
+                state = dict(conditioningAudio=payload.get('conditioningAudio', {}),
+                             segments=project_segments(payload, uuid4().hex), renderGroupOptions=options,
+                             shotSequence=payload.get('shotSequence', {}), groupedSequence=payload.get('groupedSequence'), workspaceDefinition=payload.get('workspaceDefinition'))
             state.setdefault('shotSequenceMode', (state.get('workspaceDefinition') or {}).get('engine') == 'shot_sequence')
             if previous and (not predecessor or not Path(predecessor).is_file()):
                 raise FileNotFoundError('The queued predecessor movie is unavailable.')
@@ -6127,7 +6150,7 @@ class MainWindow(QMainWindow):
             dependencies = [(parent_group, predecessor, 0, True)] if previous else []
             resolved = queued_timeline_inputs(state, group, spec['request'], dependencies)
             dispatch_revision[0] = resolved[4]
-            return resolved[2]
+            return resolved[2], resolved[3]
 
         def render():
             from .render_cache import cached_render
@@ -6136,7 +6159,9 @@ class MainWindow(QMainWindow):
             if job.cancel.is_set():
                 raise InterruptedError('Video render cancelled.')
             group = int(job.render_group or 0)
-            with render_inputs(directory, profile, predecessor, job.cancel, incoming) as (request, records, media_root):
+            with render_inputs(directory, profile, predecessor, job.cancel, resolve_edges=resolve_edges) as (request, records, media_root):
+                request['profile']['video_preview_tiny'] = job.portable.get('tiny_preview', False)
+                request['profile']['video_preview_run'] = job.preview_run
                 result = cached_render(cache, group, request, records, lambda: run_request(request, cancel=job.cancel),
                                        job.cancel, media_root=media_root)
             if result.get('reused'):
@@ -6156,13 +6181,15 @@ class MainWindow(QMainWindow):
         request = spec['request']
         from .local_generation import queued_video_profile
         request['profile'] = queued_video_profile(load_profile(self.settings), request.get('profile', {}))
+        request['profile']['video_preview_tiny'] = job.portable.get('tiny_preview', False)
         group = int(job.render_group or 0)
-        project = project_library_path() / f'{job.project_id}.LTXD'
+        project = storage_paths.archive(project_library_path(), job.project_id)
         if job.project_id == self.current_project_id:
             self.store_render_group()
-            state = dict(segments=self.segments, renderGroupOptions=self.render_group_options,
+            state = dict(conditioningAudio=dict(enabled=self.audio_panel.enabled.isChecked(), clips=self.audio_panel.conditioning_records()),
+                         segments=self.segments, renderGroupOptions=self.render_group_options,
                          groupedSequence=self.grouped_sequence.record(),
-                         shotSequenceMode=self.workspace_engine == 'shot_sequence')
+                         shotSequence=self.shot_sequence_settings, shotSequenceMode=self.workspace_engine == 'shot_sequence')
         else:
             state = self.project_sessions.get(job.project_id, {}).get('state')
         state = copy.deepcopy(state)
@@ -6190,7 +6217,7 @@ class MainWindow(QMainWindow):
                 raise RuntimeError('Video render cancelled.')
             timeline = state
             if timeline is None:
-                payload = read_project(project, project.parent / 'media' / job.project_id)
+                payload = read_project(project, storage_paths.assets(project_library_path(), job.project_id))
                 project_options = payload.get('renderGroupOptions', {})
                 try:
                     library = json.loads(project.with_suffix('.meta.json').read_text(encoding='utf-8'))
@@ -6201,9 +6228,10 @@ class MainWindow(QMainWindow):
                     revision = entry.get('revision', 0)
                     if revision >= options.get('attachmentRevision', 0) and 'clip' in entry:
                         options.update(clip=entry['clip'], attachmentRevision=revision)
-                timeline = dict(segments=project_segments(payload, uuid4().hex), renderGroupOptions=project_options,
+                timeline = dict(conditioningAudio=payload.get('conditioningAudio', {}),
+                             segments=project_segments(payload, uuid4().hex), renderGroupOptions=project_options,
                                 groupedSequence=payload.get('groupedSequence', {}),
-                                shotSequenceMode=(payload.get('workspaceDefinition') or {}).get('engine') == 'shot_sequence')
+                                shotSequence=payload.get('shotSequence', {}), shotSequenceMode=(payload.get('workspaceDefinition') or {}).get('engine') == 'shot_sequence')
             items, duration, incoming, outgoing, revision = queued_timeline_inputs(
                 timeline, group, request, predecessors)
             for segment in items:
@@ -6214,8 +6242,9 @@ class MainWindow(QMainWindow):
             variant = request['profile']['video_variant']
             if incoming:
                 append_incoming(conditioning, incoming['path'], incoming['duration'], incoming['overlap'],
-                                variant, incoming['trim_start'], incoming['side'])
+                                variant, incoming['trim_start'], incoming['side'], incoming.get('video_crop'))
             append_outgoing(conditioning, outgoing, duration, variant)
+            conditioning.extend(request.pop('_track_audio', []))
             from .local_generation import align_h3_frames
             prepared = {**request, 'duration': duration, 'frame_count':align_h3_frames(duration), 'conditioning': conditioning, 'references': spec.get('references', [])}
             result = cached_render(cache, group, prepared, items, lambda: run_request(prepared, cancel=cancel), cancel)
@@ -6232,9 +6261,16 @@ class MainWindow(QMainWindow):
         from .shot_sequence_widgets import import_shots
 
         source = result['path']
-        directory = project_library_path() / 'media' / job.project_id / 'videos'
+        from .revision_jobs import prepare_output, completed, project_root
+        from .video_job_bundle import job_directory
+        job_path = job_directory(job.id)
+        managed = project_root(job_path) and (job_path/'Group.LTXD').exists()
+        directory = storage_paths.assets(project_library_path(), job.project_id) / 'Video'
+        if managed:
+            movie = prepare_output(job_path,source)
+            result = {**result, 'path':str(movie)}
         try:
-            shots = import_shots([source], directory)
+            shots = import_shots([movie],movie.parent,in_place=True) if managed else import_shots([source], directory)
         except Exception as error:
             raise RuntimeError(f'Could not store rendered video at {source}: {error}') from error
         if job.cancel.is_set():
@@ -6245,11 +6281,23 @@ class MainWindow(QMainWindow):
         staged = shots[0]
         edges = add_block_thumbnails({'path':staged.media_path}, min(staged.duration, result.get('duration') or staged.duration), job.cancel)
         staged._edge_frames = {name:edges[name] for name in ('first_frame','last_frame') if name in edges}
+        if managed and not job.cancel.is_set():
+            output = completed(job_path,movie)
+            from .group_storage import translate
+            published = Path(output['path']).parent.parent
+            result = translate(result, job_path, published)
+            for shot in shots:
+                for field in ('media_path','preview_path'):
+                    setattr(shot,field,translate(getattr(shot,field),job_path,published))
+            staged._edge_frames = translate(staged._edge_frames,job_path,published)
+            original = Path(translate(str(source),job_path,published)).resolve()
+            movie = Path(output['path'])
+            job_path = published
+            if original.parent == job_path.resolve() and original != movie:
+                original.unlink(missing_ok=True)
         return {**result, **staged._edge_frames, '_project_shots': shots}
 
     def start_render_job(self,operation,args,finished,failed,*,title,source,model,kind='Image',details='',progress=None,cancel=None,started=None,cancelled=None,project_id=None,**queue_options):
-        keep_preview = (kind == 'Video' and not self.project_preview_dock.visibleRegion().isEmpty()
-                        and self.render_queue_dock in self.tabifiedDockWidgets(self.project_preview_dock))
         destination=self.network_render.target if hasattr(self,'network_render') and source=='local' and kind in {'Video','Image','Audio'} else None
         if destination:
             source='network';queue_options['remote_target']=copy.deepcopy(destination)
@@ -6262,8 +6310,8 @@ class MainWindow(QMainWindow):
             project_id=self.current_project_id if project_id is None else project_id,
             source=source,model=model,kind=kind,details=details,progress=progress,cancel=cancel,
             started=started,cancelled=cancelled,**queue_options)
-        if not keep_preview:
-            self.render_queue_dock.show();self.render_queue_dock.raise_()
+        self.render_queue_dock.show()
+        self.render_queue_dock.raise_()
         return job
 
     def render_tile_next(self, job):
@@ -6383,64 +6431,92 @@ class MainWindow(QMainWindow):
         panel.set_export_bake(False);panel.set_project(title,str(path))
         self.project_preview_dock.show();self.project_preview_dock.raise_()
 
+    def render_preview_visibility(self, visible):
+        if visible and hasattr(self, 'render_queue_panel'):
+            if self.render_queue_panel.selected_job():
+                self.refresh_selected_render_preview()
+            elif hasattr(self, '_video_preview_cache'):
+                self.restore_video_render_preview()
+
     def open_selected_render_preview(self):
         if self.render_queue_dock.isHidden():
             return
-        self._queue_preview = True
-        self._clip_preview = False
-        self.project_preview_panel.set_export_bake(False)
-        self._editing_preview = False
-        self._queue_preview_signature = None
-        self.timeline_preview.cancel()
-        self.grouped_sequence.timeline_active = False
-        self.shot_sequence_panel.leave_player()
-        self.audio_panel.transport.pause()
-        if not (self.render_queue_panel.selected_job() and self.render_queue_panel.selected_job().kind == 'Image'):
-            self.project_preview_dock.show()
-        if self.prompt_only_workspace:
-            self.timeline_dock.toggleViewAction().setVisible(True)
-            self.timeline_dock.toggleViewAction().setEnabled(True)
-            self.timeline_dock.show()
-        self.reveal_selected_render_preview()
-
+        self.refresh_selected_render_preview()
     def render_preview_selection_changed(self, *_):
-        if getattr(self, '_queue_preview', False):
-            QTimer.singleShot(0, self.reveal_selected_render_preview)
+        if self.render_queue_dock.isVisible():
+            QTimer.singleShot(0, self.refresh_selected_render_preview)
 
-    def reveal_selected_render_preview(self):
-        if getattr(self, '_queue_preview', False):
-            self.refresh_selected_render_preview()
-            job = self.render_queue_panel.selected_job()
-            if job and job.kind == 'Image':
-                self.image_generation_dock.show(); self.image_generation_dock.raise_()
-            else:
-                self.project_preview_dock.raise_()
-
-    def refresh_selected_render_preview(self):
+    def selected_render_member(self):
         job = self.render_queue_panel.selected_job()
         if job and job.kind == 'Group':
-            videos = [entry for entry in self.render_queue.jobs
-                      if entry.group_id == job.id and entry.kind == 'Video']
-            job = next((entry for entry in reversed(videos) if entry.state == 'Rendering'),
-                       next((entry for entry in reversed(videos) if entry.output_path), videos[-1] if videos else None))
-        panel = self.project_preview_panel
-        signature = (job.id, job.state, job.output_path) if job else ()
+            members = [entry for entry in self.render_queue.jobs if entry.group_id == job.id]
+            job = next((entry for entry in reversed(members) if entry.state in ('Rendering','Cancelling')),
+                       next((entry for entry in reversed(members) if entry.output_path), members[-1] if members else None))
+        return job
+
+    def on_render_queue_event(self, job, event):
+        if job is not self.selected_render_member():
+            return
+        log = self.local_video_log
+        if getattr(self,'_queue_log_job',None) is not job:
+            self._queue_log_job = job
+            log.output.setPlainText('\n'.join(job.verbose_lines))
+        else:
+            log.receive_event(event)
+        if event.get('kind') == 'progress':
+            self.local_video_pill.update_event(event)
+        if event.get('kind') == 'preview':
+            if job.kind == 'Image':
+                self.refresh_selected_render_preview()
+            elif job.kind == 'Video':
+                self._queue_video_job = job
+                self.show_video_render_preview(event,job)
+
+    def refresh_selected_render_preview(self):
+        job = self.selected_render_member()
+        if getattr(self,'_queue_log_job',None) is not job:
+            self._queue_log_job = job
+            self.local_video_log.output.setPlainText('\n'.join(job.verbose_lines) if job else '')
+        if job and job.state in ('Rendering','Cancelling'):
+            self.local_video_pill.update_event(job.latest_progress_event or job.progress_event)
+        else:
+            self.local_video_pill.hide()
+        panel = self.render_preview_panel
+        signature = (job.id, job.state, job.output_path,
+                     job.preview_event.get('path') if job.kind=='Image' else None) if job else ()
         if signature == getattr(self, '_queue_preview_signature', None):
             return
         self._queue_preview_signature = signature
         if job and job.kind == 'Image':
-            image_panel = self.image_generation_panel
-            image_panel.begin()
-            if job.state == 'Complete' and job.output_path and Path(job.output_path).is_file():
-                image_panel.receive_event(dict(kind='result', media='image', path=job.output_path))
-            elif job.state in {'Rendering', 'Cancelling'}:
-                if job.preview_event.get('path') and Path(job.preview_event['path']).is_file():
-                    image_panel.receive_event(job.preview_event)
-                image_panel.caption.setText(job.message or 'Rendering image…')
+            self._queue_video_job = None
+            active = job.state in ('Rendering','Cancelling')
+            path = job.output_path if job.state=='Complete' else job.preview_event.get('path','')
+            if active and panel._rendering and getattr(panel,'_tiny_movie',False):
+                panel.set_rendering(False)
+            if panel.latent_player.active:
+                panel.latent_player.close()
+            panel.set_rendering(active)
+            image = QImageReader(path).read() if path else QImage()
+            if not image.isNull():
+                label = 'Completed image' if job.state=='Complete' else ('VAE preview' if job.preview_event.get('vae_decoded') else 'Latent preview')
+                panel.show_static_image(job.title + ' · ' + label,image)
             else:
-                image_panel.image.setText('No image preview available.')
-                image_panel.caption.setText(job.message or job.state)
-                image_panel.cancel.setEnabled(False)
+                panel.clear_project()
+                panel.title.setText(job.title)
+                panel.empty.setText(job.error or job.message or ('Waiting for the first image preview…' if active else job.state))
+            self.local_video_pill.reposition()
+            return
+        if job and job.kind == 'Audio':
+            self._queue_video_job = None
+            panel.clear_project()
+            panel.set_rendering(job.state in ('Rendering','Cancelling'))
+            panel.title.setText(job.title)
+            panel.empty.setText(job.error or job.message or job.state)
+            if job.state == 'Complete' and job.output_path and Path(job.output_path).is_file():
+                panel.pending_preview_path = job.output_path
+                panel.player.setSource(QUrl.fromLocalFile(job.output_path))
+                panel.play.setEnabled(True)
+                panel.empty.setText('Audio ready · use playback controls')
             return
         self._queue_video_job = job
         path=self.render_tile_video_path(job) if job else ''
@@ -6471,12 +6547,17 @@ class MainWindow(QMainWindow):
             self.local_video_generate.setEnabled(True);self.local_video_cancel_button.setVisible(current)
             number=self._video_generation_counts.get(key,0)+1
             destination=self.network_render.target if hasattr(self,'network_render') else None
-            self.local_video_generate.setText(('✦ Generate on '+destination['name'] if destination else '✦ Generate locally')+(f' ({number})' if number>1 else ''))
-            if getattr(self, '_queue_preview', False):
+            self.local_video_generate.setText('Generate' + (f' ({number})' if number > 1 else ''))
+            target = destination['name'] if destination else 'this computer'
+            self.local_video_generate.setToolTip(f'Queue a video render on {target} with the current prompt and settings.')
+            if self.render_queue_panel.selected_job() and self.render_queue_dock.isVisible():
                 self.refresh_selected_render_preview()
-            elif not getattr(self, '_editing_preview', False) and not getattr(self,'_clip_preview',False):
-                self.project_preview_panel.set_rendering(rendering)
+            else:
+                self._queue_video_job = None
+                self.render_preview_panel.set_rendering(rendering)
             self.update_clear_preview_group_video()
+        if self.render_queue_dock.isVisible():
+            self.refresh_selected_render_preview()
         if hasattr(self,'project_list'):self.project_list.viewport().update()
 
     def cancel_queued_video(self):
@@ -6490,11 +6571,11 @@ class MainWindow(QMainWindow):
 
     def local_image_progress(self, event, workspace):
         if not self.render_workspace_is_current(workspace): return
-        self.image_generation_dock.show()
-        self.image_generation_panel.receive_event(event)
+        self.render_queue_dock.show()
+        self.refresh_selected_render_preview()
 
     def _build_effects_dock(self):
-        self.effects_dock = QDockWidget("Effects Library", self)
+        self.effects_dock = QDockWidget("Instructions & Effects", self)
         self.effects_dock.setObjectName("effectsLibraryDock")
         self.effects_dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
         self.effects_panel = EffectsPanel(self)
@@ -6502,7 +6583,11 @@ class MainWindow(QMainWindow):
         self.project_preview_panel.player.playbackStateChanged.connect(
             lambda state: self.effects_panel.stop_preview()
             if state == QMediaPlayer.PlaybackState.PlayingState else None)
-        self.effects_dock.setWidget(self.effects_panel)
+        from PySide6.QtWidgets import QScrollArea
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.effects_panel)
+        self.effects_dock.setWidget(scroll)
         self.effects_dock.setMinimumSize(280, 220)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.effects_dock)
         self.effects_dock.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -6513,12 +6598,13 @@ class MainWindow(QMainWindow):
         self.effects_dock.hide()
 
     def effects_dock_menu(self, point):
+        if self.effects_dock.widget().geometry().contains(point):
+            return
         menu = QMenu(self.effects_dock)
-        for label, area in (("Dock left", Qt.DockWidgetArea.LeftDockWidgetArea),
-                            ("Dock right", Qt.DockWidgetArea.RightDockWidgetArea),
-                            ("Dock bottom", Qt.DockWidgetArea.BottomDockWidgetArea)):
+        for label, area in zip((*DOCK[:2], DOCK[-1]), (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea,
+                                      Qt.DockWidgetArea.BottomDockWidgetArea)):
             menu.addAction(label, lambda a=area: self.dock_effects(a))
-        menu.addAction("Float panel", lambda: self.effects_dock.setFloating(True))
+        menu.addAction(MENU_TEXT['mainwindow_float_panel'], lambda: self.effects_dock.setFloating(True))
         menu.addSeparator()
         for label, orientation, value in (("Width", Qt.Orientation.Horizontal, self.effects_dock.width()),
                                            ("Height", Qt.Orientation.Vertical, self.effects_dock.height())):
@@ -6572,7 +6658,6 @@ class MainWindow(QMainWindow):
         self.project_preview_dock.topLevelChanged.connect(lambda *_: self.save_window_panel_state())
         self.project_preview_dock.visibilityChanged.connect(lambda *_: self.save_window_panel_state())
         self.project_preview_dock.visibilityChanged.connect(self.project_preview_panel.set_preview_visible)
-        self.project_preview_dock.visibilityChanged.connect(lambda visible:self.restore_video_render_preview() if visible and not getattr(self, "_editing_preview", False) and not getattr(self, "_queue_preview", False) and self.workspace_engine != "shot_sequence" else None)
         self.project_preview_dock.hide()
 
     def _build_project_files_dock(self) -> None:
@@ -6695,6 +6780,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.project_search)
 
         self.project_list = ProjectListWidget()
+        self.project_list.viewport_painted.connect(self.schedule_library_covers)
         self.project_list.setObjectName("projectList")
         self.project_list.setMouseTracking(True)
         self.project_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -6821,26 +6907,24 @@ class MainWindow(QMainWindow):
         else:
             self.set_project_panel_width(self.project_panel_width, persist=False)
 
-    def restore_startup_workspace(self) -> None:
-        """Settle saved geometry before loading the previous project's media timeline."""
+    def prepare_startup_layout(self) -> None:
+        if not self._restoring_layout:
+            return
+        self.ensurePolished()
+        self.layout().activate()
         self.restore_project_panel_width()
         self.restore_timeline_panel_height()
-        self.finish_layout_restore()
+        self.restore_mode_dock_sizes()
+        self.fit_internal_panels()
+        self.layout().activate()
+        self._restoring_layout = False
+
+    def restore_startup_workspace(self) -> None:
+        """Open the previous project after the initial window layout is ready."""
+        self.prepare_startup_layout()
         splash = getattr(QApplication.instance(), '_director_splash', None)
-        if needs_refresh():
-            root = project_library_path()
-            def warm_covers():
-                for path in root.glob('*.meta.json'):
-                    try:
-                        warm_metadata(path)
-                    except (OSError, ValueError, TypeError):
-                        continue
-                mark_ready()
-            self.start_disk_job(warm_covers, (), lambda _:None, lambda _:None,
-                                activity=('Preview', 'Cache library covers'))
         if splash:
             splash.set_status('Opening the last workspace…')
-            QApplication.processEvents()
             splash.finish(self)
             QApplication.instance()._director_splash = None
         if self.startup_project is not None:
@@ -6849,10 +6933,6 @@ class MainWindow(QMainWindow):
         else:
             QTimer.singleShot(0, self.restore_last_project)
             QTimer.singleShot(600, self.maybe_show_onboarding)
-
-    def finish_layout_restore(self) -> None:
-        self._restoring_layout = False
-        QTimer.singleShot(0, self.restore_mode_dock_sizes)
 
     def set_project_panel_width(self, width: int, persist: bool = True) -> None:
         width = max(180, int(width))
@@ -6896,8 +6976,10 @@ class MainWindow(QMainWindow):
         self.settings.setValue("window/state", self.saveState())
         self.queue_settings_sync()
 
-    def _apply_theme(self) -> None:
-        scale = max(75, min(200, self.settings.value("ui_text_scale", 100, int))) / 100
+    def _workspace_scale(self) -> float:
+        return max(75, min(200, self.settings.value("ui_text_scale", 100, int))) / 100
+
+    def _workspace_css(self, scale: float) -> str:
 
         def scaled(size: int) -> int:
             return max(7, round(size * scale))
@@ -7016,7 +7098,19 @@ class MainWindow(QMainWindow):
         from .dock_panels import panel_style
         from .scope_style import scope_style
         studio_style = STUDIO_STYLE.replace('font:12px Arial', f'font:{scaled(12)}px Arial')
-        self.setStyleSheet(workspace_style(theme,scale)+chrome_style(scale)+panel_style(scale)+scope_style(scale)+studio_style)
+        return workspace_style(theme, scale) + chrome_style(scale) + panel_style(scale) + scope_style(scale) + studio_style
+
+    def _apply_theme(self) -> None:
+        scale = self._workspace_scale()
+        self.setStyleSheet(self._workspace_css(scale))
+        self._apply_theme_metrics(scale)
+
+    def _apply_theme_metrics(self, scale: float) -> None:
+        def metric(size: int) -> int:
+            return max(1, round(size * scale))
+
+        if hasattr(self,'effects_panel'):
+            self.effects_panel.apply_scale()
         self.render_queue_panel.list.ui_scale = scale
         self.render_queue_panel.list.doItemsLayout()
         self.findChild(QToolBar,'mainToolbar').setIconSize(QSize(metric(24),metric(24)))
@@ -7132,8 +7226,8 @@ class MainWindow(QMainWindow):
         self.output_width.setMinimumWidth(metric(74))
         self.output_height.setMinimumWidth(metric(74))
         self.duration_spin.setFixedWidth(metric(68))
-        self.ruler_spacer.setFixedWidth(metric(80))
-        self.main_track_label.setFixedWidth(metric(80))
+        self.ruler_spacer.setFixedWidth(metric(216))
+        self.main_track_label.setFixedWidth(metric(216))
         self.add_tile_wrap.setFixedWidth(metric(44))
         self.add_tile.setFixedSize(metric(32), metric(32))
         self.add_text_tile.setFixedSize(metric(32), metric(32))
@@ -7148,8 +7242,6 @@ class MainWindow(QMainWindow):
         for button in (self.copy_segment,):
             button.setFixedHeight(button.fontMetrics().height() + metric(4))
             button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + metric(10))
-        if hasattr(self, "timeline_loading"):
-            self.timeline_loading.set_scale(scale)
         if hasattr(self, "magic_overlay"):
             self.magic_overlay.set_scale(scale)
         if hasattr(self, 'prompt_surface'):
@@ -7172,9 +7264,12 @@ class MainWindow(QMainWindow):
         previous_scroll = self.project_list.verticalScrollBar().value() if preserve_scroll else 0
         if self.project_list._scroll_animation:
             self.project_list._scroll_animation.stop()
+            self.project_list._scroll_animation.deleteLater()
             self.project_list._scroll_animation = None
         self.project_list._scroll_target = previous_scroll
         self.project_list.clear()
+        covers = {}
+        self._library_cover_queue = covers
         records = self.library_records()
         records.extend(ensure_collection_sequences(project_library_path(), records))
         if hasattr(self, 'library_surface'):
@@ -7207,6 +7302,11 @@ class MainWindow(QMainWindow):
         self.project_list.setMovement(QListWidget.Movement.Static)
         selected_item = None
         restored_selection = {}
+        placeholder_pixmap = QPixmap(self.project_icon_size, self.project_icon_size)
+        placeholder_pixmap.fill(QColor("#171a1b"))
+        placeholder = QIcon(placeholder_pixmap)
+        shot_icon = QIcon(str(files("ltx_prompt_director").joinpath("assets/shot-sequence.svg")))
+        other_colors = {tag["name"].casefold(): tag["color"] for tag in self.project_other_tags()}
         for meta in entries:
             if meta.get("kind") == "collection":
                 name = str(meta["name"])
@@ -7217,9 +7317,9 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, ProjectMetadata(meta))
                 item.setToolTip(f"Collection: {name}")
                 item.setSizeHint(QSize(self.project_icon_size + 28, self.project_icon_size + 76))
-                collection_cover = self.collection_pixmap(members[:4], self.project_icon_size)
-                item.setIcon(QIcon(collection_cover))
                 self.project_list.addItem(item)
+                covers[id(item)] = (item, tuple(str(member.get("thumbnailData", "")) for member in members[:4]),
+                                    members[:4], [])
                 continue
             name = str(meta.get("name") or "Untitled project")
             description = " ".join(str(meta.get("description") or "No description").split())
@@ -7233,29 +7333,22 @@ class MainWindow(QMainWindow):
             labels_text=', '.join(str(tag) for tag in meta.get('tags', []))
             item.setToolTip(item.toolTip()+f"\n\nStatus: {meta.get('status') or 'No status'}"+(f"\nTags: {labels_text}" if labels_text else ''))
             item.setSizeHint(QSize(self.project_icon_size + 28, self.project_icon_size + 76))
-            cover = cover_path(str(meta.get("thumbnailData", ""))) if meta.get("thumbnailData") else None
-            pixmap = QPixmap(str(cover)) if cover and cover.is_file() else pixmap_from_data_url(str(meta.get("thumbnailData", "")))
-            if pixmap.isNull():
-                pixmap = QPixmap(self.project_icon_size, self.project_icon_size)
-                pixmap.fill(QColor("#171a1b"))
-            else:
-                pixmap = pixmap.scaled(480, 320, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             tile_color = self.project_state_color(meta)
             if tile_color:
                 item.setData(PROJECT_CARD_COLOR_ROLE, tile_color)
             labels = []
-            status_colors = {tag["name"].casefold(): tag["color"] for tag in self.project_status_tags()}
-            other_colors = {tag["name"].casefold(): tag["color"] for tag in self.project_other_tags()}
             for label in meta.get("tags", []):
                 labels.append((str(label), other_colors.get(str(label).casefold(), "#56616a")))
             if meta.get("archived"):
                 labels.append(("Archive", ARCHIVE_COLOR))
-            if labels:
-                pixmap = self.add_thumbnail_labels(pixmap, labels)
-            item.setIcon(QIcon(pixmap))
-            if meta.get("projectType") == "shot_sequence" and not meta.get("thumbnailData"):
-                item.setIcon(QIcon(str(files("ltx_prompt_director").joinpath("assets/shot-sequence.svg"))))
+            value = str(meta.get("thumbnailData") or "")
+            if meta.get("projectType") == "shot_sequence" and not value:
+                item.setIcon(shot_icon)
+            else:
+                item.setIcon(placeholder)
             self.project_list.addItem(item)
+            if value or labels and meta.get("projectType") != "shot_sequence":
+                covers[id(item)] = (item, (value,), None, labels)
             key = self.project_entry_key(meta)
             if key in selected_keys:
                 restored_selection[key] = item
@@ -7284,6 +7377,51 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, scroll_to_project)
         else:
             QTimer.singleShot(0, lambda: self.project_list.verticalScrollBar().setValue(previous_scroll))
+
+    def schedule_library_covers(self) -> None:
+        if (self._library_cover_queue and not self._library_cover_running
+                and not self._library_cover_timer.isActive() and not self._close_after_jobs):
+            self._library_cover_timer.start()
+
+    def load_library_cover_batch(self) -> None:
+        if self._close_after_jobs or not self.project_list.isVisible():
+            return
+        queue = self._library_cover_queue
+        viewport = self.project_list.viewport().rect()
+        batch = []
+        for entry in queue.values():
+            item = entry[0]
+            if not item.isHidden() and viewport.intersects(self.project_list.visualItemRect(item)):
+                batch.append(entry)
+                if len(batch) == 8:
+                    break
+        if not batch:
+            return
+        for item, *_ in batch:
+            del queue[id(item)]
+        self._library_cover_running = True
+        size = self.project_icon_size
+
+        def complete(groups):
+            self._library_cover_running = False
+            if queue is self._library_cover_queue:
+                for (item, _, members, labels), images in zip(batch, groups):
+                    if self.project_list.row(item) < 0:
+                        continue
+                    if members is not None:
+                        pixmap = self.collection_pixmap(members, size, images)
+                    else:
+                        pixmap = QPixmap.fromImage(images[0])
+                        if pixmap.isNull():
+                            pixmap = QPixmap(size, size)
+                            pixmap.fill(QColor("#171a1b"))
+                        if labels:
+                            pixmap = self.add_thumbnail_labels(pixmap, labels)
+                    item.setIcon(QIcon(pixmap))
+            self.schedule_library_covers()
+
+        self.start_disk_job(read_library_covers, (tuple(entry[1] for entry in batch),),
+                            complete, lambda _: complete(()), activity=False, allow_close_on_error=True)
 
     def sync_project_properties(self) -> None:
         if not hasattr(self, "project_properties_panel") or getattr(self, "_refreshing_project_library", False):
@@ -7361,6 +7499,7 @@ class MainWindow(QMainWindow):
             return
         meta = item.data(Qt.ItemDataRole.UserRole) or {}
         if meta.get("kind") == "project":
+            self.advance_project_open()
             self._pending_project_id = str(meta.get("id", ""))
             self._project_open_timer.start()
 
@@ -7385,7 +7524,7 @@ class MainWindow(QMainWindow):
         if not paths:
             return
         path = paths[0]
-        if Path(path).suffix.casefold() == ".ltxd":
+        if Path(path).suffix.casefold() in {".ltxd", *TIMELINE_VIDEO_SUFFIXES}:
             self.open_project(path=path)
         else:
             self.import_ltx(path=path)
@@ -7425,6 +7564,13 @@ class MainWindow(QMainWindow):
             if row is None:
                 row = len(self.segments)
             self.store_render_group()
+            from .project_archive import single_group_attachment
+            if all(len(data.get('renderGroupOptions', {})) == 1 and
+                   (data.get('groupExport') or single_group_attachment(data)[1]
+                    or ('library' not in data and 'clip' in data['renderGroupOptions'].get('0', {})))
+                   for data, _, _ in projects):
+                self.timeline_groups.insert_exports(projects, row)
+                return
             group = max(self.render_groups()) + 1
             payload = projects[0][0]
             context = self.capture_render_group()
@@ -7439,6 +7585,7 @@ class MainWindow(QMainWindow):
                 source_id = payload.get('library', {}).get('id', '')
                 for segment in segments:
                     segment.id = uuid4().hex
+                    segment.pending_prompt_change = None
                     segment.render_group = group
                     segment.source_project_id = segment.source_project_id or source_id
                 imported.extend(segments)
@@ -7447,7 +7594,7 @@ class MainWindow(QMainWindow):
                 elapsed += sum(segment.duration for segment in segments)
             context['directionOptions']['requestedLength'] = elapsed
             self.render_group_options[str(group)] = dict(
-                context=context, requestedLength=elapsed, importedAuthoring=True, timelineLengthEdited=True)
+                context=context, requestedLength=elapsed, timelineLengthEdited=True)
             self.segments[row:row] = imported
             options = self.render_group_options
             self.render_group_options = {str(key): options[str(key)] for key in self.render_groups() if str(key) in options}
@@ -7465,9 +7612,13 @@ class MainWindow(QMainWindow):
 
     def library_records(self) -> list[dict]:
         records = []
-        for path in project_library_path().glob("*.meta.json"):
+        for path in storage_paths.metadata_files(project_library_path()):
             try:
                 meta = json.loads(path.read_text(encoding="utf-8"))
+                if meta.get('mergedInto'):
+                    continue
+                if path.name == "Project.meta.json":
+                    meta["projectPath"] = str(path.with_name("Project.LTXD"))
                 if Path(meta.get("projectPath", "")).is_file():
                     normalize_project_labels(meta)
                     meta.setdefault("archived", False)
@@ -7483,7 +7634,7 @@ class MainWindow(QMainWindow):
         scaled = pixmap.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
         return scaled.copy(max(0, (scaled.width() - size) // 2), max(0, (scaled.height() - size) // 2), size, size)
 
-    def collection_pixmap(self, members: list[dict], size: int) -> QPixmap:
+    def collection_pixmap(self, members: list[dict], size: int, images: list[QImage]) -> QPixmap:
         result = QPixmap(size, size)
         result.fill(QColor("#101314"))
         painter = QPainter(result)
@@ -7492,8 +7643,8 @@ class MainWindow(QMainWindow):
         second = cell + gap
         cells = ((0, 0), (second, 0), (0, second), (second, second))
         line = max(3, round(size * .025))
-        for member, (x, y) in zip(members, cells):
-            pixmap = pixmap_from_data_url(str(member.get("thumbnailData", "")))
+        for member, (x, y), image in zip(members, cells, images):
+            pixmap = QPixmap.fromImage(image)
             if not pixmap.isNull():
                 painter.drawPixmap(x, y, self.square_pixmap(pixmap, cell))
             color = self.project_state_color(member) or "#657078"
@@ -7544,7 +7695,7 @@ class MainWindow(QMainWindow):
     def current_library_metadata(self) -> dict | None:
         if not self.current_project_id:
             return None
-        path = project_library_path() / f"{self.current_project_id}.meta.json"
+        path = storage_paths.metadata(project_library_path(), self.current_project_id)
         try:
             meta = json.loads(path.read_text(encoding="utf-8"))
             normalize_project_labels(meta)
@@ -7559,7 +7710,7 @@ class MainWindow(QMainWindow):
             self.project_preview_panel.clear_project()
             self.project_preview_panel._render_workspace_key = key
         self.update_render_controls()
-        restored=self._preview_is_pinned() or self.restore_video_render_preview()
+        restored=self._preview_is_pinned()
         if not restored and hasattr(self,'grouped_sequence') and self.workspace_engine.startswith('minimax') and self.grouped_sequence.selected_clip().get('path'):
             self.grouped_sequence.show_group();restored=True
         meta = self.current_library_metadata()
@@ -7651,7 +7802,7 @@ class MainWindow(QMainWindow):
             latest=mapping.get(str(group))
             if latest and latest.get('projectLink'):
                 return
-            metadata_path=project_library_path()/f'{project_id}.meta.json'
+            metadata_path=storage_paths.metadata(project_library_path(), project_id)
             try:metadata=json.loads(metadata_path.read_text(encoding='utf-8'))
             except (OSError,ValueError):metadata={}
             if latest is None and (active or state):return
@@ -7729,7 +7880,7 @@ class MainWindow(QMainWindow):
             committed=ready(shots)
             if after_attach and committed and self.current_project_id==project_id:after_attach()
         if imported_shots is not None:attached(imported_shots)
-        else:self.start_disk_job(import_shots,([str(source_path)],project_library_path()/'media'/str(project_id)/'videos'),attached,
+        else:self.start_disk_job(import_shots,([str(source_path)],storage_paths.assets(project_library_path(), project_id)/'Video'),attached,
             lambda message:self.statusBar().showMessage('Video attachment failed: '+str(message),12000),serialized=True)
 
     def choose_project_video(self) -> None:
@@ -7743,11 +7894,13 @@ class MainWindow(QMainWindow):
 
     def attach_local_generated_video(self, source_path, workspace):
         project_id=workspace[1]
-        metadata_path=project_library_path()/f'{project_id}.meta.json'
+        metadata_path=storage_paths.metadata(project_library_path(), project_id)
         if not project_id or not metadata_path.is_file():return
         source = Path(source_path)
-        media_directory = project_library_path() / 'media' / str(project_id) / 'videos'
+        media_directory = storage_paths.assets(project_library_path(), project_id) / 'Video'
         def copy_render():
+            if source.parent.name == 'Outputs' and source.resolve().is_relative_to(project_library_path()):
+                return str(source)
             return str(store_project_media(source, media_directory))
         def ready(path):
             try:latest=json.loads(metadata_path.read_text(encoding='utf-8'))
@@ -7779,7 +7932,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Unsupported video", "Choose an MP4, WebM, MOV, MKV, AVI, or M4V video.")
             return
         project_id = self.current_project_id
-        directory = self.project_media_directory() / "videos"
+        directory = self.project_media_directory() / "Video"
         def attached(destination):
             if self.current_project_id != project_id:
                 return
@@ -7973,7 +8126,7 @@ class MainWindow(QMainWindow):
         if not source.is_file():
             QMessageBox.warning(self, "Project file missing", "The dropped project file could not be found.")
             return
-        workflow_dir = project_library_path() / "project_files"
+        workflow_dir = storage_paths.assets(project_library_path(), meta["id"]) / "Project Files"
         workflow_dir.mkdir(parents=True, exist_ok=True)
         destination = workflow_dir / f"{meta['id']}_{uuid4().hex[:8]}_{safe_media_filename(source.name, 'project_file')}"
         try:
@@ -8011,7 +8164,7 @@ class MainWindow(QMainWindow):
         ]
         meta.pop("workflowFiles", None)
         try:
-            if selected_path.is_file() and selected_path.parent in {project_library_path() / "project_files", project_library_path() / "workflows"}:
+            if selected_path.is_file() and selected_path.parent in {storage_paths.assets(project_library_path(), meta["id"]) / "Project Files", project_library_path() / "workflows"}:
                 selected_path.unlink()
         except OSError as error:
             QMessageBox.warning(self, "Project file removal warning", str(error))
@@ -8024,20 +8177,30 @@ class MainWindow(QMainWindow):
         menu.addAction(self.save_all_action)
 
     def project_library_menu(self, point) -> None:
-        item = self.project_list.itemAt(point)
+        menu = self.library_item_menu(self.project_list.itemAt(point))
+        menu.exec(self.project_list.viewport().mapToGlobal(point))
+        menu.deleteLater()
+
+    def check_project_cleanup(self, selected=()):
+        try:
+            from .merge_dialog import MergeDialog
+            dialog = MergeDialog(self,selected)
+            dialog.open()
+        except Exception as error:
+            QMessageBox.warning(self,'Project cleanup',str(error))
+
+    def library_item_menu(self, item):
         self._project_open_timer.stop()
         self._pending_project_id = None
         menu = QMenu(self.project_list)
         menu.setToolTipsVisible(True)
-        position = self.project_list.viewport().mapToGlobal(point)
+        menu.setProperty("directorScope", "Library")
         self.add_project_save_actions(menu)
         menu.addSeparator()
         if not item:
-            menu.addAction("Import Projects…", self.import_project_library_archive)
-            menu.addAction("Import Timeline JSON…", self.import_ltx)
-            menu.exec(position)
-            menu.deleteLater()
-            return
+            menu.addAction(MENU_TEXT['library_import_projects'], self.import_project_library_archive)
+            menu.addAction(MENU_TEXT['library_import_timeline_json'], self.import_ltx)
+            return menu
         anchor = self.project_list.currentItem()
         if not item.isSelected():
             self.project_list.setCurrentItem(item)
@@ -8050,7 +8213,8 @@ class MainWindow(QMainWindow):
         if meta.get('kind') == 'project':
             anchor_key = self.project_entry_key(anchor.data(Qt.ItemDataRole.UserRole) or {}) if anchor else ''
             collection = self.current_collection
-            take_action = menu.addAction('Combine as Shot Take')
+            take_action = menu.addAction(MENU_TEXT['library_combine_as_shot_take'])
+            take_action.setProperty("directorKey", "take")
             take_action.setShortcut(self.library_surface.shot_take_action.shortcut())
             take_action.setToolTip(self.library_surface.shot_take_action.toolTip())
             take_action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
@@ -8062,8 +8226,12 @@ class MainWindow(QMainWindow):
                     self.combine_as_shot_take(anchor_key, members=selected_projects)
 
             take_action.triggered.connect(combine_selection)
+            merge = menu.addAction(MENU_TEXT['library_merge_versions'])
+            merge.setEnabled(len(selected_projects)>=2)
+            merge.triggered.connect(lambda checked=False: self.check_project_cleanup(
+                [str(project['id']) for project in selected_projects]))
         if self.current_collection:
-            group_action = menu.addAction('Group selected projects', self.group_selected_projects)
+            group_action = menu.addAction(MENU_TEXT['library_group_selected_projects'], self.group_selected_projects)
             group_action.setEnabled(len(selected_projects) >= 2)
         if take_action is not None or self.current_collection:
             menu.addSeparator()
@@ -8071,10 +8239,10 @@ class MainWindow(QMainWindow):
         from .panel_design import dot_icon
         is_collection = meta.get("kind") == "collection"
         members = meta.get("members", []) if is_collection else [meta]
-        state_menu = menu.addMenu("Group status" if is_collection else "Status")
+        state_menu = menu.addMenu(MENU_TEXT['library_group_status'] if is_collection else MENU_TEXT['library_status'])
         status_group = QActionGroup(state_menu)
         status_group.setExclusive(True)
-        clear = state_menu.addAction("No status")
+        clear = state_menu.addAction(MENU_TEXT['library_no_status'])
         clear.setCheckable(True)
         status_group.addAction(clear)
         clear.setChecked(all(not member.get("status") for member in members))
@@ -8089,7 +8257,7 @@ class MainWindow(QMainWindow):
 
         other_definitions = self.project_other_tags()
         if other_definitions:
-            labels_menu = menu.addMenu("Group tags" if is_collection else "Tags")
+            labels_menu = menu.addMenu(MENU_TEXT['library_group_tags'] if is_collection else MENU_TEXT['library_tags'])
             for tag in other_definitions:
                 action = labels_menu.addAction(tag["name"])
                 action.setCheckable(True)
@@ -8099,26 +8267,25 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         all_archived = bool(members) and all(member.get("archived") for member in members)
         archive = menu.addAction(
-            "Restore entire group" if is_collection and all_archived else
-            "Archive entire group" if is_collection else
-            "Restore from archive" if all_archived else "Archive project"
+            MENU_TEXT['library_restore_entire_group'] if is_collection and all_archived else
+            MENU_TEXT['library_archive_entire_group'] if is_collection else
+            MENU_TEXT['library_restore_from_archive'] if all_archived else MENU_TEXT['library_archive_project']
         )
         archive.triggered.connect(self.toggle_archive_selected)
         menu.addSeparator()
         if not is_collection:
-            menu.addAction("Open project", self.open_library_project)
-            menu.addAction("Duplicate project", self.duplicate_library_project)
-            menu.addAction("Edit project details", self.edit_library_project)
-        menu.addAction("Export Collection" if is_collection else "Export Project",
+            menu.addAction(MENU_TEXT['library_open_project'], self.open_library_project)
+            menu.addAction(MENU_TEXT['library_duplicate_project'], self.duplicate_library_project)
+            menu.addAction(MENU_TEXT['library_edit_project_details'], self.edit_library_project)
+        menu.addAction(MENU_TEXT['library_export_collection'] if is_collection else MENU_TEXT['library_export_project'],
                        lambda: self.export_project_library_archive(meta))
         if not is_collection and len(selected_projects) > 1:
-            menu.addAction("Export Selected Projects", lambda: self.export_project_library_archive({
+            menu.addAction(MENU_TEXT['library_export_selected_projects'], lambda: self.export_project_library_archive({
                 "kind": "selection", "name": "Selected Projects", "members": selected_projects,
             }))
         if not is_collection:
-            menu.addAction("Delete project", self.delete_library_project)
-        menu.exec(position)
-        menu.deleteLater()
+            menu.addAction(MENU_TEXT['library_delete_project'], self.delete_library_project)
+        return menu
 
     def export_project_library_archive(self, meta: dict) -> None:
         is_collection = meta.get("kind") == "collection"
@@ -8267,7 +8434,7 @@ class MainWindow(QMainWindow):
         project_id = str(meta["id"])
         self._project_open_timer.stop()
         self._pending_project_id = None
-        self._open_serial += 1
+        self.advance_project_open()
         request = self._open_serial
         if project_id == self.current_project_id and self.project_dirty:
             # The serialized disk pool saves this snapshot before it copies the archive.
@@ -8302,9 +8469,41 @@ class MainWindow(QMainWindow):
             finished, failed, serialized=True
         )
 
+    def sync_library_folder(self, key, ready=None):
+        from .library_folders import sync
+        root = project_library_path()
+        if any(j.project_id == key and j.state not in ('Complete','Failed','Cancelled')
+               for j in self.render_queue.jobs):
+            waiting = self.__dict__.setdefault('_deferred_folders',set())
+            if key not in waiting:
+                waiting.add(key)
+                def retry():
+                    waiting.discard(key)
+                    if not getattr(self,'_close_after_jobs',False):
+                        self.sync_library_folder(key)
+                QTimer.singleShot(5000,self,retry)
+            if ready:
+                ready()
+            return
+        def finished(change):
+            if change:
+                from .group_storage import remap_live
+                remap_live(self,change[0],{},change[1])
+                self.refresh_project_library(self.current_project_id)
+            if ready:
+                ready()
+        def failed(message):
+            self.statusBar().showMessage('Project folder sync failed · '+message,20000)
+            if ready:
+                ready()
+        self.start_disk_job(sync,(root,key),finished,failed,serialized=True,
+                            activity=('Projects','Check project folder'))
+
     def persist_library_metadata(self, meta: dict) -> None:
         clean = {key: value for key, value in meta.items() if key not in {"kind", "members"}}
-        path=project_library_path()/f"{clean['id']}.meta.json"
+        path=storage_paths.metadata(project_library_path(), clean['id'])
+        if path.name=='Project.meta.json':
+            clean['projectPath']=str(path.with_name('Project.LTXD'))
         try:previous=json.loads(path.read_text(encoding='utf-8'))
         except (OSError,ValueError):previous={}
         if previous and previous.get('name')!=clean.get('name') and int(clean.get('nameRevision') or 0)<=int(previous.get('nameRevision') or 0):
@@ -8312,9 +8511,11 @@ class MainWindow(QMainWindow):
             meta.update(nameOrigin=clean['nameOrigin'],nameRevision=clean['nameRevision'])
         normalize_project_labels(clean)
         root = project_library_path()
-        (root / f"{clean['id']}.meta.json").write_text(json.dumps(clean, indent=2), encoding="utf-8")
-        self.start_disk_job(_persist_library_archive, (copy.deepcopy(clean), root / f"{clean['id']}.meta.json"),
-                            lambda _result: None,
+        if previous.get('mergedInto'):
+            return
+        (storage_paths.metadata(root, clean['id'])).write_text(json.dumps(clean, indent=2), encoding="utf-8")
+        self.start_disk_job(_persist_library_archive, (copy.deepcopy(clean), storage_paths.metadata(root, clean['id'])),
+                            lambda _result: self.sync_library_folder(str(clean['id'])),
                             lambda message: QMessageBox.warning(self, "Project metadata save failed", message), serialized=True)
         if getattr(self, "project_properties_panel", None) and str(clean["id"]) == self.current_project_id:
             self.project_properties_panel.set_project(clean)
@@ -8385,7 +8586,7 @@ class MainWindow(QMainWindow):
             "projectNarrative": self.narrative_panel.settings(),
             "renderDestination": self.network_render.destination_name,
             "groupedSequence": self.grouped_sequence.record() if hasattr(self,'grouped_sequence') else {},
-            "conditioningAudio": {'enabled': self.audio_panel.enabled.isChecked(), 'clips': self.audio_panel.records()},
+            "conditioningAudio": {'modes': self.audio_panel.track_modes.copy(), 'enabled': self.audio_panel.enabled.isChecked(), 'clips': self.audio_panel.records()},
             "promptTemplateStates": copy.deepcopy(self.prompt_template_states),
             "globalPrompt": self.global_prompt.toPlainText(),
             "directorIntent": self.intent.toPlainText(),
@@ -8419,6 +8620,7 @@ class MainWindow(QMainWindow):
         }
 
     def restore_workspace_state(self, state: dict) -> None:
+        state = resolve_project_workflows(state, self.workspace_definitions)
         self.reject_segment_prompt_review()
         self.finish_prompt_reviews()
         self.shot_sequence_settings = shot_settings(state.get("shotSequence"))
@@ -8431,7 +8633,7 @@ class MainWindow(QMainWindow):
         self.combined_sources = copy.deepcopy(state.get("combinedSources",[]))
         self.restore_video_extensions(state)
         audio = state.get('conditioningAudio', {})
-        self.audio_panel.set_project(audio.get('clips', []), audio.get('enabled', True))
+        self.audio_panel.set_project(audio.get('clips', []), audio.get('enabled', True), audio.get('modes'))
         self.download_directory = str(state.get("downloadDirectory", ""))
         self.global_prompt.setPlainText(str(state.get("globalPrompt", "")))
         self.intent.setPlainText(str(state.get("directorIntent", "")))
@@ -8479,7 +8681,7 @@ class MainWindow(QMainWindow):
         self.current_collection = parent
         self.refresh_project_library(preserve_scroll=False)
 
-    def save_library_project(self, automatic: bool = False, source_filename: str | None = None, *, quiet: bool = False) -> None:
+    def save_library_project(self, automatic: bool = False, source_filename: str | None = None, *, quiet: bool = False, backup_title=None, parent=None, done=None, restored_group=None) -> None:
         if not self.has_project_content and not self.current_project_id:
             if not automatic:
                 QMessageBox.information(self, "Nothing to save", "Write a prompt or add an image, video or text segment first.")
@@ -8487,7 +8689,7 @@ class MainWindow(QMainWindow):
         root = project_library_path()
         meta = None
         if self.current_project_id:
-            meta_path = root / f"{self.current_project_id}.meta.json"
+            meta_path = storage_paths.metadata(root, self.current_project_id)
             if meta_path.exists():
                 try:
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -8512,7 +8714,7 @@ class MainWindow(QMainWindow):
                     "name": name,
                     "description": f"Imported from {Path(source_filename).name}." if source_filename else (intent or f"Magic Build sequence generated from {source_name}."),
                     "collection": self.current_collection or "",
-                    "projectPath": str(root / f"{project_id}.LTXD"),
+                    "projectPath": str(storage_paths.archive(root, project_id)),
                     "status": "", "tags": [], "tag": "", "archived": False, "notes": [],
                 }
             else:
@@ -8526,7 +8728,7 @@ class MainWindow(QMainWindow):
                     "name": dialog.name.text().strip(),
                     "description": dialog.description.toPlainText().strip(),
                     "collection": dialog.collection_name(),
-                    "projectPath": str(root / f"{project_id}.LTXD"),
+                    "projectPath": str(storage_paths.archive(root, project_id)),
                     "status": "", "tags": [], "tag": "", "archived": False, "notes": dialog.notes_value(),
                 }
             self.current_project_id = project_id
@@ -8545,10 +8747,16 @@ class MainWindow(QMainWindow):
             meta["thumbnailData"] = data_url(visual.preview_path, max_edge=360, quality=84) if visual else ""
         payload = self.project_payload(include_media=False)
         normalize_project_labels(meta)
+        if restored_group is not None:
+            restored = payload["renderGroupOptions"][str(restored_group)]
+            meta.setdefault("groupAttachments", {})[str(restored_group)] = {
+                "clip": copy.deepcopy(restored.get("clip") or {}),
+                "revision": restored["attachmentRevision"],
+            }
         payload["library"] = {key: meta.get(key, "") for key in ("id", "name", "description", "collection", "savedAt", "status", "color", "tags", "tag", "archived", "notes", "previewVideoPath", "previewVideoName", "projectFiles", "workflowFiles", "downloadDirectory", "nameOrigin", "nameRevision")}
-        self.queue_project_snapshot(meta,payload,self.capture_workspace_state(),quiet=quiet)
+        self.queue_project_snapshot(meta,payload,self.capture_workspace_state(),quiet=quiet, title=backup_title, parent=parent, done=done)
 
-    def queue_project_snapshot(self,meta,payload,workspace,*,done=None,quiet=False):
+    def queue_project_snapshot(self,meta,payload,workspace,*,done=None,quiet=False,title=None,parent=None):
         root=project_library_path()
         payload=copy.deepcopy(payload);meta=copy.deepcopy(meta)
         groups = {str(s.render_group) for s in workspace.get('segments', [])}
@@ -8565,9 +8773,19 @@ class MainWindow(QMainWindow):
         workspace = copy.deepcopy(workspace)
         self.statusBar().showMessage(f"Saving project in background: {meta['name']}…")
 
+        defer = any(j.project_id==project_id and j.state not in ('Complete','Failed','Cancelled')
+                    for j in self.render_queue.jobs)
+
         def saved(paths):
-            paths = paths or {}
+            if defer:
+                self.sync_library_folder(project_id)
+            paths = {} if paths is None else paths
+            def relocate_workspace():
+                if getattr(paths,'relocation',None):
+                    from .group_storage import remap_live
+                    remap_live(self,paths.relocation[0],{},paths.relocation[1])
             if self._latest_save_id.get(project_id) != save_id:
+                relocate_workspace()
                 if done:done(True,meta["name"])
                 return
             if self.current_project_id == project_id and self._edit_serial == edit_serial and self.current_project_name == meta["name"] and self.capture_workspace_state() == workspace:
@@ -8589,6 +8807,10 @@ class MainWindow(QMainWindow):
                 _remap_media_paths(self.minimax_drafts, paths)
                 if current_references != self.minimax_reference_images:
                     self.minimax_panel.refresh_references()
+            relocate_workspace()
+            if getattr(paths,'moves',None):
+                from .group_storage import remap_live
+                remap_live(self,paths.folder,paths.moves)
             self.refresh_project_library(self.current_project_id)
             if self.current_project_id == project_id:
                 self.update_project_preview()
@@ -8611,7 +8833,7 @@ class MainWindow(QMainWindow):
             if done:done(False,str(message))
 
         self.start_disk_job(_write_library_archive,
-                            (str(meta["projectPath"]), payload, snapshot, root / f"{project_id}.meta.json", copy.deepcopy(meta)),
+                            (str(meta["projectPath"]), payload, snapshot, storage_paths.metadata(root, project_id), copy.deepcopy(meta), title, parent, root, defer),
                             saved, failed, serialized=True)
 
     def save_all_projects(self):
@@ -8633,10 +8855,10 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage('Save All finished'+(': '+ '; '.join(self._save_all_errors) if self._save_all_errors else ''),12000)
         for ident,session in snapshots:
             try:
-                path=project_library_path()/f'{ident}.meta.json'
+                path=storage_paths.metadata(project_library_path(), ident)
                 meta=(json.loads(path.read_text(encoding='utf-8')) if path.is_file() else
                       dict(id=ident,name=session['name'],nameOrigin='placeholder' if session['name'].startswith('Untitled') else 'manual',
-                           projectPath=str(project_library_path()/f'{ident}.LTXD'),description='',collection=self.current_collection or ''))
+                           projectPath=str(storage_paths.archive(project_library_path(), ident)),description='',collection=self.current_collection or ''))
                 state=session['state'];meta.update(name=session['name'],savedAt=datetime.now(timezone.utc).isoformat(),
                     projectType=state.get('projectType'),segmentCount=len(state.get('segments',[])),
                     duration=sum(item.duration for item in state.get('segments',[])))
@@ -8649,15 +8871,18 @@ class MainWindow(QMainWindow):
         self._pending_project_id = None
         meta = self.selected_library_project()
         if project_id and (not meta or str(meta.get('id')) != project_id):
-            path = project_library_path() / (Path(project_id).name + '.meta.json')
+            path = storage_paths.metadata(project_library_path(), project_id)
             try:
                 meta = json.loads(path.read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 return
         if not meta:
             return
+        if meta.get('mergedInto'):
+            self.open_library_project(project_id=meta['mergedInto'],reveal=reveal,on_open=on_open)
+            return
         if meta.get("kind") == "collection":
-            self._open_serial += 1
+            self.advance_project_open()
             if hasattr(self, 'library_surface'):
                 self.library_surface.navigate(str(meta.get('collection', meta['name'])))
                 return
@@ -8667,23 +8892,24 @@ class MainWindow(QMainWindow):
             return
         project_id = str(meta["id"])
         if project_id == self.current_project_id:
-            self._open_serial += 1
+            self.advance_project_open()
+            self.sync_library_folder(project_id)
             return
-        self._open_serial += 1
+        self.advance_project_open()
         request = self._open_serial
-        self.stage_current_workspace()
-        self.cache_current_workspace()
 
-        def apply_project(payload=None):
+        def apply_project(payload=None, loaded=None, audio_clips=None):
             if request != self._open_serial:
                 return
             try:
+                self.stage_current_workspace()
+                self.cache_current_workspace()
                 session = self.project_sessions.get(project_id)
                 if payload is None and session and session.get("state"):
                     self.restore_workspace_state(session["state"])
                     dirty = bool(session.get("dirty"))
                 else:
-                    self.load_project_payload(payload)
+                    self.load_project_payload(payload, loaded, audio_clips)
                     preview = payload.get('library', {}).get('previewVideoPath')
                     if preview and meta.get('previewVideoPath') and preview != meta['previewVideoPath']:
                         meta['previewVideoPath'] = preview
@@ -8716,6 +8942,9 @@ class MainWindow(QMainWindow):
                 self.settings.setValue("last_project_id", project_id)
                 self.queue_settings_sync()
                 self.project_history.reset()
+                self.sync_segment_ai_banner()
+                self.restore_segment_proposal()
+                self.prompt_surface.structured.schedule()
                 self.statusBar().showMessage(f"Project opened: {meta['name']}")
                 if on_open:
                     on_open()
@@ -8723,13 +8952,20 @@ class MainWindow(QMainWindow):
                 self._loading = False
                 QMessageBox.critical(self, "Project open failed", str(error))
 
-        session = self.project_sessions.get(project_id)
-        if session and session.get("state"):
-            apply_project()
-            return
+        def open_synced():
+            if request != self._open_serial:
+                return
+            session = self.project_sessions.get(project_id)
+            if session and session.get("state"):
+                self.reveal_project(apply_project)
+                return
+            root = project_library_path()
+            path = storage_paths.archive(root,project_id)
+            self.open_with_timeline(str(path) if path.is_file() else meta["projectPath"],
+                                    storage_paths.assets(root, project_id), apply_project,
+                                    lambda message: QMessageBox.critical(self, "Project open failed", message))
         self.statusBar().showMessage(f"Opening project in background: {meta['name']}…")
-        self.open_with_timeline(meta["projectPath"], project_library_path() / 'media' / project_id, apply_project,
-                            lambda message: QMessageBox.critical(self, "Project open failed", message))
+        self.sync_library_folder(project_id,open_synced)
 
     def delete_library_project(self) -> None:
         meta = self.selected_library_project()
@@ -8748,14 +8984,14 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
         project_path = Path(meta.get("projectPath", ""))
-        meta_path = project_library_path() / f"{meta.get('id')}.meta.json"
+        meta_path = storage_paths.metadata(project_library_path(), meta.get('id'))
         if self.current_project_id == meta.get("id"):
             self.project_preview_panel.player.stop()
             self.project_preview_panel.player.setSource(QUrl())
         attached_paths = [Path(str(meta.get("previewVideoPath", "")))]
         attached_paths.extend(Path(str(value.get("path", ""))) for value in meta.get("projectFiles", meta.get("workflowFiles", [])) if isinstance(value, dict))
         for attached in attached_paths:
-            if attached.is_file() and attached.parent in {project_library_path() / "previews", project_library_path() / "project_files", project_library_path() / "workflows"}:
+            if attached.is_file() and attached.parent in {project_library_path() / "previews", storage_paths.assets(project_library_path(), meta["id"]) / "Project Files", project_library_path() / "workflows"}:
                 attached.unlink()
         if project_path.is_file():
             project_path.unlink()
@@ -8774,7 +9010,7 @@ class MainWindow(QMainWindow):
         project_id = str(self.settings.value("last_project_id", "") or "")
         if not project_id:
             return
-        if not (project_library_path() / (Path(project_id).name + '.meta.json')).is_file():
+        if not (storage_paths.metadata(project_library_path(), project_id)).is_file():
             self.settings.remove("last_project_id")
             return
         self.open_library_project(project_id=project_id, reveal=True)
@@ -8834,54 +9070,27 @@ class MainWindow(QMainWindow):
         self._close_saves_queued = True
 
     def update_closing_progress(self) -> None:
-        if not self._closing_progress:
-            return
-        progress = self._closing_progress.findChild(QProgressBar, "closeProgressBar")
-        if progress:
-            progress.setMaximum(max(1, self._closing_total))
-            progress.setValue(self._closing_total - self._pending_disk_jobs)
-        label = self._closing_progress.findChild(QLabel, "closeProgressLabel")
-        if label:
-            label.setText(f"Saving projects… {self._closing_total - self._pending_disk_jobs} of {self._closing_total} complete")
-        if self._closing_progress.isVisible():
-            if label:
-                label.repaint()
-            if progress:
-                progress.repaint()
-            self._closing_progress.repaint()
+        if self._closing_progress:
+            if self._close_after_jobs:
+                self._closing_progress.refresh()
+            else:
+                # A failed disk operation cancelled the close request.
+                self._closing_progress.close()
+                self._closing_progress = None
+                self._close_saves_queued = False
+                self.show()
 
     def show_closing_progress(self) -> None:
         if not self.isVisible() or self._closing_progress:
             return
-        dialog = QDialog(None)
-        dialog.setWindowTitle("Finishing project saves")
-        dialog.setModal(True)
-        dialog.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowTitleHint)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(22, 18, 22, 18)
-        layout.setSpacing(10)
-        label = QLabel("Saving projects…")
-        label.setObjectName("closeProgressLabel")
-        layout.addWidget(label)
-        bar = QProgressBar()
-        bar.setObjectName("closeProgressBar")
-        bar.setTextVisible(True)
-        bar.setMinimumHeight(24)
-        layout.addWidget(bar)
-        # Use a consistent window size while allowing large system fonts to fit.
-        hint = dialog.sizeHint()
-        dialog.setFixedSize(max(420, hint.width()), max(112, hint.height()))
-        self._closing_progress = dialog
-        self._closing_total = self._pending_disk_jobs
-        self.update_closing_progress()
+        from .task_activity import ClosingProgress
+        dialog = self._closing_progress = ClosingProgress(self)
         dialog.show()
         self.hide()
         dialog.raise_()
-        dialog.repaint()
-        # Saving snapshots may take time on the GUI thread; paint before it starts.
-        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
     def closeEvent(self, event) -> None:
+        self.advance_project_open()
         if hasattr(self,"queue_store"):self.queue_store.freeze()
         self.audio_panel.transport.pause()
         if hasattr(self, 'prompt_surface'):self.prompt_surface.structured.cancel_definition_generation()
@@ -8897,20 +9106,18 @@ class MainWindow(QMainWindow):
         if not self._close_saves_queued:
             needs_save = self.project_dirty or any(session.get("dirty") for session in self.project_sessions.values())
             self.queue_closing_projects()
-            self._closing_total = self._pending_disk_jobs
             self.update_closing_progress()
         if getattr(self, "_local_video_busy", False): self._local_video_cancel.set()
         if hasattr(self, "_local_artwork_cancel"): self.cancel_local_artwork()
         if hasattr(self, "effects_panel"): self.effects_panel.dispose()
         if self._pending_disk_jobs:
+            if getattr(self,'_organizing_projects',False):
+                self._pause_organization.set()
             self._close_after_jobs = True
-            self.statusBar().showMessage("Finishing background project saves before closing…")
+            self.statusBar().showMessage("Finishing background tasks before closing…")
             self.show_closing_progress()
-            # Showing the dialog processes events; the final save may have
-            # finished there. Do not wait for a callback that already ran.
-            if self._pending_disk_jobs:
-                event.ignore()
-                return
+            event.ignore()
+            return
         if self._closing_progress:
             self._closing_progress.close()
             self._closing_progress = None
@@ -9070,8 +9277,9 @@ class MainWindow(QMainWindow):
         if scroll.maximumHeight() != height:
             scroll.setFixedHeight(height)
 
-    def mark_dirty(self, *_args) -> None:
-        if hasattr(self,'grouped_sequence'):self.grouped_sequence.changed()
+    def mark_dirty(self, *_args, prompt_edit=False) -> None:
+        if not prompt_edit and hasattr(self, 'grouped_sequence'):
+            self.grouped_sequence.changed()
         if self._loading:
             return
         if hasattr(self, "prompt_surface"):
@@ -9079,14 +9287,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, "timeline_groups"):
             self.timeline_groups.protect_segments()
         if hasattr(self, "project_history"):
-            self.project_history.changed()
+            self.project_history.changed(typing=prompt_edit)
         self._edit_serial += 1
         was_dirty = self.project_dirty
         self.project_dirty = True
-        signature = tuple((item.id, item.duration, item.prompt, item.kind, item.role, item.name) for item in self.segments)
-        changed = signature != self._timeline_signature
-        self._timeline_signature = signature
-        self.update_conditioning_guide()
+        if not prompt_edit:
+            self.update_conditioning_guide()
         # Segment edits remain authoritative. Do not occupy writing space with
         # a persistent "Segment changes available" warning or extra button.
         if self.current_project_id:
@@ -9100,7 +9306,7 @@ class MainWindow(QMainWindow):
         self.prompt_surface.clear_refinement_feedback()
         self._project_open_timer.stop()
         self._pending_project_id = None
-        self._open_serial += 1
+        self.advance_project_open()
         anchor = self.current_library_metadata()
         self.stage_current_workspace()
         if self.current_project_id:
@@ -9164,7 +9370,7 @@ class MainWindow(QMainWindow):
         collection = (anchor.get("collection") if anchor else self.current_collection) or None
         meta = {"id": project_id, "name": name, "nameOrigin":"placeholder", "nameRevision":0, "description": "",
                 "collection": collection or "", "projectType": self.project_type,
-                "projectPath": str(root / f"{project_id}.LTXD"),
+                "projectPath": str(storage_paths.archive(root, project_id)),
                 "savedAt": datetime.now(timezone.utc).isoformat(),
                 "segmentCount": 0, "duration": 0, "thumbnailData": "",
                 "status": "", "tags": [], "archived": False, "notes": []}
@@ -9175,7 +9381,7 @@ class MainWindow(QMainWindow):
         # This writes only an empty manifest and metadata, never media. Later
         # content saves continue through the existing background save worker.
         try:
-            _write_library_archive(meta["projectPath"], payload, [], root / f"{project_id}.meta.json", meta)
+            _write_library_archive(meta["projectPath"], payload, [], storage_paths.metadata(root, project_id), meta)
         except OSError as error:
             self.current_project_id=None
             self.current_project_name="Untitled"
@@ -9246,8 +9452,11 @@ class MainWindow(QMainWindow):
         self.timeline.horizontalScrollBar().setValue(0)
 
     def timeline_item_widths(self, durations: list[float] | None = None) -> list[int]:
-        values = durations if durations is not None else self.grouped_sequence.display_durations() if hasattr(self,'grouped_sequence') else [segment.duration for segment in self.segments]
+        values = durations
         if durations is None:
+            self.ruler.group_starts = {}
+            values = (self.grouped_sequence.display_durations(card_starts=self.ruler.group_starts)
+                      if hasattr(self, 'grouped_sequence') else [segment.duration for segment in self.segments])
             self.ruler.set_tiles(self.timeline, values)
         chrome=self.extension_chrome() if len(values)==len(self.segments) else [0]*len(values)
         scale = self.pixels_per_second
@@ -9456,45 +9665,45 @@ class MainWindow(QMainWindow):
                 rows.setdefault(segment.render_group, index)
         for group,box in boxes.items():
             row=rows.get(group)
-            if row is None or not (self.workspace_engine.startswith('minimax') or self.video_extensions):box.hide();continue
-            rect=self.timeline.visualItemRect(self.timeline.item(row))
-            if scrolling:
-                width = box.width()
-                visible = rect.left()+width//2 > 0 and rect.left()-width//2 < self.timeline.viewport().width()
-                if visible:
-                    box.move(rect.left()-getattr(box,'seam_offset',width//2), box.y())
-                box.setVisible(visible)
+            if row is None or not (self.workspace_engine.startswith('minimax') or self.video_extensions):
+                box.snap_boundaries = ()
+                box.hide()
                 continue
-            setting=self.extension_transition(group)
-            from .blend_timing import playback_overlap,blend_control_duration
-            box.aligned_window='playback_frames' in setting
-            cut=setting['blend']=='cut'
-            span=(2*setting['playback_frames']/24 if 'playback_frames' in setting else
-                  self.render_group_options.get(str(group),{}).get('blendLength',0)) if cut else blend_control_duration(setting)
-            span=span or getattr(box,'_last_blend_length',0)
-            width=max(12,round(span*self.pixels_per_second))
-            x=rect.left()-width//2
-            times=getattr(self.ruler,'tile_times',())
-            if box.aligned_window and not cut and row<len(times):
-                start=times[row]
-                half=playback_overlap(setting)
-                left=self.ruler.x_at(max(0,start-half));seam=self.ruler.x_at(start)
-                right=self.ruler.x_at(start+half)
-                width=max(12,round(right-left));x=rect.left()-round(seam-left)
-            box.seam_offset=rect.left()-x
+            rect=self.timeline.visualItemRect(self.timeline.item(row))
+            from .blend_timing import FPS, playback_overlap
+            times = getattr(self.ruler, 'tile_times', ())
+            if row >= len(times):
+                box.hide()
+                continue
+            first = getattr(self.ruler, 'group_starts', {}).get(group, round(times[row] * FPS))
+            start = round(self.ruler.x_at(first / FPS) - self.ruler._origin())
+            if scrolling:
+                box.scroll_to(start)
+                continue
+            setting = self.extension_transition(group)
+            frames = min(round(playback_overlap(setting) * FPS), box.maximum_frames())
+            end = (first + frames) / FPS
+            width = round(self.ruler.x_at(end) - self.ruler.x_at(first / FPS))
             from .extension_timeline import preview_bounds
             before=self.timeline.itemWidget(self.timeline.item(max(0,row-1)))
             after=self.timeline.itemWidget(self.timeline.item(row))
             bounds=[preview_bounds(card,self.timeline.viewport()) for card in (before,after) if isinstance(card,SegmentCard)]
             top=max(value[0] for value in bounds) if bounds else rect.top()+24
             bottom=min(value[1] for value in bounds) if bounds else rect.bottom()-20
-            height = max(88, bottom - top - 20)
-            top = min(top + 10, max(rect.top() + 24, rect.bottom() - height - 4))
-            box.setGeometry(x,top,width,height)
-            box.diagram.update_details()
-            box.setVisible(rect.left()+width//2>0 and rect.left()-width//2<self.timeline.viewport().width())
-            box.raise_()
-        self.extension_brackets.update()
+            box.group_width = max(1, rect.width())
+            if isinstance(before, SegmentCard):
+                before.resize_handle.hide()
+            box.place(start, top, width, max(1, bottom - top), first, frames, setting)
+        if scrolling:
+            self.extension_brackets.update()
+        else:
+            self.extension_brackets.update_tracks()
+            keys = list(self.render_groups())
+            for previous, group in zip(keys, keys[1:]):
+                if group in boxes:
+                    rows = self.extension_brackets.rows
+                    boxes[group].band.rows = (rows.get(previous, 0), rows.get(group, 1))
+                    boxes[group].band.update()
 
     def extension_chrome(self,segments=None):
         return [0]*len(self.segments if segments is None else segments)
@@ -9504,48 +9713,45 @@ class MainWindow(QMainWindow):
         groups=list(self.render_groups())
         index=groups.index(group) if group in groups else 0
         maximum=min(self.render_group_duration(group),self.render_group_duration(groups[index-1])) if index else 15
-        if options.get('playbackAlignment'):maximum*=2
-        from .blend_timing import blend_seconds, DEFAULT_SECONDS
-        mode=options.get('blend','perceptual_crossfade')
-        transition = {'blend':mode,'overlap':blend_seconds(options.get('blendLength',DEFAULT_SECONDS),maximum,cut=mode=='cut'),'side':options.get('blendSide','source')}
-        alignment = options.get('playbackAlignment') or self.settings.value('playback_alignments', {}).get(str(self.current_project_id), {}).get(str(group), {})
-        previous = self.render_group_options.get(str(groups[index-1]), {}) if index else {}
-        from .timeline_alignment import alignment_sources_current
-        current_sources = alignment_sources_current(alignment,previous.get('clip',{}),
-            options.get('clip',{}),groups[index-1] if index else None)
-        alignment_overlap=(blend_seconds(options.get('blendLength',DEFAULT_SECONDS),maximum)
-                           if options.get('playbackAlignment') and transition['blend']=='cut' else transition['overlap'])
-        if (alignment and (transition['blend'] != 'cut' or options.get('playbackAlignment'))
-                and current_sources
-                and alignment.get('blendLength') == alignment_overlap
-                and alignment.get('blendSide') == transition['side']
-                and alignment.get('sourceDigest') == previous.get('clip', {}).get('mediaDigest')
-                and alignment.get('destinationDigest') == options.get('clip', {}).get('mediaDigest')):
-            transition['playback_frames'] = alignment['frames']
-            transition['source_end_frame'] = alignment['source_end_frame']
-        return transition
+        from .blend_timing import group_transition
+        previous = groups[index-1] if index else None
+        fallback = self.settings.value('playback_alignments', {}).get(str(self.current_project_id), {}).get(str(group))
+        return group_transition(options, self.render_group_options.get(str(previous), {}),
+                                previous, maximum, fallback)
 
     def set_extension_side(self,group,side):
-        self.render_group_options.setdefault(str(group),{})['blendSide']=side
-        self.mark_dirty();self.position_extension_boxes()
+        current = self.extension_transition(group)
+        options = self.render_group_options.setdefault(str(group), {})
+        if 'playback_frames' in current:
+            options['blendLength'] = current['playback_frames'] / FPS
+            if options.get('playbackAlignment'):
+                options['playbackAlignment'].update(blendLength=options['blendLength'], blendSide=side)
+        options['blendSide'] = side
+        self.mark_dirty()
+        self.update_timeline_layout(geometry_only=True, keep_scroll=True)
 
     def set_extension_transition(self,group,length,mode):
-        from .blend_timing import blend_seconds,DEFAULT_SECONDS
+        from .blend_timing import blend_seconds
         groups=list(self.render_groups());index=groups.index(group)
         maximum=min(self.render_group_duration(group),self.render_group_duration(groups[index-1])) if index else 15
         options=self.render_group_options.setdefault(str(group),{})
-        if options.get('playbackAlignment'):maximum*=2
-        current=self.extension_transition(group)
-        if 'playback_frames' in current and round(length*FPS)==2*current['playback_frames']:
-            value=options.get('blendLength',DEFAULT_SECONDS)
-        else:value=blend_seconds(length,maximum)
+        value = blend_seconds(length,maximum)
+        current = self.extension_transition(group)
+        if 'playback_frames' in current and round(value*FPS) == current['playback_frames']:
+            if options.get('playbackAlignment'):
+                options['playbackAlignment']['blendLength'] = value
+        else:
+            options.pop('playbackAlignment', None)
         options.update(blend=mode,blendLength=value)
-        self.mark_dirty();self.extension_brackets.update();self.position_extension_boxes()
+        self.mark_dirty()
+        self.extension_brackets.update()
+        self.position_extension_boxes()
 
     def render_group_duration(self,group):
         options = self.render_group_options.get(str(group), {})
         authored = sum(segment.duration for segment in self.segments if segment.render_group == group)
-        if authored and options.get('timelineLengthEdited'):
+        if authored and (options.get('timelineLengthEdited')
+                         or self.render_group_definition(group).get('engine') == 'minimax_references'):
             return round(authored * FPS) / FPS
         if group == self._active_render_group:
             requested = self.requested_length.value()
@@ -9567,13 +9773,14 @@ class MainWindow(QMainWindow):
         length = self.requested_length.value()
         if length and items:
             maximum = self.render_group_limit(group)
-            if options.get('importedAuthoring') and maximum and not (options.get('clip') or {}).get('path'):
-                maximum = max(maximum, sum(item.duration for item in items))
-            minimum = MIN_DURATION * len(items)
+            reference = self.render_group_definition(group).get('engine') == 'minimax_references'
+            minimum = (1 / FPS if reference else MIN_DURATION) * len(items)
             length = max(minimum, min(maximum, length) if maximum else length)
             frames = max(math.ceil(minimum * FPS), round(length * FPS))
             if maximum:
                 frames = min(frames, math.floor(maximum * FPS + 1e-6))
+            if h3_snap_enabled(self, group) and maximum:
+                frames = h3_target(frames, len(items), math.floor(maximum * FPS + 1e-6)) or frames
             length = frames / FPS
             options['requestedFrames'] = frames
             if length != self.requested_length.value():
@@ -9583,11 +9790,22 @@ class MainWindow(QMainWindow):
             total = sum(item.duration for item in items)
             if abs(length - total) > 1e-6:
                 self.keep_timeline_scale()
-                available = total - minimum
-                remaining = length - minimum
-                for item in items:
-                    share = (item.duration - MIN_DURATION) / available if available > 0 else 1 / len(items)
-                    item.duration = MIN_DURATION + share * remaining
+                if reference and frames >= len(items):
+                    # Round cumulative edges so rounding errors never add frames.
+                    cursor = 0
+                    elapsed = 0.0
+                    for position, item in enumerate(items, 1):
+                        elapsed += item.duration
+                        end = min(frames - len(items) + position,
+                                  max(cursor + 1, round(elapsed * frames / total)))
+                        item.duration = (end - cursor) / FPS
+                        cursor = end
+                else:
+                    available = total - minimum
+                    remaining = length - minimum
+                    for item in items:
+                        share = (item.duration - MIN_DURATION) / available if available > 0 else 1 / len(items)
+                        item.duration = MIN_DURATION + share * remaining
             elif abs(length - float(options.get('clip', {}).get('duration') or length)) > 1e-6:
                 self.keep_timeline_scale()
             items[-1].duration = length - sum(item.duration for item in items[:-1])
@@ -9607,8 +9825,35 @@ class MainWindow(QMainWindow):
             minimaxH3=dict(prompt=self.minimax_prompt_text,refinementInstructions=self.minimax_refinement_instructions,sourceHash=self.minimax_prompt_cache_key,
                 updatedAt=self.minimax_prompt_updated_at,mode=self.minimax_prompt_mode,referenceImages=reference_slots(self.minimax_reference_images),drafts=copy.deepcopy(self.minimax_drafts)))
 
+    def sync_reference_length(self, group, items):
+        """Keep the duration control and stored group in step with structural edits."""
+        if not items or self.render_group_definition(group).get('engine') != 'minimax_references':
+            return
+        options = self.render_group_options.get(str(group), {})
+        if options.get('projectLink') or options.get('attachedVideoOnly'):
+            return
+        active = group == self._active_render_group
+        frames = round(sum(item.duration for item in items) * FPS)
+        if frames <= 0:
+            return
+        requested = self.requested_length.value() if active else options.get('requestedLength', 0)
+        if not requested and not options.get('requestedFrames'):
+            return  # Automatic length already follows the timeline.
+        if round(requested * FPS) == frames and options.get('requestedFrames', frames) == frames:
+            return
+        length = frames / FPS
+        options = self.render_group_options.setdefault(str(group), {})
+        options.update(requestedFrames=frames, requestedLength=length, timelineLengthEdited=True)
+        if options.get('context'):
+            options['context'].setdefault('directionOptions', {})['requestedLength'] = length
+        if active:
+            from PySide6.QtCore import QSignalBlocker
+            with QSignalBlocker(self.requested_length):
+                self.requested_length.setValue(length)
+
     def store_render_group(self):
         if self.workspace_engine=='shot_sequence' or self.linked_group():return
+        self.sync_reference_length(self._active_render_group, self.active_group_segments())
         context=self.capture_render_group()
         options=self.render_group_options.setdefault(str(self._active_render_group),{})
         length = self.requested_length.value()
@@ -9632,6 +9877,7 @@ class MainWindow(QMainWindow):
         if hasattr(self,'grouped_sequence'):self.grouped_sequence.show_group()
 
     def apply_render_group(self,context):
+        context = resolve_project_workflows(context, self.workspace_definitions)
         previous=self._loading;self._loading=True
         scope=self.prompt_surface.scope.currentData();previous_type=self.project_type
         audio_visible=self.studio.supports_conditioning_audio()
@@ -9799,9 +10045,10 @@ class MainWindow(QMainWindow):
                 self.start_ai_worker(refine_segment_prompt,
                     (copy.deepcopy(self.segments),row,provider,model,key,instruction,3,self.settings.value('api_timeout',400,int)),
                     'Refining the 3-second video bridge from boundary frames…',
-                    lambda result:self.refine_prompt_finished(result,preserve_timing=True),refinement_scope='segment')
+                    lambda result:self.refine_prompt_finished(result,preserve_timing=True),
+                    refinement_scope='segment', preserve_segment_timing=True)
             self.attach_group_video(path,video_group,imported_shots=shots,after_attach=refine)
-        self.start_disk_job(import_shots,([path],self.project_media_directory()/'videos'),imported,failed,serialized=True)
+        self.start_disk_job(import_shots,([path],self.project_media_directory()/'Video'),imported,failed,serialized=True)
 
     def add_video_extension(self) -> None:
         if not self.workspace_engine.startswith('minimax') or not self.segments:return
@@ -9910,6 +10157,7 @@ class MainWindow(QMainWindow):
         self.mark_dirty()
         if self._loading:
             return
+        self.schedule_frame_crops()
         self.refresh_segment_resolution_badges()
         self.update_timeline_layout()
         if self.workspace_engine == 'shot_sequence':
@@ -9944,6 +10192,7 @@ class MainWindow(QMainWindow):
 
     def refresh_timeline(self, selected: int = 0) -> None:
         if self.workspace_engine == "shot_sequence":
+            self._segment_previews = {}
             # Recover full imported movies if an older build applied a generation cap.
             for shot in self.segments:
                 if shot.media_duration_frames and not shot.shot_trimmed:
@@ -9957,10 +10206,11 @@ class MainWindow(QMainWindow):
             self.timeline_groups.protect_segments()
         for group,items in self.render_groups().items():
             options = self.render_group_options.get(str(group), {})
-            if options.get('importedAuthoring') or (options.get('attachedVideoOnly') and len(items)==1 and items[0].kind=='video'):
+            if options.get('projectLink') or (options.get('attachedVideoOnly') and len(items)==1 and items[0].kind=='video'):
                 continue
             targets = fit_sequence([item.duration for item in items], self.render_group_limit(group))
             for item, duration in zip(items, targets): item.duration = duration
+            self.sync_reference_length(group, items)
         self.video_extensions = max(0,len(self.render_groups())-1)
         self.refresh_video_extensions()
         if hasattr(self, "shot_sequence_panel") and self.workspace_engine == "shot_sequence":
@@ -9969,10 +10219,8 @@ class MainWindow(QMainWindow):
         for segment in self.segments:
             segment.prompt_detached = False
         self.autofit_tail_extension = 0
-        indicator = getattr(self, "timeline_loading", None) if self.segments else None
-        if indicator:
-            indicator.show_loading()
-            indicator.repaint()
+        previews = {}
+        self._segment_previews = previews
         self._loading = True
         try:
             for box in self._extension_boxes.values():box.hide();box.deleteLater()
@@ -10015,6 +10263,8 @@ class MainWindow(QMainWindow):
                 card.set_timeline_edges(index == 0, index == len(self.segments) - 1)
                 card.resize_handle.setEnabled(self.timeline_boundary_available(index))
                 self.timeline.setItemWidget(item, card)
+                if segment.kind in {"image", "video"} and segment.preview_path:
+                    previews.setdefault(segment.preview_path, []).append((item, card))
                 if self.linked_group(segment.render_group):
                     from PySide6.QtWidgets import QGraphicsColorizeEffect
                     tint = QGraphicsColorizeEffect(card)
@@ -10032,37 +10282,76 @@ class MainWindow(QMainWindow):
                 self._show_segment_review_controls()
         finally:
             self._loading = False
-            if indicator:
-                indicator.hide_loading()
-        self._tile_revision = getattr(self, '_tile_revision', 0) + 1
-        revision = self._tile_revision
-        def install(images):
-            if self._tile_revision != revision:
-                return
-            for row in range(self.timeline.count()):
-                card = self.timeline.itemWidget(self.timeline.item(row))
-                if isinstance(card, SegmentCard) and card.segment.preview_path in images:
-                    card.source_pixmap = QPixmap.fromImage(images[card.segment.preview_path])
-                    card.update_resolution_badge(self.conditioning_encoder_size() if card.resolution_engine in
-                                                 {'minimax_frames','minimax_references'} else None)
-                    card.update_layout(max(24, self.timeline.viewport().height()-57), self.pixels_per_second)
-        for kind in ('image', 'video'):
-            paths = {seg.preview_path for seg in self.segments if seg.kind == kind and seg.preview_path}
-            if paths:
-                self.start_disk_job(lambda paths: {path:read_tile_image(path) for path in paths},
-                                    (paths,), install, lambda _:None, activity=False)
         if missing_media_sizes:
             self.start_disk_job(
                 lambda media: {key: source_dimensions(segment) for key, segment in media.items()},
                 (missing_media_sizes,), self.refresh_segment_resolution_badges, lambda _message: None)
         self.refresh_extension_boxes()
         self.lock_linked_editors()
+        self.schedule_frame_crops()
 
-    def update_timeline_layout(self, *, geometry_only=False) -> None:
+    def schedule_frame_crops(self):
+        from .segment_crop import FramePreparation
+        if not hasattr(self, 'frame_preparation'):
+            self.frame_preparation = FramePreparation(self)
+        self.frame_preparation.schedule()
+
+    def schedule_segment_previews(self) -> None:
+        if (self._segment_previews and not self._segment_preview_running
+                and not self._segment_preview_timer.isActive() and not self._close_after_jobs):
+            self._segment_preview_timer.start()
+
+    def load_segment_preview_batch(self) -> None:
+        if self._close_after_jobs or not self.timeline.isVisible():
+            return
+        queue = self._segment_previews
+        viewport = self.timeline.viewport().rect()
+        paths = []
+        for path, cards in queue.items():
+            if any(viewport.intersects(self.timeline.visualItemRect(item)) for item, _ in cards):
+                paths.append(path)
+                if len(paths) == 4:
+                    break
+        if not paths:
+            return
+        batch = {path: queue.pop(path) for path in paths}
+        for cards in batch.values():
+            for item, card in cards:
+                if viewport.intersects(self.timeline.visualItemRect(item)):
+                    card.preview.show_loading()
+        self._segment_preview_running = True
+
+        def complete(images):
+            self._segment_preview_running = False
+            if queue is self._segment_previews:
+                encoder_size = self.conditioning_encoder_size()
+                preview_height = max(24, self.timeline.viewport().height() - 57)
+                viewport = self.timeline.viewport().rect()
+                for path, cards in batch.items():
+                    pixmap = QPixmap.fromImage(images[path]) if path in images else QPixmap()
+                    for item, card in cards:
+                        if card.segment.preview_path != path:
+                            continue
+                        if pixmap.isNull():
+                            card.preview.show_image(pixmap)
+                            continue
+                        card.source_pixmap = pixmap
+                        card.update_resolution_badge(encoder_size if card.resolution_engine in
+                                                     {"minimax_frames", "minimax_references"} else None)
+                        card.update_layout(preview_height, self.pixels_per_second,
+                                           reveal_preview=viewport.intersects(self.timeline.visualItemRect(item)))
+            self.schedule_segment_previews()
+
+        self.start_disk_job(lambda paths: {path: read_tile_image(path) for path in paths},
+                            (paths,), complete, lambda _: complete({}), activity=False,
+                            allow_close_on_error=True)
+
+    def update_timeline_layout(self, *, geometry_only=False, keep_scroll=False) -> None:
         """Resize existing cards in place without rebuilding media-backed widgets."""
         if not hasattr(self, "timeline"):
             return
-        self.timeline._cancel_smooth_scroll()
+        if not keep_scroll:
+            self.timeline._cancel_smooth_scroll()
         previous_loading = self._loading
         self._loading = True
         try:
@@ -10129,12 +10418,18 @@ class MainWindow(QMainWindow):
             if not isinstance(card, SegmentCard):
                 continue
             selected = card.segment.render_group in groups
+            working = selected and row == selected_row
+            card.working_outline.setVisible(working)
+            if working:
+                card.working_outline.raise_()
             if card.property('selected')==selected:continue
             card.setProperty("selected", selected)
             card.style().unpolish(card)
             card.style().polish(card)
             card.update()
         if hasattr(self,'extension_brackets'):self.extension_brackets.update()
+        if hasattr(self, 'studio') and not self._loading:
+            self.studio.frame_warning.refresh()
 
     def sync_order(self) -> None:
         if self._loading:
@@ -10193,6 +10488,8 @@ class MainWindow(QMainWindow):
         self.update_counts()
         self.highlight_selected_prompt_timecode()
         self.lock_linked_editors()
+        self.sync_segment_ai_banner()
+        self.restore_segment_proposal()
 
     def seek_timeline_point(self, global_pos):
         seconds = self.ruler.time_at(self.ruler.mapFromGlobal(global_pos).x())
@@ -10244,20 +10541,33 @@ class MainWindow(QMainWindow):
             self.global_prompt.setPlainText(self.segment_prompt.toPlainText())
             self.global_prompt.blockSignals(False)
             self.update_refine_prompt_enabled()
-            self.mark_dirty()
+            self.mark_dirty(prompt_edit=True)
             self.update_counts()
             return
         if self.current_segment():
             self.current_segment().prompt = self.segment_prompt.toPlainText()
+            if not getattr(getattr(self, 'paragraph_review', None), '_applying', False):
+                self.current_segment().pending_prompt_change = None
             self.refine_prompt_button.setEnabled(not self.ai_busy and bool(self.current_segment().prompt.strip()))
             if self.current_segment().kind == "text":
                 item = self.timeline.currentItem()
                 card = self.timeline.itemWidget(item) if item else None
                 if isinstance(card, SegmentCard):
                     card.set_text_preview(self.current_segment().prompt)
-            self.mark_dirty()
+            self.mark_dirty(prompt_edit=True)
             self.update_counts()
             self.preview_segment_in_unified(self.segment_prompt)
+
+    def refresh_text_segment_preview(self, segment):
+        if segment.kind != "text":
+            return
+        for row in range(self.timeline.count()):
+            item = self.timeline.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == segment.id:
+                card = self.timeline.itemWidget(item)
+                if isinstance(card, SegmentCard):
+                    card.set_text_preview(segment.prompt)
+                break
 
     def refresh_text_segment_previews(self) -> None:
         by_id = {segment.id: segment for segment in self.segments}
@@ -10294,12 +10604,12 @@ class MainWindow(QMainWindow):
         self.retime_unified_prompt()
         self.mark_dirty()
 
-    def change_duration(self, segment_id: str, value: float) -> None:
+    def change_duration(self, segment_id: str, value: float, *, exact=False) -> None:
         self.autofit_tail_extension = 0
         segment = next(item for item in self.segments if item.id == segment_id)
         if self.linked_group(segment.render_group):
             return
-        value = min(max(MIN_DURATION, round(value, 2)), self.available_segment_duration(segment))
+        value = min(max(MIN_DURATION, value if exact else round(value, 2)), self.available_segment_duration(segment))
         self.preserve_timeline_scale_for_growth(sum(item.duration for item in self.segments) - segment.duration + value)
         length_changed = value != segment.duration
         segment.duration = value
@@ -10347,11 +10657,22 @@ class MainWindow(QMainWindow):
         cursor = 0.
         for segment in self.segments:
             if segment.id == segment_id:
-                return max(MIN_DURATION, studio_snap_time(self, cursor + duration) - cursor)
+                if segment is self.segments[-1] and h3_snap_enabled(self, segment.render_group):
+                    prefix = sum(s.duration for s in self.segments[:-1] if s.render_group == segment.render_group)
+                    maximum = self.render_group_limit(segment.render_group)
+                    if maximum:
+                        target = h3_target(round((prefix + duration) * FPS), round(prefix * FPS) + 1,
+                                           math.floor(maximum * FPS + 1e-6))
+                        if target is not None:
+                            end = cursor + target / FPS - prefix
+                            self.studio.snap_guide.place(self.ruler, self.ruler.x_at(end), round(end * FPS))
+                            return target / FPS - prefix
+                return max(MIN_DURATION, studio_snap_time(self, cursor + duration, guide=True) - cursor)
             cursor += segment.duration
         return duration
 
     def finish_resize(self, segment_id: str) -> None:
+        self.studio.snap_guide.hide()
         self._timeline_edge_drag = None
         self.update_timeline_layout()
         self.sync_selected_duration_control()
@@ -10368,6 +10689,10 @@ class MainWindow(QMainWindow):
         row = next((i for i, item in enumerate(self.segments) if item.id == segment_id), -1)
         if row < 0 or not self.timeline_boundary_available(row):
             return
+        # Resize handles consume the press before the timeline selects its row.
+        group = self.segments[row].render_group
+        if self.timeline.currentRow() != row or group not in self.timeline_selected_groups():
+            self.select_timeline_group(group, row=row)
         animation = getattr(self, "duration_animation", None)
         if animation is not None:
             animation.stop()
@@ -10390,7 +10715,7 @@ class MainWindow(QMainWindow):
             return
         if row == len(self.segments) - 1:
             if before_right is None:
-                self.change_duration(segment_id, value)
+                self.change_duration(segment_id, value, exact=True)
             return
         left, right = self.segments[row:row + 2]
         if before_right is None or right.id != before_right.id:
@@ -10461,124 +10786,8 @@ class MainWindow(QMainWindow):
         self.provider_button.setText(f"✦ {label.replace('gemini-', 'Gemini ').replace('-', ' ').title() if provider == 'gemini' else label}")
 
     def timeline_menu(self, point) -> None:
-        if self.ai_busy:
-            return
-        item = self.timeline.itemAt(point)
-        if not item:
-            return
-        self.timeline.setCurrentItem(item)
-        segment = self.current_segment()
-        menu = QMenu(self)
-        menu.setToolTipsVisible(True)
-        menu.addActions(self.project_history.edit_actions)
-        self.add_project_save_actions(menu)
-        menu.addSeparator()
-        if segment and self.linked_group(segment.render_group):
-            link = self.linked_group(segment.render_group)
-            menu.addAction("Open linked source project", lambda: self.open_library_project(project_id=link["id"], reveal=True))
-            menu.exec(self.timeline.viewport().mapToGlobal(point))
-            return
-        if segment:
-            rect = self.timeline.visualItemRect(item)
-            offset = segment.duration * (point.x() - rect.left()) / max(1, rect.width())
-            split_menu = menu.addMenu("Split segment")
-            split_action = split_menu.addAction("At clicked position")
-            split_action.setToolTip("Divide this segment at the clicked position; keep its media and prompt on both sides.")
-            try:
-                split_segment(segment, offset, FPS)
-                can_split = True
-            except ValueError:
-                can_split = False
-            if getattr(self, "timeline_review_pending", set()):
-                can_split = False
-                split_action.setToolTip("Approve or deny pending timeline edits before splitting.")
-            if segment.artwork_status == "generating":
-                can_split = False
-                split_action.setToolTip("Wait for this segment's artwork to finish before splitting.")
-            can_split = can_split and self.timeline_count_allowed(len(self.segments) + 1, report=False)
-            split_action.setEnabled(can_split)
-            split_action.triggered.connect(
-                lambda checked=False, sid=segment.id, at=offset: self.split_timeline_segment(sid, at))
-            for count in (2, 3):
-                choices = split_menu.addMenu(f"{count}-way split")
-                try:
-                    split_segment_parts(segment, count, FPS)
-                    available = (not getattr(self, "timeline_review_pending", set())
-                                 and segment.artwork_status != "generating"
-                                 and self.timeline_count_allowed(len(self.segments) + count - 1, report=False))
-                except ValueError:
-                    available = False
-                choices.setEnabled(available)
-                for title, style, tip in (
-                    ("Keep prompt", "keep", "Equal parts with the same prompt and consecutive source intervals."),
-                    ("Divide prompt with AI", "divide", "Distribute the written action beats across equal parts; review before keeping the result."),
-                    ("Hard cuts + close-ups with AI", "cuts", "Split action beats into separate shots, with hard cuts to close-ups; review the result."),
-                ):
-                    action = choices.addAction(title)
-                    action.setToolTip(tip)
-                    action.setEnabled(available and (style == "keep" or bool(segment.prompt.strip())))
-                    action.triggered.connect(
-                        lambda checked=False, sid=segment.id, n=count, mode=style:
-                        self.split_timeline_segment_parts(sid, n, mode))
-            menu.addSeparator()
-        if segment:
-            artwork_generate = menu.addAction("✦ Generate Artwork")
-            artwork_generate.setToolTip(
-                "Create artwork from this segment's prompt using neighboring references; "
-                "existing image segments are edited using their own original image.")
-            artwork_generate.setEnabled(
-                segment.kind in {"text", "image"}
-                and segment.artwork_status != "generating")
-            artwork_generate.triggered.connect(
-                lambda checked=False, sid=segment.id: self.generate_artwork_for_segment(sid))
-            if segment.kind == 'image':
-                from .image_upscale_ui import edit as edit_image
-                edit_action = menu.addAction('Edit Image…',lambda checked=False,sid=segment.id:edit_image(self,sid))
-                edit_action.setEnabled(segment.artwork_status != 'generating')
-                edit_action.setToolTip('Use this image with Flux and only the instructions you enter next.')
-            menu.addSeparator()
-        if segment and segment.artwork_prompt and segment.artwork_status in {"awaiting", "failed"}:
-            artwork_action = menu.addAction(
-                "✦ Render requested artwork" if segment.artwork_status == "awaiting"
-                else "↻ Retry artwork generation", self.retry_selected_artwork
-            )
-            artwork_action.setToolTip("Use your configured image-generation model and API key")
-            menu.addSeparator()
-        if segment and segment.kind == "text":
-            if not self.unified_workspace:
-                menu.addAction("Edit text prompt", self.focus_segment_prompt)
-            menu.addAction("Convert to image segment…", self.convert_text_segment_to_image)
-        else:
-            if segment:
-                convert = menu.addAction("Convert to text segment")
-                convert.setToolTip("Keep this segment's prompt and timing as an editable text beat.")
-                convert.setEnabled(not getattr(self, "timeline_review_pending", set())
-                                   and segment.artwork_status != "generating")
-                convert.triggered.connect(self.convert_selected_segment_to_text)
-            menu.addAction("Replace media", self.replace_selected)
-            if segment and segment.kind == "image":
-                from .image_upscale_ui import start as start_upscale
-                upscale = menu.addMenu('Upscale image with AI')
-                upscale.setToolTip('Real-ESRGAN · keeps the original · configure in Settings → Local models → Image upscaler')
-                for scale in (2,4):
-                    upscale.addAction(f'{scale}×',lambda checked=False,sid=segment.id,n=scale:start_upscale(self,sid,n))
-                menu.addAction("Copy image", self.copy_selected_image)
-                paste_action = menu.addAction("Paste image to replace", self.paste_image_to_replace)
-                clipboard_data = QApplication.clipboard().mimeData()
-                paste_action.setEnabled(clipboard_data is not None and clipboard_data.hasImage())
-            if segment and segment.kind == 'image':
-                from .image_upscale_ui import export_version
-                export = menu.addMenu('Export image')
-                export.addAction('Original',lambda checked=False,sid=segment.id:export_version(self,sid,True))
-                enhanced = export.addAction('Upscaled',lambda checked=False,sid=segment.id:export_version(self,sid,False))
-                enhanced.setEnabled(bool(segment.upscale_original_path))
-            else:
-                menu.addAction('Export video', self.export_selected_segment)
-            menu.addAction("Set as start frame", lambda: self.set_role("start"))
-            menu.addAction("Set as end frame", lambda: self.set_role("end"))
-        menu.addSeparator()
-        menu.addAction("Delete segment", self.delete_selected)
-        menu.exec(self.timeline.viewport().mapToGlobal(point))
+        from .timeline_menus import show_segment_menu
+        show_segment_menu(self, point)
 
     def split_timeline_segment(self, segment_id: str, offset: float) -> None:
         if (self.ai_busy or getattr(self, "timeline_review_pending", set())
@@ -10802,6 +11011,7 @@ class MainWindow(QMainWindow):
 
     def open_settings(self) -> None:
         if SettingsDialog(self.settings, self).exec():
+            self.timeline_keys.reload()
             value = self.settings.value("ui_text_scale", 100, int)
             self.ui_scale_spin.blockSignals(True)
             self.ui_scale_spin.setValue(value)
@@ -10978,7 +11188,7 @@ class MainWindow(QMainWindow):
                 action.triggered.connect(lambda _=False, value=preset: self.apply_quick_fix(value, editor))
         if menu.actions():
             menu.addSeparator()
-        menu.addAction("Effects Library…", lambda: self.open_effects_library(editor))
+        menu.addAction(MENU_TEXT['mainwindow_instructions_effects'], lambda: self.open_effects_library(editor))
         menu.setToolTipsVisible(True)
 
     def edit_quick_fixes(self) -> None:
@@ -10990,7 +11200,6 @@ class MainWindow(QMainWindow):
         self.apply_quick_fix({**entry, "prompt": refinement(entry)}, editor)
 
     def open_effects_library(self, editor="segment"):
-        self.effects_panel.scope.setCurrentIndex(self.effects_panel.scope.findData(editor))
         self.effects_dock.show()
         self.effects_dock.raise_()
 
@@ -11074,23 +11283,19 @@ class MainWindow(QMainWindow):
             target = self.unified_prompt if self.unified_workspace else self.segment_prompt
         if self.minimax_panel:
             self.minimax_panel.set_busy(not enabled, show_progress=target is self.unified_prompt)
-        if target in {self.intent, self.intent_segment_prompt} and not enabled:
+        if target is self.intent and not enabled:
             self.director_ai_marquee.begin(getattr(self, "ai_request_activity", "✦ AI working…"))
         else:
             self.director_ai_marquee.finish()
-        # The LTX segment editor shares exactly the same blue progress style.
-        if hasattr(self, "segment_ai_marquee"):
-            if not enabled and target is self.segment_prompt and not self.prompt_only_workspace:
-                self.segment_ai_marquee.begin(
-                    "✦ Refining segment…" if self.prompt_scope.currentData() == "segment"
-                    else "✦ Refining prompt…"
-                )
-            else:
-                self.segment_ai_marquee.finish()
+        self.sync_segment_ai_banner()
         self.refresh_primary_ai_action()
 
     def ai_editor_target(self, operation):
         """Choose the editor that owns streaming, progress, and final approvals."""
+        if operation is refine_editor_text:
+            if self.ai_refinement_scope == "segment":
+                return (self.intent_segment_prompt if self.unified_workspace else self.segment_prompt), "segment", 0
+            return (self.unified_prompt if self.unified_workspace else self.global_prompt), "unified", 0
         if (hasattr(self, 'prompt_surface') and not self.unified_workspace
                 and self.prompt_surface.scope.currentData() == 'unified'
                 and operation in {generate_global_direction, refine_shared_production_prompt}):
@@ -11120,7 +11325,8 @@ class MainWindow(QMainWindow):
         return None, "unified", 0
 
     def start_ai_worker(self, operation, args: tuple, activity: str, finished, show_main_overlay: bool = True,
-                        *, review_text: bool = True, refinement_scope=None, refinement_intent="") -> None:
+                        *, review_text: bool = True, refinement_scope=None, refinement_intent="",
+                        preserve_segment_timing=False) -> None:
         if self.ai_busy:
             return
         if not self.current_project_id:
@@ -11136,6 +11342,7 @@ class MainWindow(QMainWindow):
                                refine_generic_prompt, refine_minimax_text_prompt}:
                 refinement_scope = 'unified'
         self.ai_refinement_scope = refinement_scope
+        self.ai_text_only = operation is refine_editor_text
         self.ai_refinement_intent = refinement_intent
         self.ai_request_effect_choice = copy.deepcopy(getattr(self, '_effect_ai_choice', None))
         self.finish_prompt_reviews()
@@ -11143,6 +11350,9 @@ class MainWindow(QMainWindow):
         target, kind, selected_index = self.ai_editor_target(operation)
         self.ai_request_editor = target
         self.ai_request_activity = activity
+        self.pending_prompt_request = self.prompt_proposal_target(operation)
+        if self.pending_prompt_request is not None:
+            self.pending_prompt_request['preserve_timing'] = preserve_segment_timing
         self.ai_review_text = review_text
         self.ai_review_baseline = (self.minimax_prompt_text if target is self.unified_prompt
                                    else target.toPlainText() if target is not None else "")
@@ -11152,7 +11362,10 @@ class MainWindow(QMainWindow):
         retries = self.settings.value("api_retries", 2, int)
         retry_cooldown = self.settings.value("api_retry_cooldown", 10, int)
         self.set_ai_controls_enabled(False)
+        from .unified_sections import write_unified_section
         self.ai_activity_title = (
+            activity if operation is write_unified_section else
+            "Refine text only" if self.ai_text_only else
             "Project narrative" if operation.__name__ == "write_narrative" else
             "Reference reassessment" if getattr(operation, "__name__", "") == "reassess_references" else
             "Generic Generate" if operation in {build_generic_prompt, build_generic_segments} else
@@ -11190,6 +11403,9 @@ class MainWindow(QMainWindow):
         self.ai_request_group_targets=group_targets if continuity_context else None
         self.ai_request_group_fingerprint=prompt_context_fingerprint(continuity_context)
         instructions = copy.deepcopy(self.workspace_definition.get("generation_prompts", {}))
+        from .effects_library import active_instructions
+        if target is not None and operation is not refine_timing:
+            instructions['_active'] = active_instructions(self.settings, refinement_scope or kind)
         if not self.unified_workspace or self.prompt_only_workspace:
             from .output_templates import layout_for
             instructions['output_layout'] = layout_for(self.workspace_definition)
@@ -11199,15 +11415,16 @@ class MainWindow(QMainWindow):
         from .output_templates import ACTIVE_OUTPUT, request_context
         template_context = (request_context(self.workspace_definition, self.prompt_surface.structured.segments(),
                             self.prompt_surface.structured.subjects())
-                            if self.unified_workspace and not self.prompt_only_workspace and operation in {
+                            if self.unified_workspace and not self.prompt_only_workspace
+                            and ((self.ai_text_only and kind == "unified") or operation in {
                                 build_minimax_h3_prompt, build_minimax_h3_reference_prompt,
                                 refine_minimax_h3_prompt, refine_minimax_h3_reference_prompt,
                                 build_generic_prompt, refine_generic_prompt, generate_combined,
-                                sync_combined_from_timeline} else None)
+                                sync_combined_from_timeline}) else None)
         from .project_saves import name_origin
         naming=None
         meta=self.current_library_metadata()
-        if meta and name_origin(meta)=='placeholder' and not any(word in operation.__name__ for word in ('timing','definition','reassess')):
+        if operation is not write_unified_section and not self.ai_text_only and meta and name_origin(meta)=='placeholder' and not any(word in operation.__name__ for word in ('timing','definition','reassess')):
             baseline=copy.deepcopy(self.capture_workspace_state())
             naming=dict(project_id=self.current_project_id,revision=int(meta.get('nameRevision') or 0),baseline=baseline,
                 context=json.dumps(dict(globalPrompt=baseline.get('globalPrompt'),directorIntent=baseline.get('directorIntent'),
@@ -11273,8 +11490,9 @@ class MainWindow(QMainWindow):
             str(args[2]) if len(args) >= 3 else
             "Background task"
         )
-        self.active_live_panel = self.reasoning_dock
-        self.active_live_panel.begin(activity, model)
+        self.active_live_panel = self.reasoning_dock.begin(activity, model, title=self.ai_activity_title)
+        self.active_live_panel.before = self.ai_review_baseline
+        self.active_live_panel.surface = (kind, selected_index)
         if review_text and target is not None and target.isVisible():
             # Save the authoritative text before any temporary red diff is shown.
             self.inline_typing.start(target, self.ai_review_baseline, kind, selected_index)
@@ -11308,7 +11526,7 @@ class MainWindow(QMainWindow):
                     activity = ("Export", destination.name)
                 else:
                     activity = JOB_LABELS.get(job_name, ("Background", job_name.strip("_").replace("_", " ").capitalize() or "Work in progress"))
-            task = self.task_activity.begin(*activity, export_path=str(destination) if destination else "")
+            task = self.task_activity.begin(*activity, export_path=str(destination) if destination else "", disk=True)
         if destination and operation is shutil.copy2:
             operation = copy_with_progress
         callbacks = BackgroundCallbacks(self, finished, failed, progress, allow_close_on_error, task, cancel)
@@ -11320,7 +11538,7 @@ class MainWindow(QMainWindow):
         worker.signals.local_event.connect(callbacks.on_local_event)
         if pool is None:
             pool = self.disk_pool if serialized else self.media_pool
-        if job_name in {"opening_timeline", "read_project"}:
+        if job_name in {"opening_timeline", "read_project", "prepare_project_open"}:
             pool = self.project_open_pool
         pool.start(worker)
 
@@ -11328,6 +11546,8 @@ class MainWindow(QMainWindow):
         return getattr(self, "ai_request_workspace", None) == (self.workspace_revision, self.current_project_id, self.project_type)
 
     def discard_obsolete_ai_result(self) -> None:
+        if getattr(self, "active_live_panel", None) is not None:
+            self.reasoning_dock.completed_page(self.active_live_panel, "Discarded")
         self.inline_typing.finish()
         self.ai_plan_stream_active = False
         if hasattr(self, "_ai_plan_timer"):
@@ -11347,14 +11567,15 @@ class MainWindow(QMainWindow):
                 stream_operations(self.ai_segment_snapshot, self.ai_plan_raw)
             )
 
-    def ai_stream_received(self, kind: str, text: str) -> None:
+    def ai_stream_received(self, kind: str, text: object) -> None:
         if not self.ai_request_is_current():
             return
         pane = getattr(self, "active_live_panel", None)
         if pane is not None:
             pane.receive_stream(kind, text)
-            if kind == "reasoning" and text and not pane.isVisible():
-                pane.show()
+            if kind == "reasoning" and text and not self.reasoning_dock.isVisible():
+                self.reasoning_dock.show()
+        if kind in ("inputs", "usage"): return
         self.inline_typing.receive(kind, text)
         if kind == "reset" and getattr(self, "ai_plan_stream_active", False):
             # An automatic format repair is a fresh provider stream. Do not
@@ -11373,7 +11594,157 @@ class MainWindow(QMainWindow):
         from .diff_review import approve_corresponding_section
         approve_corresponding_section(self,editor,approved)
 
+    def prompt_proposal_target(self, operation):
+        text_only = operation is refine_editor_text
+        project = self.current_project_id
+        workspace = self.project_type
+        segment = self.current_segment()
+        if segment and ((text_only and self.ai_refinement_scope == "segment") or
+                        operation in {refine_segment_prompt, refine_generic_segment, generate_segment_prompt}):
+            return dict(project=project, workspace=workspace, segment=segment.id,
+                        before=(segment.prompt, segment.image_prompt, segment.duration, segment.render_group),
+                        generate=operation is generate_segment_prompt, preserve_timing=False)
+        if not self.prompt_only_workspace and (
+                (text_only and self.unified_workspace and self.ai_refinement_scope == "unified") or
+                operation in {refine_minimax_h3_prompt, refine_minimax_h3_reference_prompt, refine_generic_prompt}):
+            from .output_templates import layout_for
+            panel = self.prompt_surface.structured
+            panel.refresh()
+            segments = panel.segments()
+            return dict(project=project, workspace=workspace, group=self._active_render_group,
+                        baseline=dict(panel.review_snapshot()),
+                        layout=layout_for(self.workspace_definition), segments=copy.deepcopy(segments),
+                        subjects=copy.deepcopy(panel.subjects()),
+                        direction=None if text_only else copy.deepcopy(getattr(self, "minimax_direction_sources", None)),
+                        references=copy.deepcopy(self.active_reference_images()))
+        return None
+
+    def sync_segment_ai_banner(self):
+        if not hasattr(self, 'segment_ai_marquee'):
+            return
+        request = getattr(self, 'pending_prompt_request', None)
+        segment = self.current_segment()
+        if (self.ai_busy and request and segment and request.get('segment') == segment.id
+                and (request['project'], request['workspace']) == (self.current_project_id, self.project_type)):
+            self.segment_ai_marquee.begin("✦ Generating segment…" if request['generate'] else "✦ Refining segment…")
+        else:
+            self.segment_ai_marquee.finish()
+
+    def store_prompt_proposal(self, request, result):
+        from .prompt_proposals import proposal_parts
+        from .output_templates import layout_for, parse_rendered
+        project = request['project']
+        current = project == self.current_project_id
+        session = self.project_sessions.get(project, {})
+        state = session.get('state', {})
+        segments = self.segments if current else state.get('segments', [])
+        if request['workspace'] != (self.project_type if current else state.get('projectType')):
+            return False
+        if 'segment' in request:
+            target = next((item for item in segments if item.id == request['segment']), None)
+            if target is None or (target.prompt, target.image_prompt, target.duration, target.render_group) != request['before']:
+                return False
+            after = consume_global_refinements(str(result['prompt']))
+            if after == target.prompt:
+                return False
+            target.pending_prompt_change = dict(parts=proposal_parts(target.prompt, after),
+                image_prompt=str(result.get('imagePrompt') or target.image_prompt).strip(),
+                original_image_prompt=target.image_prompt, original_duration=target.duration,
+                duration=None if request['preserve_timing'] else result.get('duration'))
+        else:
+            definition = self.workspace_definition if current else state.get('workspaceDefinition', {})
+            if layout_for(definition) != request['layout']:
+                return False
+            live = {item.id: (item.prompt, item.duration) for item in segments if item.render_group == request['group']}
+            if live != {item.id: (item.prompt, item.duration) for item in request['segments']}:
+                return False
+            body = consume_global_refinements(result, preserve_spacing=True)
+            parsed = parse_rendered(body, request['layout'], request['segments'], request['subjects'])
+            if not parsed:
+                return False
+            states = self.prompt_template_states if current else state.get('promptTemplateStates', {})
+            draft = states.get(f"{request['workspace']}:{request['group']}")
+            if draft is None:
+                return False
+            fields = {'global': draft.get('global', ''), **draft.get('subjects', {}), **draft.get('prompts', {})}
+            fields.update({f'field:{key}': value for key, value in draft.get('fields', {}).items()})
+            proposals = {key: proposal_parts(before, parsed[key]) for key, before in request['baseline'].items()
+                         if key in parsed and before != parsed[key] and fields.get(key, '') == before}
+            if not proposals:
+                return False
+            if current and request['group'] == self._active_render_group:
+                if self.active_reference_images() != request['references']:
+                    return False
+            draft.setdefault('pending_changes', {}).update(proposals)
+            if request.get('direction') is not None:
+                draft['pending_change_direction'] = request['direction']
+        if current:
+            self.mark_dirty()
+        else:
+            session['dirty'] = True
+        return True
+
+    def restore_segment_proposal(self):
+        from .prompt_proposals import pending_review, unpack_parts
+        segment = self.current_segment()
+        if self.ai_busy or segment is None or not segment.pending_prompt_change:
+            return
+        editor = self.intent_segment_prompt if self.unified_workspace else self.segment_prompt
+        if self.paragraph_review.editor is None:
+            pending_review(self.paragraph_review, editor, unpack_parts(segment.pending_prompt_change['parts']))
+
+    def save_segment_proposal_decisions(self, editor, parts):
+        from dataclasses import asdict
+        from .diff_review import reviewed_text
+        segment = self.current_segment()
+        if editor not in (self.segment_prompt, self.intent_segment_prompt) or segment is None:
+            return
+        proposal = segment.pending_prompt_change
+        if not proposal:
+            return
+        segment.prompt = reviewed_text(parts, staged=True)
+        if any(part.decision == 'pending' for part in parts):
+            proposal['parts'] = [asdict(part) for part in parts]
+        else:
+            segment.pending_prompt_change = None
+            if any(part.decision == 'approved' for part in parts):
+                if segment.image_prompt == proposal.get('original_image_prompt', segment.image_prompt):
+                    segment.image_prompt = proposal.get('image_prompt', segment.image_prompt)
+                duration = proposal.get('duration')
+                if duration is not None and segment.duration == proposal.get('original_duration', segment.duration):
+                    project = self.current_project_id
+
+                    def apply_timing():
+                        if self.current_project_id != project or not any(item is segment for item in self.segments):
+                            return
+                        self.animate_timeline_durations([
+                            float(duration) if item is segment else item.duration for item in self.segments
+                        ])
+
+                    QTimer.singleShot(0, self, apply_timing)
+        self.refresh_text_segment_previews()
+        self.mark_dirty()
+
     def ai_result_received(self, result) -> None:
+        proposal = getattr(self, 'pending_prompt_request', None)
+        if proposal is not None:
+            from .project_naming import NamedResult
+            self.pending_prompt_request = None
+            self.inline_typing.finish()
+            value = result.value if isinstance(result, NamedResult) else result
+            stored = self.store_prompt_proposal(proposal, value)
+            self.task_activity.finish(getattr(self, "_writing_activity", None),
+                                      "Ready for review" if stored else "Complete")
+            if getattr(self, "active_live_panel", None) is not None:
+                self.active_live_panel.finish(True)
+            self.set_ai_controls_enabled(True)
+            self.magic_overlay.hide_overlay()
+            self.restore_segment_proposal()
+            self.prompt_surface.structured.refresh()
+            self.statusBar().showMessage(
+                "Prompt changes ready for review in the originating project"
+                if stored else "No compatible prompt changes to review", 8000)
+            return
         self.task_activity.finish(getattr(self, "_writing_activity", None),
                                   "Complete" if self.ai_request_is_current() else "Discarded")
         from .project_naming import NamedResult
@@ -11447,6 +11818,7 @@ class MainWindow(QMainWindow):
             context = (self.workspace_revision, self.current_project_id, self.project_type)
             segment_id = self.ai_review_segment_id
             intent = self.ai_refinement_intent
+            text_only = self.ai_text_only
             retry_combined = self.ai_activity_title == "MiniMax Combined Sync"
 
             def action():
@@ -11461,11 +11833,15 @@ class MainWindow(QMainWindow):
                     if row is None:
                         return
                     self.timeline.setCurrentRow(row)
+                if text_only:
+                    self.prompt_surface.refine_text_only(scope, intent)
+                    return
                 self.prompt_surface.run_panel(scope, True, intent)
         self.prompt_surface.show_refinement_result(scope, message, action)
         return True
 
     def ai_failure_received(self, error: str) -> None:
+        self.pending_prompt_request = None
         self.task_activity.finish(getattr(self, "_writing_activity", None), "Failed")
         self.inline_typing.finish()
         self.ai_plan_stream_active = False
@@ -12121,13 +12497,13 @@ class MainWindow(QMainWindow):
         elif hasattr(self,'timeline_preview'):
             self.timeline_preview.seek_audio(milliseconds,audible)
 
-    def show_audio_playhead(self, milliseconds):
+    def show_audio_playhead(self, milliseconds, *, stepping=False):
         self.ruler.set_playhead(milliseconds / 1000)
         if not hasattr(self, 'shot_sequence_panel'):
             return
         playing = (self.audio_panel.transport.playing or
                    self.project_preview_panel.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
-        follow = playing and not (self.audio_panel.canvas.scrubbing or self.ruler._scrubbing)
+        follow = (playing or stepping) and not (self.audio_panel.canvas.scrubbing or self.ruler._scrubbing)
         if self.workspace_engine == 'shot_sequence':
             self.shot_sequence_panel.shots.set_playhead(milliseconds, follow=follow)
         elif follow and self.timeline.isVisible():
@@ -12364,6 +12740,8 @@ class MainWindow(QMainWindow):
         if text == segment.prompt:
             return
         segment.prompt = text
+        if not getattr(getattr(self, 'paragraph_review', None), '_applying', False):
+            segment.pending_prompt_change = None
         self.segment_prompt.blockSignals(True)
         self.segment_prompt.setPlainText(text)
         self.segment_prompt.blockSignals(False)
@@ -12371,7 +12749,7 @@ class MainWindow(QMainWindow):
         card = self.timeline.itemWidget(item) if item is not None else None
         if segment.kind == "text" and isinstance(card, SegmentCard):
             card.set_text_preview(text)
-        self.mark_dirty()
+        self.mark_dirty(prompt_edit=True)
         self.refresh_primary_ai_action()
         self.update_counts()
         self.preview_segment_in_unified(self.intent_segment_prompt)
@@ -12434,6 +12812,8 @@ class MainWindow(QMainWindow):
         self.refresh_director_scope_editor()
         self.update_refine_prompt_enabled()
         self.update_counts()
+        if not self._loading:
+            self.restore_segment_proposal()
 
     def global_prompt_changed(self) -> None:
         self.mark_dirty()
@@ -12740,7 +13120,8 @@ class MainWindow(QMainWindow):
         self.update_sync_timeline_enabled()
 
         if hasattr(self, 'prompt_surface'):
-            self.prompt_surface.refresh_actions()
+            self.prompt_surface.refresh_actions(segment_text=segment_text,
+                                                global_text=global_text if self.unified_workspace else None)
 
     def generate_upper_prompt(self) -> None:
         if self.linked_group():
@@ -12980,7 +13361,7 @@ class MainWindow(QMainWindow):
         if hasattr(getattr(self, 'prompt_surface', None), 'structured') and not self.prompt_only_workspace:
             segment = self.current_segment()
             if self.unified_workspace and segment is not None:
-                self.prompt_surface.structured.sync_segment_edit(segment)
+                self.prompt_surface.structured.sync_segment_edit(segment, editor)
             return
         if (self._loading or self.ai_busy or not self.unified_workspace or self.prompt_only_workspace
                 or self.prompt_scope.currentData() != 'segment'
@@ -13013,13 +13394,13 @@ class MainWindow(QMainWindow):
 
     def project_media_directory(self):
         if self.current_project_id:
-            return project_library_path() / 'media' / str(self.current_project_id)
+            return storage_paths.assets(project_library_path(), self.current_project_id)
         if not getattr(self, '_draft_media_id', None):
             self._draft_media_id = uuid4().hex
         return project_library_path() / 'media' / 'drafts' / self._draft_media_id
 
     def project_reference_directory(self):
-        return self.project_media_directory() / 'references'
+        return self.project_media_directory() / 'References'
 
     def active_reference_images(self) -> list:
         options = self.workspace_definition.get("references", {})
@@ -13059,31 +13440,35 @@ class MainWindow(QMainWindow):
             return
         refs = reference_slots(self.minimax_reference_images)
         structured = self.prompt_surface.structured
-        old = refs[slot] or {}; new = value or {}
-        if any(old.get(key) != new.get(key) for key in ('kind', 'path', 'image', 'audio_only')):
-            state = structured.state()
-            related = {item['id'] for item in structured.subjects() if item.get('reference_slot') == slot}
-            related.update((f'reference:{slot}', f'reference:{slot}:audio'))
-            state['custom_subjects'] = [item for item in state.get('custom_subjects', []) if item['id'] not in related]
-            for field in ('subjects', 'subject_sources'):
-                for identity in related:state.get(field, {}).pop(identity, None)
-            state['excluded_subjects'] = [key for key in state.get('excluded_subjects', []) if key not in related]
+        old = refs[slot] or {}
         refs[slot] = dict(value) if value else None
-        image_changed = (self.minimax_reference_images[slot] or {}) != (value or {})
-        self.minimax_reference_images = reference_slots(refs)
-        if image_changed:
-            state = structured.state()
-            state['references_need_reassessment'] = True
-            state.pop('reference_definition_error', None)
-            pending = state.setdefault('pending_reference_definitions', [])
-            pending[:] = [key for key in pending if key not in (f'reference:{slot}', f'reference:{slot}:audio')]
-            if new and any(old.get(key) != new.get(key) for key in ('kind', 'path', 'image', 'audio_only', 'role', 'notes')):
-                structured.queue_definition_generation([item['id'] for item in structured.subjects() if item.get('reference_slot') == slot])
+        refs = reference_slots(refs)
+        new = refs[slot] or {}
+        if old == new:
+            return
+        from .prompt_references import reference_roster
+        state = structured.state()
+        previous = structured.subjects()
+        if 'draft_reference_rows' not in state:
+            state['draft_reference_rows'] = copy.deepcopy(
+                state.get('reference_inventory', reference_roster(previous)))
+        related = {item['id'] for item in previous if item.get('reference_slot') == slot}
+        related.update((f'reference:{slot}', f'reference:{slot}:audio'))
+        for key in related:
+            state.get('suggested_definitions', {}).pop(key, None)
+        structured.cancel_definition_generation()
+        self.minimax_reference_images = refs
+        state['references_need_reassessment'] = True
+        state.pop('reference_definition_error', None)
+        pending = state.setdefault('pending_reference_definitions', [])
+        pending[:] = [key for key in pending if key not in related]
+        if new and any(old.get(key) != new.get(key) for key in ('kind', 'path', 'image', 'audio_path', 'audio_only', 'role', 'notes')):
+            structured.mark_definitions_changed([item['id'] for item in structured.subjects() if item.get('reference_slot') == slot])
         self.minimax_prompt_cache_key = ""
         self.mark_dirty()
         structured.schedule()
         if self.minimax_panel:
-            self.minimax_panel.refresh_references(update_images=image_changed)
+            self.minimax_panel.refresh_references(update_images=True)
             if not self.minimax_panel.busy:
                 self.minimax_panel.set_cache_state("References changed · reassess prompt usage")
 
@@ -13273,11 +13658,7 @@ class MainWindow(QMainWindow):
         for index, width in enumerate(starting):
             self.timeline.item(index).setSizeHint(QSize(width, heights[index]))
         self.timeline.doItemsLayout()
-        animation = QVariantAnimation(self)
-        animation.setDuration(1150)
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation = Motion(self, 1150, easing=QEasingCurve.Type.OutCubic)
 
         def update(value):
             for index, (left, right) in enumerate(zip(starting, target_widths)):
@@ -13287,12 +13668,12 @@ class MainWindow(QMainWindow):
             self.timeline.doItemsLayout()
             self.timeline.viewport().update()
 
-        animation.valueChanged.connect(update)
+        animation.value_changed.connect(update)
         animation.finished.connect(self.update_timeline_layout)
         self._ai_tile_animation = animation
         animation.start()
 
-    def _available_artwork_tools(self):
+    def _available_artwork_tools(self, selected=None):
         """Discover configured callable image backends, not subscription OAuth."""
         keys = {
             provider: str(
@@ -13306,7 +13687,7 @@ class MainWindow(QMainWindow):
         return available_artwork_tools(
             keys,
             preferred=str(self.settings.value("provider", "gemini")),
-            selected=str(self.settings.value("artwork/default_model", "auto") or "auto"),
+            selected=selected or str(self.settings.value("artwork/default_model", "auto") or "auto"),
         )
 
     def _approve_artwork_cost(self, tool, *, manual=False):
@@ -13743,9 +14124,28 @@ class MainWindow(QMainWindow):
         Project reference roles/names stay attached to their pixels. Never feed
         audio, model-authored paths or arbitrary video files as image inputs.
         """
+        target = next((i for i, s in enumerate(self.segments) if s.id == segment_id), None)
+        if target is None:
+            return []
+        item = self.segments[target]
+        group = item.render_group
+        # A batch can include a different group than the one currently displayed.
+        context = self.render_group_options.get(str(group), {}).get('context') if (
+            self.video_extensions and group != self._active_render_group) else None
+        if context:
+            definition = self.render_group_definition(group)
+            options = definition.get('references', {})
+            slots = reference_slots((context.get('minimaxH3') or {}).get('referenceImages'))
+            enabled = definition.get('engine') in {'minimax_references', 'generic'} and options.get('enabled')
+            slots = [ref if enabled and ref and i < options.get('untimed_slots', 0)
+                     and ref.get('role', 'identity') in options.get('kinds', []) else None
+                     for i, ref in enumerate(slots)]
+        else:
+            slots = self.active_reference_images()
         references = []
         seen_paths = set()
-        for slot, reference in enumerate(self.active_reference_images(), 1):
+        source = str(Path(item.media_path).resolve()) if item.kind == 'image' and item.media_path else None
+        for slot, reference in enumerate(slots, 1):
             if not reference or reference.get("kind", "image") != "image":
                 continue
             data = str(reference.get("image") or "")
@@ -13760,8 +14160,6 @@ class MainWindow(QMainWindow):
         # Two nearest timeline visual checkpoints establish composition and
         # stage-to-stage continuity. The target itself is sent separately
         # as sourceImage and must not be duplicated as a reference.
-        target = next((i for i, s in enumerate(self.segments)
-                       if s.id == segment_id), 0)
         candidates = sorted(
             ((abs(i - target), i, s) for i, s in enumerate(self.segments)
              if i != target and s.kind in {"image", "video"}),
@@ -13782,7 +14180,7 @@ class MainWindow(QMainWindow):
                         not in {".png", ".jpg", ".jpeg", ".webp"})):
                 continue
             resolved = str(Path(path).resolve())
-            if resolved in seen_paths:
+            if resolved == source or resolved in seen_paths:
                 continue
             seen_paths.add(resolved)
             references.append({
@@ -13807,17 +14205,15 @@ class MainWindow(QMainWindow):
         if key in jobs and jobs[key].state in {'Waiting','Rendering','Cancelling'}:return
         self._segment_render_jobs=jobs
         cancel=threading.Event()
-        signature=(item.media_path,item.artwork_prompt,item.prompt)
         request=copy.deepcopy(dict(record));request['id']=segment_id
-        request['referenceImages']=copy.deepcopy(self._artwork_reference_inputs(segment_id))
+        request.pop('sourceImage', None)
         if item.kind=='image':request['sourceImage']=materialize_source(item)
+        request['referenceImages']=copy.deepcopy(self._artwork_reference_inputs(segment_id))
         signature=(item.media_path,item.artwork_prompt,item.prompt)
         tool=copy.deepcopy(tool)
+        # Preserve the artwork variant explicitly selected on the client.
         if tool.provider=='local':
             self._local_artwork_cancel[segment_id]=cancel
-            if hasattr(self,'network_render') and self.network_render.target:
-                from dataclasses import replace
-                tool=replace(tool,config={**self.network_render.client_profile('image'),**{k:v for k,v in (tool.config or {}).items() if k in {'image_width','image_height','steps','preview_every','image_preview_vae'}}})
         self._artwork_jobs=getattr(self,'_artwork_jobs',0)+1
         item.artwork_status='generating'
         def current():return self.render_workspace_is_current(workspace)
@@ -13854,9 +14250,13 @@ class MainWindow(QMainWindow):
             if segment_id in getattr(self,'_artwork_cancelled_segments',set()) and current():return
             path=images.get(segment_id)
             if path and Path(path).is_file():
-                original_kind=segment.kind;segment.kind='image'
+                original_kind=segment.kind
+                original = (segment.original_image() or segment.crop_original_path or segment.media_path
+                            if original_kind == 'image' else '')
+                segment.kind='image'
                 if original_kind=='text':segment.role=segment.artwork_target_role if segment.artwork_target_role in {'start','end'} else 'start'
                 segment.media_path=segment.preview_path=path;clear_archived_source(segment)
+                segment.image_original_path = original
                 segment.artwork_status='complete'
                 self.statusBar().showMessage('Queued image ready: '+segment.name,5500)
             else:segment.artwork_status='failed'
@@ -13864,19 +14264,17 @@ class MainWindow(QMainWindow):
         def failed(message):
             ready({})
             if not current():return
-            if tool.provider=='local':self.image_generation_panel.receive_event({'kind':'error','message':str(message)})
             self.minimax_panel.show_message('Image generation failed for '+segment_id+' using '+tool.model+': '+str(message)[:950],'error')
         def cancelled():
             cleanup();release_changed_target()
         def started():
             if not current():return
             self.minimax_panel.ai_marquee.begin('✦ Rendering image…')
-            if tool.provider=='local':self.image_generation_panel.begin()
         job=self.start_render_job(render_artwork,([request],tool),ready,failed,
-            title=(self.current_project_name or 'Untitled project')+' · '+item.name,
+            title=(self.current_project_name or 'Untitled project')+' · '+item.name,render_group=item.render_group,
             source='local' if tool.provider=='local' else 'cloud',model=tool.model,kind='Image',
             details=f"{self.output_width.value()} × {self.output_height.value()}",cancel=cancel,
-            progress=(lambda event:self.local_image_progress(event,workspace)) if tool.provider=='local' else None,
+            progress=lambda event:self.local_image_progress(event,workspace),
             started=started,cancelled=cancelled,
             portable=dict(type="artwork",record=request,provider=tool.provider,model=tool.model,config=tool.config or {},source_path=item.media_path,prompt_signature=item.prompt))
         jobs[key]=job
@@ -14202,6 +14600,8 @@ class MainWindow(QMainWindow):
 
     def animate_timeline_durations(self, target_durations: list[float]) -> None:
         target_durations = fit_sequence(target_durations, self.maximum_sequence_duration)
+        if [segment.duration for segment in self.segments] == target_durations:
+            return
         self.autofit_tail_extension = 0
         if getattr(self, 'duration_animation', None):
             self.duration_animation.stop()
@@ -14224,13 +14624,19 @@ class MainWindow(QMainWindow):
         self.sync_selected_duration_control()
         self.update_segment_start_times()
         self.update_summary()
-        animation = QVariantAnimation(self)
-        animation.setDuration(950)
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation = Motion(self, 950, easing=QEasingCurve.Type.OutCubic)
+        workspace = (self.workspace_revision, self.current_project_id, self.project_type)
+        segment_ids = tuple(segment.id for segment in self.segments)
+
+        def timeline_is_current():
+            return (workspace == (self.workspace_revision, self.current_project_id, self.project_type)
+                    and self.timeline.count() == len(segment_ids)
+                    and segment_ids == tuple(segment.id for segment in self.segments))
 
         def resize_tiles(progress: float) -> None:
+            if not timeline_is_current():
+                animation.stop()
+                return
             for row, (start, target) in enumerate(zip(start_widths, target_widths)):
                 item = self.timeline.item(row)
                 item.setSizeHint(QSize(round(start + (target - start) * progress), max(100, self.timeline.height() - 2)))
@@ -14240,10 +14646,11 @@ class MainWindow(QMainWindow):
             self.timeline.doItemsLayout()
             self.timeline.viewport().update()
 
-        animation.valueChanged.connect(resize_tiles)
+        animation.value_changed.connect(resize_tiles)
         def finish_resize_animation() -> None:
-            self.update_timeline_layout()
-            self.sync_selected_duration_control()
+            if timeline_is_current():
+                self.update_timeline_layout()
+                self.sync_selected_duration_control()
 
         animation.finished.connect(finish_resize_animation)
         self.duration_animation = animation
@@ -14391,7 +14798,7 @@ class MainWindow(QMainWindow):
         self.store_render_group()
         frames = []
         for segment in self.segments:
-            value = segment.to_dict()
+            value = segment.to_project_dict()
             if include_media:
                 value["previewData"] = data_url(segment.preview_path) if segment.kind != "text" and segment.preview_path and Path(segment.preview_path).exists() else None
                 from .missing_media import segment_source
@@ -14415,7 +14822,7 @@ class MainWindow(QMainWindow):
             "projectNarrative": self.narrative_panel.settings(),
             "renderDestination": self.network_render.destination_name,
             "groupedSequence": self.grouped_sequence.record() if hasattr(self,'grouped_sequence') else {},
-            "conditioningAudio": {'enabled': self.audio_panel.enabled.isChecked(), 'clips': audio_clips},
+            "conditioningAudio": {'modes': self.audio_panel.track_modes.copy(), 'enabled': self.audio_panel.enabled.isChecked(), 'clips': audio_clips},
             "projectType": self.project_type,
             "workspaceDefinition": copy.deepcopy(self.workspace_definition),
             "shotSequence": dict(self.shot_sequence_settings),
@@ -14448,11 +14855,13 @@ class MainWindow(QMainWindow):
             "frames": frames,
         }
 
-    def load_project_payload(self, payload: dict) -> None:
+    def load_project_payload(self, payload: dict, loaded=None, audio_clips=None) -> None:
+        previous_type = self.project_type
         self.save_mode_dock_sizes()
         self.finish_prompt_reviews()
         self.prompt_surface.clear_refinement_feedback()
         from .prompt_migration import migrate_project
+        payload = resolve_project_workflows(payload, self.workspace_definitions)
         payload = migrate_project(payload, self.workspace_definitions)
         self.prompt_template_states = copy.deepcopy(payload.get("promptTemplateStates", {}))
         for state in self.prompt_template_states.values():state['_reference_inventory_restored'] = True
@@ -14480,8 +14889,10 @@ class MainWindow(QMainWindow):
             self.reload_workspace_definitions()
         self._loading = True
         self.download_directory = str(payload.get("library", {}).get("downloadDirectory", payload.get("downloadDirectory", "")))
-        cache_key = uuid4().hex[:10]
-        loaded = project_segments(payload, cache_key)
+        if loaded is None or audio_clips is None:
+            cache_key = uuid4().hex[:10]
+            loaded = project_segments(payload, cache_key)
+            audio_clips = project_audio_clips(payload.get("conditioningAudio", {}), cache_key)
         prompt_only = self.workspace_definitions.get(payload.get("projectType"), {}).get("prompt_mode") == "prompt_only"
         sequence = self.workspace_definitions.get(payload.get("projectType"), {}).get("engine") == "shot_sequence"
         if not loaded and not prompt_only and not sequence and not payload.get('conditioningAudio', {}).get('clips') and not payload.get('library',{}).get('id'):
@@ -14497,8 +14908,7 @@ class MainWindow(QMainWindow):
                     shot.media_duration_frames = clip.get('media_duration_frames') or shot.media_duration_frames
         self.segments = loaded
         audio = payload.get('conditioningAudio', {})
-        audio_clips = project_audio_clips(audio, cache_key)
-        self.audio_panel.set_project(audio_clips, audio.get('enabled', True))
+        self.audio_panel.set_project(audio_clips, audio.get('enabled', True), audio.get('modes'))
         self.global_prompt.setPlainText(payload.get("globalPrompt", ""))
         self.intent.setPlainText(payload.get("directorIntent", ""))
         render_prompt_notes(self.intent)
@@ -14540,7 +14950,8 @@ class MainWindow(QMainWindow):
         self.refresh_timeline()
         if auto_fit:
             self.apply_timeline_fit()
-        QTimer.singleShot(0, self.restore_mode_dock_sizes)
+        if self.project_type != previous_type:
+            QTimer.singleShot(0, self.restore_mode_dock_sizes)
         self.project_dirty = False
 
     def export_directory(self, project_directory: str | None = None) -> Path:
@@ -14578,15 +14989,11 @@ class MainWindow(QMainWindow):
         self.download_tray.list.setCurrentRow(0)
         if getattr(self, "_download_feedback_animation", None):
             self._download_feedback_animation.stop()
-        animation = QVariantAnimation(self)
-        animation.setDuration(900)
-        animation.setLoopCount(3)
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
+        animation = Motion(self, 900, loops=3)
         def pulse(value):
             alpha = round(70 + 130 * math.sin(value * math.pi))
             self.downloads_button.setStyleSheet(f"QPushButton {{background:transparent; border:0; color:rgba(119,211,167,{alpha}); padding:5px 9px;}}")
-        animation.valueChanged.connect(pulse)
+        animation.value_changed.connect(pulse)
         animation.finished.connect(lambda: self.downloads_button.setStyleSheet(""))
         self._download_feedback_animation = animation
         animation.start()
@@ -14626,71 +15033,146 @@ class MainWindow(QMainWindow):
                 self.project_dirty = False
             self.record_export(path)
 
-        self.start_disk_job(save_project_archive, (path, payload, copy.deepcopy(self.segments)), saved,
+        def export_with_history(filename, snapshot, segments):
+            from .revision_video import find_outputs
+            from .revision_store import identity, read
+            metadata = read(storage_paths.metadata(project_library_path(), project_id),{})
+            snapshot.update(projectGuid=metadata.get('projectGuid') or identity(project_id or uuid4().hex),
+                            revisionGuid=metadata.get('revisionGuid') or uuid4().hex,
+                            outputVideos=find_outputs(snapshot,project_library_path(),None))
+            save_project_archive(filename,snapshot,segments)
+        self.start_disk_job(export_with_history, (path, payload, copy.deepcopy(self.segments)), saved,
                             lambda message: self.export_failed(path, message), serialized=True)
+
+    def advance_project_open(self):
+        self._open_serial += 1
+        self.clear_opening_prompt()
+        self.clear_project_crossfade()
+        bar = self.statusBar()
+        if bar.currentMessage().startswith("Opening project in background: "):
+            bar.clearMessage()
+
+    def clear_opening_prompt(self):
+        if self._opening_project_pane is not None:
+            pane = self._opening_project_pane
+            self._opening_project_pane = None
+            self.statusBar().removeWidget(pane)
+            pane.hide()
+            pane.deleteLater()
+
+    def clear_project_crossfade(self):
+        fades, self._project_fades = self._project_fades, []
+        for fade in fades:
+            fade.dismiss()
+
+    def reveal_project(self, apply, *args):
+        from .project_transition import ProjectCrossfade
+        self.clear_project_crossfade()
+        surfaces = [self.timeline_dock.widget(), *(dock.widget() for dock in self.prompt_surface.docks.values())]
+        fades = ProjectCrossfade.capture(surfaces)
+        self._project_fades = fades
+        for fade in fades:
+            fade.motion.finished.connect(lambda fade=fade: self.forget_project_fade(fade))
+        try:
+            apply(*args)
+        finally:
+            if fades is self._project_fades:
+                QTimer.singleShot(0, self, lambda: self.start_project_crossfade(fades))
+
+    def forget_project_fade(self, fade):
+        if fade in self._project_fades:
+            self._project_fades.remove(fade)
+
+    def start_project_crossfade(self, fades):
+        if fades is self._project_fades:
+            for fade in fades:
+                fade.reveal()
 
     def open_with_timeline(self, path, directory, ready, failed):
         from .project_archive import opening_rows, opening_timeline
         request = self._open_serial
+
+        def error(message):
+            if request == self._open_serial:
+                self.clear_opening_prompt()
+                self.statusBar().clearMessage()
+                failed(message)
+
         def show(rows):
             if request != self._open_serial:
                 return
-            pane = QWidget(self)
-            layout = QVBoxLayout(pane)
-            names = QComboBox()
-            names.addItems([name for name, prompt in rows])
-            editor = QPlainTextEdit()
             edits = {}
-            def select(index):
-                if index >= 0:
-                    editor.blockSignals(True)
-                    editor.setPlainText(edits.get(index, rows[index][1]))
-                    editor.blockSignals(False)
-            select(names.currentIndex())
-            names.currentIndexChanged.connect(select)
-            def edited():
-                idx = names.currentIndex()
-                if idx >= 0:
-                    edits[idx] = editor.toPlainText()
-            editor.textChanged.connect(edited)
-            layout.addWidget(names)
-            layout.addWidget(editor)
-            timeline = self.timeline_dock.widget()
-            timeline.layout().insertWidget(0, pane)
-            pane.setVisible(bool(rows))
-            def finish(payload):
-                pane.deleteLater()
+            if rows:
+                # Keep the optional early editor available without resizing the timeline.
+                bar = self.statusBar()
+                button = QToolButton(bar)
+                button.setFixedHeight(max(1, bar.height() - 5))
+                button.setText("Edit loading prompts…")
+                menu = QMenu(button)
+                panel = QWidget(menu)
+                layout = QVBoxLayout(panel)
+                names = QComboBox(panel)
+                names.addItems([name for name, _ in rows])
+                editor = QPlainTextEdit(panel)
+                editor.setMinimumWidth(320)
+                editor.setAccessibleName("Prompt for the loading project")
+
+                def select(index):
+                    if index >= 0:
+                        editor.blockSignals(True)
+                        editor.setPlainText(edits.get(index, rows[index][1]))
+                        editor.blockSignals(False)
+
+                select(names.currentIndex())
+                names.currentIndexChanged.connect(select)
+                editor.textChanged.connect(lambda: edits.update({names.currentIndex(): editor.toPlainText()}))
+                layout.addWidget(names)
+                layout.addWidget(editor)
+                action = QWidgetAction(menu)
+                action.setDefaultWidget(panel)
+                menu.addAction(action)
+                button.setMenu(menu)
+                button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+                bar.addPermanentWidget(button)
+                self._opening_project_pane = button
+
+            def finish(result):
                 if request != self._open_serial:
                     return
+                self.clear_opening_prompt()
+                payload, loaded, audio_clips = result
                 target = opening_rows(payload)
                 for index, prompt in edits.items():
-                    target[index]['prompt'] = prompt
-                ready(payload)
+                    if 0 <= index < len(target):
+                        target[index]['prompt'] = prompt
+                        if target is payload.get('frames') and index < len(loaded):
+                            loaded[index].prompt = prompt
+                self.reveal_project(ready, payload, loaded, audio_clips)
                 if edits:
                     self.mark_dirty()
-            def error(message):
-                pane.deleteLater()
-                if request == self._open_serial:
-                    failed(message)
-            self.start_disk_job(read_project, (path, directory), finish, error)
-        self.start_disk_job(opening_timeline, (path,), show, lambda msg: failed(msg) if request == self._open_serial else None)
+
+            self.start_disk_job(prepare_project_open, (path, directory), finish, error,
+                                activity=("Projects", "Prepare project media"))
+
+        self.start_disk_job(opening_timeline, (path,), show, error,
+                            activity=("Projects", "Read timeline"))
 
     def open_project(self, checked: bool = False, path: str | None = None, *, display_name: str | None = None, on_loaded=None) -> None:
         path = path or choose_document_open(self, "Open Project", self.settings.value("last_document_dir", str(Path.home())), "Prompt Director Project (*.LTXD *.ltxd)")
         if not path:
             return
         self.settings.setValue("last_document_dir", str(Path(path).parent))
-        self.stage_current_workspace()
-        self.cache_current_workspace()
-        self._open_serial += 1
+        self.advance_project_open()
         request = self._open_serial
         self.statusBar().showMessage(f"Opening project in background: {Path(path).name}…")
 
-        def opened(payload):
+        def opened(payload, loaded, audio_clips):
             if request != self._open_serial:
                 return
             try:
-                self.load_project_payload(payload)
+                self.stage_current_workspace()
+                self.cache_current_workspace()
+                self.load_project_payload(payload, loaded, audio_clips)
                 self.current_project_id = None
                 self._draft_media_id = draft_id
                 self.current_project_name = display_name or Path(path).stem

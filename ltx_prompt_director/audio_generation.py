@@ -21,92 +21,215 @@ def venv_python(root):
     return str(Path(root) / ('.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python'))
 
 
-def defaults():
-    root = data_root() / 'audio'
-    values = {kind: dict(source=str(root / kind), python=venv_python(root / kind), device='cuda',
-                       model=str(root / kind / 'checkpoints') if kind == 'dialog' else 'small-sfx' if kind == 'foley' else '',
-                       encoder='', vae='') for kind in NAMES}
-    values['music'].update(model=str(root / 'music/models/diffusion_models/minimax_music3_dit_int8_convrot.safetensors'),
-                           encoder=str(root / 'music/models/text_encoders/minimax_music3_text_encoder_pruned_int8_convrot.safetensors'),
-                           vae=str(root / 'music/models/vae/minimax_music3_dav.safetensors'))
+MUSIC_FILES = {
+    'model': 'diffusion_models/minimax_music3_dit_int8_convrot.safetensors',
+    'encoder': 'text_encoders/minimax_music3_text_encoder_pruned_int8_convrot.safetensors',
+    'vae': 'vae/minimax_music3_dav.safetensors',
+}
+
+
+def audio_overrides(config):
+    values = dict(config) if isinstance(config, dict) else {}
+    for key, value in list(values.items()):
+        if isinstance(value, str):
+            values[key] = value.strip()
+    source = values.get('source')
+    python = values.get('python')
+    # Older settings allowed the interpreter to be pasted into both fields.
+    if source and source == python and Path(source).name.lower().startswith('python'):
+        values.update(source='', python='')
     return values
 
 
+def resolve_audio_config(kind, config=None):
+    values = audio_overrides(config)
+    root = data_root() / 'audio' / kind
+    root = Path(values.get('source') or root).expanduser().absolute()
+    fallback = dict(python=venv_python(root), device='cuda', model='', encoder='', vae='')
+    if kind == 'dialog':
+        fallback['model'] = str(root / 'checkpoints')
+    elif kind == 'foley':
+        fallback['model'] = 'small-sfx'
+    elif kind == 'music':
+        fallback.update({key: str(root / 'models' / name) for key, name in MUSIC_FILES.items()})
+    values.update({key: values.get(key) or value for key, value in fallback.items()})
+    values['source'] = str(root)
+    return values
+
+
+def defaults():
+    return {kind: resolve_audio_config(kind) for kind in NAMES}
+
+
 def load_audio_settings(settings):
+    return decode_audio_settings(settings.value(KEY, '{}'))
+
+
+def read_audio_overrides(raw):
     try:
-        saved = json.loads(str(settings.value(KEY, '{}')))
+        saved = json.loads(str(raw))
     except (ValueError, TypeError):
         saved = {}
-    return {kind: {**value, **(saved.get(kind, {}) if isinstance(saved, dict) else {})}
-            for kind, value in defaults().items()}
+    return {kind: audio_overrides(saved.get(kind) if isinstance(saved, dict) else None) for kind in NAMES}
+
+
+def decode_audio_settings(raw):
+    return {kind: resolve_audio_config(kind, overrides) for kind, overrides in read_audio_overrides(raw).items()}
 
 
 def validate_audio(config, kind):
-    for key in ('python', 'source'):
-        if not config.get(key) or not Path(config[key]).expanduser().exists():
-            raise ValueError('Set up ' + NAMES[kind] + ' in Settings → Audio models first.')
+    if not config.get('source') or not Path(config['source']).expanduser().is_dir():
+        raise ValueError(f'Choose the engine source folder for {NAMES[kind]} in Settings → Audio models.')
+    if not config.get('python') or not Path(config['python']).expanduser().is_file():
+        raise ValueError(f'Prepare the engine for {NAMES[kind]} in Settings → Audio models first.')
     fields = ('model', 'encoder', 'vae') if kind == 'music' else ('model',) if kind == 'dialog' else ()
     for key in fields:
         if not config.get(key) or not Path(config[key]).expanduser().exists():
             raise ValueError('Choose the ' + key + ' for ' + NAMES[kind] + ' in Audio models.')
 
 
+def _audio_setup_environment():
+    env = dict(os.environ)
+    for name in ('PYTHONHOME', 'PYTHONPATH', '_PYTHON_SYSCONFIGDATA_NAME',
+                 '_PYTHON_SYSCONFIGDATA_PATH', 'VIRTUAL_ENV', 'UV_PROJECT_ENVIRONMENT',
+                 'UV_NO_MANAGED_PYTHON'):
+        env.pop(name, None)
+    return env
+
+
+def _python_ready(python, env, version=None):
+    if not python or not Path(python).is_file():
+        return False
+    check = 'import sys, sysconfig; sysconfig.get_config_vars()'
+    if version is not None:
+        check += f'; sys.exit(sys.version_info[:2] != {version!r})'
+    try:
+        return subprocess.run([str(python), '-I', '-c', check], env=env,
+                              capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _managed_audio_python(uv, bootstrap, env, run, status):
+    env['UV_PYTHON_INSTALL_DIR'] = str(bootstrap / 'python')
+    find = [uv, 'python', 'find', '--managed-python', '3.11']
+
+    def find_python():
+        result = subprocess.run(find, env=env, capture_output=True, text=True, timeout=15)
+        return result.stdout.strip() if result.returncode == 0 else ''
+
+    python = find_python()
+    if _python_ready(python, env, (3, 11)):
+        return python
+    status('Installing or repairing the profile’s private Python 3.11…')
+    run('Install audio Python 3.11', [uv, 'python', 'install', '3.11', '--no-bin', '--reinstall'])
+    python = find_python()
+    if not _python_ready(python, env, (3, 11)):
+        raise RuntimeError(f'Audio Python 3.11 could not load its standard library in {bootstrap / "python"}.')
+    return python
+
+
 def setup_audio(kind, config, download=False):
     """Explicit setup buttons only. Each incompatible engine has its own venv."""
     callback = LOCAL_PROGRESS.get(); cancel = LOCAL_CANCEL.get()
-    def run(args, **kwargs):
+    env = _audio_setup_environment()
+
+    def run(action, args):
         if cancel is not None and cancel.is_set():
             raise InterruptedError('Audio setup cancelled.')
-        result = subprocess.run(args, capture_output=True, text=True, **kwargs)
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, env=env)
+        except OSError as exc:
+            raise RuntimeError(f'{action} failed. {exc.strerror}: {exc.filename or args[0]}') from exc
         if result.returncode:
-            raise RuntimeError((result.stderr or result.stdout)[-2000:])
+            detail = (result.stderr or result.stdout).strip()[-2000:]
+            raise RuntimeError(f'{action} failed (exit {result.returncode}).\n{detail}')
+
     def status(message):
         if callback:
             callback({'kind': 'progress', 'message': message})
-    config = copy.deepcopy(config); root = Path(config['source']).expanduser().absolute()
+    config = resolve_audio_config(kind, config)
+    root = Path(config['source'])
+    if root.exists() and not root.is_dir():
+        raise ValueError(f'Engine source folder must be a directory. Choose a folder or clear the field to use the profile default.\n{root}')
     root.parent.mkdir(parents=True, exist_ok=True)
     if not download:
         if not root.exists():
-            status('Downloading the audio engine source…'); run(['git', 'clone', '--depth', '1', REPOSITORIES[kind], str(root)])
+            status('Downloading the audio engine source…')
+            run('Download audio engine source', ['git', 'clone', '--depth', '1', REPOSITORIES[kind], str(root)])
         elif not (root / 'pyproject.toml').exists() and not (root / 'requirements.txt').exists():
             raise ValueError('Choose a valid engine source folder, or a new folder for setup.')
         bootstrap = data_root() / 'audio' / 'setup-tools'
         python = bootstrap / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
         if not python.is_file():
-            run([sys.executable, '-m', 'venv', str(bootstrap)])
-            run([str(python), '-m', 'pip', 'install', 'uv'])
-        uv = str(python.parent / ('uv.exe' if os.name == 'nt' else 'uv'))
-        status('Installing a private Python 3.11 audio runtime…')
+            run('Create audio setup environment', [sys.executable, '-m', 'venv', str(bootstrap)])
+        uv = python.parent / ('uv.exe' if os.name == 'nt' else 'uv')
+        if not uv.is_file():
+            run('Install audio setup tools', [str(python), '-m', 'pip', 'install', 'uv'])
+        uv = str(uv)
+        audio_python = _managed_audio_python(uv, bootstrap, env, run, status)
+        private_python = venv_python(root)
+        status('Installing audio engine dependencies…')
         if kind == 'music':
-            run([uv, 'venv', '--python', '3.11', str(root / '.venv')])
-            run([uv, 'pip', 'install', '--python', venv_python(root), '-r', str(root / 'requirements.txt'), 'soundfile', 'filelock'])
+            if not _python_ready(private_python, env, (3, 11)):
+                run('Create the music environment', [uv, 'venv', '--allow-existing', '--python',
+                                                     audio_python, str(root / '.venv')])
+            run('Install music dependencies', [uv, 'pip', 'install', '--python', private_python,
+                '-r', str(root / 'requirements.txt'), 'soundfile', 'filelock', 'huggingface_hub'])
         else:
-            run([uv, 'sync', '--directory', str(root), '--python', '3.11'])
-            run([uv, 'pip', 'install', '--python', venv_python(root), 'filelock', 'soundfile'])
+            run('Prepare the audio engine', [uv, 'sync', '--directory', str(root), '--python', audio_python])
+            run('Install audio dependencies', [uv, 'pip', 'install', '--python', private_python, 'filelock', 'soundfile'])
+        if not _python_ready(private_python, env, (3, 11)):
+            raise RuntimeError(f'The private audio interpreter could not load its standard library.\n{private_python}')
         config.update(source=str(root), python=venv_python(root))
         status('Audio engine ready. Download its model files next.')
         return config
-    if not Path(config['python']).is_file():
-        raise ValueError('Prepare the audio engine before downloading its models.')
+    python = str(Path(config['python']).expanduser().absolute())
+    if not _python_ready(python, env):
+        raise ValueError(f'Use Prepare engine for {NAMES[kind]} before downloading its models.\nExpected Python at {python}')
     status('Downloading audio model files…')
     if kind == 'music':
-        names = dict(model='diffusion_models/minimax_music3_dit_int8_convrot.safetensors',
-                     encoder='text_encoders/minimax_music3_text_encoder_pruned_int8_convrot.safetensors',
-                     vae='vae/minimax_music3_dav.safetensors')
-        code = ('from huggingface_hub import hf_hub_download; '
-                + '; '.join('hf_hub_download(repo_id="Comfy-Org/MiniMax-Music-3", filename=' + repr(name)
-                            + ', local_dir=' + repr(str(root / 'models')) + ')' for name in names.values()))
-        run([config['python'], '-c', code])
-        config.update({key: str(root / 'models' / name) for key, name in names.items()})
+        targets = {}
+        for key, name in MUSIC_FILES.items():
+            path = Path(config[key]).expanduser().absolute()
+            if path.is_dir():
+                raise ValueError(f'Choose a file for the music {key}, or clear the field to use the profile default.')
+            targets[name] = str(path)
+            config[key] = str(path)
+        code = """
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from huggingface_hub import hf_hub_download
+
+root = Path(sys.argv[1])
+for name, path in json.loads(sys.argv[2]).items():
+    target = Path(path)
+    if target.is_file() and target.stat().st_size:
+        continue
+    if target == root / name:
+        hf_hub_download(repo_id='Comfy-Org/MiniMax-Music-3', filename=name, local_dir=root)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix='.director-download-', dir=target.parent) as staging:
+            downloaded = hf_hub_download(repo_id='Comfy-Org/MiniMax-Music-3', filename=name, local_dir=staging)
+            Path(downloaded).replace(target)
+"""
+        try:
+            run('Download music model files', [python, '-c', code, str(root / 'models'), json.dumps(targets)])
+        except RuntimeError as exc:
+            if "No module named 'huggingface_hub'" in str(exc):
+                raise ValueError('Run Prepare engine to install the music download tools, then retry Download models.') from exc
+            raise
     else:
         repo = 'IndexTeam/IndexTTS-2.5' if kind == 'dialog' else 'stabilityai/stable-audio-3-small-sfx'
         target = Path(config['model']) if kind == 'dialog' else None
         code = ('from huggingface_hub import snapshot_download; snapshot_download(repo_id=' + repr(repo)
                 + (', local_dir=' + repr(str(target)) if target else '') + ')')
-        env = dict(os.environ)
         if kind == 'foley':
             env['HF_HOME'] = str(root / '.cache/huggingface')
-        run([config['python'], '-c', code], env=env)
+        run('Download audio models', [python, '-c', code])
     return config
 
 

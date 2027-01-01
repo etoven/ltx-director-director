@@ -4,7 +4,32 @@ from PySide6.QtWidgets import QComboBox
 from .ai import GEMINI_MODELS
 
 
-class ModelPicker(QComboBox):
+class ProviderCombo(QComboBox):
+    def showPopup(self):
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        groups = {}
+        for i in range(self.count()):
+            label, sep, model = self.itemText(i).partition(' · ')
+            parent = menu
+            if sep:
+                if label not in groups:
+                    groups[label] = menu.addMenu(label)
+                parent = groups[label]
+            action = parent.addAction(model if sep else label)
+            action.setCheckable(True)
+            action.setChecked(i == self.currentIndex())
+            action.setData(i)
+        selected = menu.exec(self.mapToGlobal(self.rect().bottomLeft()))
+        if selected and selected.data() is not None:
+            self.setCurrentIndex(selected.data())
+        menu.deleteLater()
+
+    def contextMenuEvent(self, event):
+        self.showPopup()
+
+
+class ModelPicker(ProviderCombo):
     def __init__(self, owner):
         super().__init__(owner); self.owner = owner
         self.setObjectName('writingModelPicker'); self.setAccessibleName('Writing model')
@@ -34,7 +59,7 @@ class ModelPicker(QComboBox):
             plan_models.insert(0, [saved, saved])
         for slug, label in plan_models:
             self.addItem('ChatGPT · ' + label, ('chatgpt', slug))
-        self.addItem('Local writing model', ('local', ''))
+        self.addItem('Local · Writing model', ('local', ''))
         index = self.findData((current_provider, current if current_provider != 'local' else ''))
         self.setCurrentIndex(max(0, index)); self.blockSignals(False)
 

@@ -7,7 +7,34 @@ from .audio_tracks import AudioClip,speaker_gains
 MIX_FIELDS=('lane','muted','solo','gain_db','routing','pan','depth','height','spread','dimmed')
 
 
-def mix_values(clip):return {key:getattr(clip,key) for key in MIX_FIELDS}
+def mix_values(clip):
+    values = {key: getattr(clip, key) for key in MIX_FIELDS}
+    if hasattr(clip, '_source_origin_frame'):
+        values['offset_frames'] = clip.start_frame - clip._source_origin_frame
+        values['in_delta'] = clip.trim_start - clip._source_in
+        values['out_delta'] = clip.trim_start + clip.duration_frames - clip._source_out
+    return values
+
+
+def source_window(start, first, end, total, mix):
+    """Map audio edits relative to the original picture window."""
+    origin = max(0, start + int(mix.get('offset_frames', 0)))
+    left = min(total - 1, max(0, first + int(mix.get('in_delta', 0))))
+    right = max(left + 1, min(total, end + int(mix.get('out_delta', 0))))
+    return origin, left, right - left
+
+
+def shifted_strips(clips, joins, mixes):
+    """Offsets follow the shot when its neighbors or transitions change."""
+    start = 0
+    for index, (clip, mix) in enumerate(zip(clips, mixes)):
+        if index:
+            start -= joins[index - 1]
+        if any(mix.get(key) for key in ('offset_frames', 'in_delta', 'out_delta')):
+            first = clip['trim_start']
+            yield index, source_window(start, first, first + clip['frames'], clip['source_frames'], mix)
+        start += clip['frames']
+
 
 
 def sync_source_strips(panel,timeline):
@@ -24,6 +51,11 @@ def sync_source_strips(panel,timeline):
         for key in MIX_FIELDS:
             if key in cfg:setattr(clip,key,cfg[key])
         clip.lane=max(0,int(cfg.get('lane',3+index%2)))
+        clip._source_origin_frame = clip.start_frame
+        clip._source_in = clip.trim_start
+        clip._source_out = clip.trim_start + clip.duration_frames
+        clip.start_frame, clip.trim_start, clip.duration_frames = source_window(
+            clip.start_frame, clip._source_in, clip._source_out, total, cfg)
         clip._source_segment=copy.copy(shot);clip._source_shot_id=shot.id;clip._source_original=mix_values(clip)
         clip._overlap_frames=round(span['overlap']*24)
         clip._out_overlap_frames=round(timeline.clips[index+1]['overlap']*24) if index+1<len(timeline.clips) else 0

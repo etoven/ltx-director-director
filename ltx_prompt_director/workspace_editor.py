@@ -1,5 +1,6 @@
 """Settings page for portable workspace definitions."""
 from __future__ import annotations
+from .director_controls import ActionButton, DirectorComboBox
 from .file_dialogs import choose_document_open
 
 import copy
@@ -50,7 +51,7 @@ class WorkspaceEditor(QWidget):
         body.addWidget(self.list)
         form = QFormLayout()
         self.identifier, self.name = QLineEdit(), QLineEdit()
-        self.engine = QComboBox()
+        self.engine = DirectorComboBox()
         self.engine.addItem("LTX", "ltx")
         self.engine.addItem("MiniMax Frames", "minimax_frames")
         self.engine.addItem("MiniMax References", "minimax_references")
@@ -58,7 +59,7 @@ class WorkspaceEditor(QWidget):
         self.engine.addItem("Generic Prompt Refine", "minimax_prompt")
         self.engine.addItem("Shot Sequence", "shot_sequence")
         self.engine.addItem("FLUX.2 Klein I2I", "flux_klein_i2i")
-        self.mode = QComboBox()
+        self.mode = DirectorComboBox()
         self.mode.addItem("One unified prompt", "unified")
         self.mode.addItem("Per-segment prompts", "segmented")
         self.mode.addItem("Prompt refinement · annotations only", "prompt_only")
@@ -107,6 +108,21 @@ class WorkspaceEditor(QWidget):
             field.addLayout(formatting_bar(editor))
             field.addWidget(editor, 1)
             configuration.addTab(page, title)
+        self.config_tabs = configuration
+        page = QWidget()
+        fields = QVBoxLayout(page)
+        note = QLabel("Only Reassess uses these instructions. It uses the application API timeout.")
+        note.setWordWrap(True)
+        fields.addWidget(note)
+        self.definition_rules = MasterPromptEdit()
+        self.reassessment_rules = MasterPromptEdit()
+        for label, editor in (("Describe changed reference media", self.definition_rules),
+                              ("Reassess prompt text", self.reassessment_rules)):
+            editor.setAccessibleName(label)
+            fields.addWidget(QLabel(label))
+            fields.addWidget(editor, 1)
+        self.reference_tab = configuration.addTab(page, "References")
+        self.mode.currentIndexChanged.connect(self.update_reference_tab)
         self.sections = WorkspaceSectionStack()
         self.sections.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.list.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
@@ -119,7 +135,7 @@ class WorkspaceEditor(QWidget):
         buttons = QHBoxLayout()
         for title, action in (("New", self.new), ("Rename…", self.rename), ("Delete", self.delete),
                               ("Import…", self.import_definition), ("Export", self.export), ("Restore stock", self.restore)):
-            button = QPushButton(title)
+            button = ActionButton(title)
             button.clicked.connect(action)
             buttons.addWidget(button)
         outer.insertLayout(1,buttons)
@@ -128,6 +144,9 @@ class WorkspaceEditor(QWidget):
         outer.addWidget(self.status)
         self.reload()
         self.engine.currentIndexChanged.connect(self.engine_changed)
+
+    def update_reference_tab(self):
+        self.config_tabs.setTabVisible(self.reference_tab, self.mode.currentData() == 'unified')
 
     def engine_changed(self):
         from .output_templates import default_layout
@@ -243,6 +262,11 @@ class WorkspaceEditor(QWidget):
         self.generate.load_markdown(value["generation_prompts"]["generate"])
         self.refine.load_markdown(value["generation_prompts"].get("refine", ""))
 
+        from .prompt_references import DEFAULT_DEFINITIONS, DEFAULT_REASSESSMENT
+        prompts = value["generation_prompts"]
+        self.definition_rules.load_markdown(prompts.get("reference_definitions") or DEFAULT_DEFINITIONS)
+        self.reassessment_rules.load_markdown(prompts.get("reference_reassessment") or DEFAULT_REASSESSMENT)
+        self.update_reference_tab()
         self.baseline = self.form_data()
 
     def value(self):
@@ -250,6 +274,11 @@ class WorkspaceEditor(QWidget):
 
     def form_data(self):
         existing = self.drafts.get(self.current_id, self.values.get(self.current_id, {}))
+        prompts = dict(existing.get("generation_prompts", {}))
+        prompts.update(generate=self.generate.markdown(), refine=self.refine.markdown())
+        if self.mode.currentData() == 'unified':
+            prompts.update(reference_definitions=self.definition_rules.markdown(),
+                           reference_reassessment=self.reassessment_rules.markdown())
         return dict(**{key: value for key, value in existing.items() if key not in {"schema_version", "id", "name", "engine", "prompt_mode", "global_prompt", "audio_generation", "references", "generation_prompts", "max_sequence_duration", "max_shots", "output_template"}}, schema_version=1, id=self.identifier.text().strip(), name=self.name.text().strip(),
             output_template=self.output_template.editor.toPlainText(),
             engine=self.engine.currentData(), prompt_mode=self.mode.currentData(), global_prompt=self.global_prompt.isChecked(),
@@ -257,7 +286,7 @@ class WorkspaceEditor(QWidget):
             max_shots=self.max_shots.value(),
             audio_generation=self.audio.isChecked(), references=dict(enabled=self.references.isChecked(),
             kinds=[kind.strip() for kind in self.kinds.text().split(",") if kind.strip()], untimed_slots=self.slots.value()),
-            generation_prompts=dict(generate=self.generate.markdown(), refine=self.refine.markdown()))
+            generation_prompts=prompts)
 
     def new(self):
         self.stage()

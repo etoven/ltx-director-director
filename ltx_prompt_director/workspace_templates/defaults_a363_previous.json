@@ -1,0 +1,23 @@
+{
+  "ltx": [
+    "d2aaf7d92190079f0a85618aa6cc5f46b19099f319e34e1e9798c4684711bf13",
+    "547b67cd66cc148eed3d6740ebbf16bc698cf8587be30372a13f6ce401eb5e2a"
+  ],
+  "minimax_official_skill_base": [
+    "bf4f35c25f63b2759deeec6b1a37ce544742f7f24ad863d8578781f55df36b34",
+    "58751a56b25e57bf5789b96c8380b47e18fafca2f2629e2fa0968d8fe19db27f"
+  ],
+  "minimax_official_skill_reference": [
+    "751f589dd2e42c80939c7260aa847df3efe492c3c6e24c6d016570bfef4e44b0",
+    "26cc2af2865cddf11e17467312cec191419d339b3706c3ce3cc386f6e7c7ea60",
+    "8db560837df3ecfd681d092743a88967d526e4938263c4988ad83a193697df02",
+    "fcf127b2ca60465206ff61ef2ce4dd9a4bb57f3060e12382a014617c0529e90c"
+  ],
+  "shot_sequence": [
+    "d726112f1dc89fff6226eb1d5dc4a0f4c9550ea7c11ac2ad00ff4930dccd9bd1",
+    "3b2a00ed2b953cdd74bd4eb9eddfa1121e37b26498f0a3c40b7560b0916a1ba2"
+  ],
+  "minimax_base_guide": [
+    "53274d0fdf7a1e4ac63877c6ee7140ea51c868a18b71e7fd8a44857072e0ba98"
+  ]
+}

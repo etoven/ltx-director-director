@@ -21,6 +21,8 @@ def display_stage(job):
         return 'error', 'Failed'
     if job.state in ('Cancelled', 'Cancelling'):
         return 'stop', 'Stopping' if job.state == 'Cancelling' else 'Cancelled'
+    if job.render_stage == ('sample', 'Sampling image') and job.sampling_steps:
+        return 'sample', f'Sampling · {job.sampling_step}/{job.sampling_steps}'
     return job.render_stage
 
 
@@ -40,6 +42,16 @@ def progress_stage(message, vae_stage=None):
         return 'transfer', next(value for key, value in label.items() if text.startswith(key))
     if text.startswith(('starting native', 'freeing cached', 'refining the')):
         return 'prepare', 'Refining prompt' if text.startswith('refining') else 'Preparing engine'
+    if text.startswith('reusing h3-image'):
+        return 'condition', 'Reusing pipeline' if 'pipeline' in text else 'Reusing inputs'
+    if text.startswith('opening minimax h3-image'):
+        return 'load', 'Opening H3-Image'
+    if text.startswith('encoding edit instruction'):
+        return 'condition', 'Encoding inputs'
+    if text.startswith(('editing with minimax h3-image', 'sampling h3-image')):
+        return 'sample', 'Sampling image'
+    if text.startswith('decoding h3-image'):
+        return 'decode', 'Decoding image'
     if text.startswith(('loading', 'reusing loaded')):
         return 'load', 'Loading model' if text.startswith('loading') else 'Reusing model'
     if text.startswith(('encoding image prompt', 'image prompt encoder')) or (' encoder · layer' in text):

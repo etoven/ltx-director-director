@@ -151,3 +151,19 @@ def refinement(entry):
                         'No reference media is attached by this instruction. Do not introduce new '
                         'reference or audio labels or assume the preview demonstrates this effect.')
     return instruction
+
+
+def active_keys(settings):
+    keys = _read(settings, 'effects/active', [])
+    return list(dict.fromkeys(k for k in keys if isinstance(k, str))) if isinstance(keys, list) else []
+
+
+def active_instructions(settings, scope):
+    personal = settings.value('effects/user_baseline', '', str).strip() if settings.value('effects/baseline', True, bool) else ''
+    keys = active_keys(settings)
+    if not keys:
+        return personal
+    entries = {e['id']: e for e in load_effects(settings)}
+    active = '\n\n'.join(refinement(entries[k]) for k in keys
+                       if k in entries and entries[k].get('target', 'both') in ('both', scope))
+    return '\n\n'.join(filter(None, (personal, active)))

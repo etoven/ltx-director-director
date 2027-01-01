@@ -4,6 +4,8 @@
 
 Open **Help → Setup wizard** for a guided start, or **Settings → Local models** to change an existing setup. A new installation opens the guide automatically. Writing, images and video have separate sources: you can use Gemini to refine prompts while Flux makes artwork and H3 renders video on your computer.
 
+Clear a model path to use the default shown in gray. Hover over the field for the full path. Changing the H3 workflow, Flux size or writing model updates the relevant defaults. A path you entered takes priority. Empty H3-Image encoder and processor overrides follow the video settings. Use **Download model set** if the files are missing.
+
 ## Find settings
 
 Settings uses one searchable sidebar for **Application**, **Local models**, **ChatGPT plan**, **Models**, and **Storage and backups**. Search by a setting name, such as **seed**, **LoRA**, or **backup**, to open its section. Clearing search restores the full sidebar and keeps your edits.
@@ -28,7 +30,7 @@ Use **Remember API keys on this device** only when you want keys stored in the a
 
 The wizard defaults to **Gemini Flash Lite Image**. This is an image-generation model, separate from Gemini's similarly named text model. Gemini image API output requires a paid tier; a free text allowance does not supply free image output. Choose another image model or **Local · Flux 2 Klein** if that fits your workflow.
 
-The default image source is used for segment artwork, image edits and **Add your own effect → Generate thumbnail**. The supplied Effects Library keeps its original catalog illustrations. Selecting a specific source never silently switches to a different billed provider.
+The default image source is used for segment artwork, image edits and **Add your own effect → Generate thumbnail** unless you choose a thumbnail model in **Settings → Models → Effect thumbnails**. The supplied Effects Library keeps its original catalog illustrations. Selecting a specific source never silently switches to a different billed provider.
 
 ## Prepare local models
 
@@ -70,9 +72,15 @@ The default **Live latent estimate** preview updates every sampling step and ani
 
 ## Generate artwork and effect thumbnails
 
-Choose **Local · Flux 2 Klein** as the default image source. Use a segment's **Generate Artwork** or **Render requested artwork** action. The **Image generation** panel shows draft images, sampling percentage and estimated time. Flux 4B and 9B use the main toolbar’s **Output resolution** for their canvas, rounded to the nearest supported 16-pixel size (ties use the smaller size). For example, **1280 × 704** renders at exactly that size instead of a square. This also applies to locally generated Effects thumbnails. Draft previews decode the clean-image estimate from the current sampler prediction at the interval in Settings (every five steps by default). They can change as sampling advances, but do not decode the noise-heavy sampling state. This applies to both model sizes, artwork refinement and Effects thumbnails. Previewing adds no extra model pass; the finished image is decoded once at the end. Final artwork follows the existing segment review workflow; source media is retained.
+For **Generate Artwork** on a timeline segment, MiniMax H3-Image takes the current image first when editing, followed by enabled still references in slot order and the two nearest available timeline pictures. A video segment contributes its preview frame. Numbering starts at 1 even when the first slot is empty. The picture list in the prompt associates each reference with its role and notes.
 
-In **Effects Library → Add your own**, write the effect instruction and choose **Generate thumbnail**. The dialog uses the same image source and shows local draft previews and progress. Save to keep the custom effect. Cancel leaves the effect entry unchanged.
+Open **AI Activity** to inspect an artwork request, including the numbered pictures, prompt, model, destination, output settings and progress. Click a picture for a larger preview. These previews are reduced for display. Image generation and writing share the same panel. When several jobs run at once, select a job by name in the compact tab strip. The strip disappears when only one job remains. The final result stays visible until you clear it or start another job.
+
+![AI Activity showing the submitted H3 prompt and numbered image references](images/segment-image-activity.png)
+
+Choose **Local · Flux 2 Klein** as the default image source. Use a segment's **Generate Artwork** or **Render requested artwork** action. The **Image generation** panel shows draft images, sampling percentage and estimated time. Flux 4B and 9B use the main toolbar’s **Output resolution** for their canvas, rounded to the nearest supported 16-pixel size (ties use the smaller size). For example, **1280 × 704** renders at exactly that size instead of a square. Local effect thumbnails use a 1024 × 608 canvas to match the library tiles. Draft previews decode the clean-image estimate from the current sampler prediction at the interval in Settings (every five steps by default). They can change as sampling advances, but do not decode the noise-heavy sampling state. This applies to both model sizes, artwork refinement and Effects thumbnails. Previewing adds no extra model pass; the finished image is decoded once at the end. Final artwork follows the existing segment review workflow; source media is retained.
+
+In **Effects Library → Add your own**, write the effect instruction and choose **Generate thumbnail**. The dialog shows the selected thumbnail model, local draft previews and progress. Save to keep the custom effect. Cancel leaves the effect entry unchanged.
 
 ## Get help as you work
 
@@ -175,7 +183,25 @@ Right-click an image tile and choose **Upscale image with AI → 2× or 4×**. W
 
 The bundled loader follows the [official Real-ESRGAN SRVGG architecture](https://github.com/xinntao/Real-ESRGAN/blob/master/realesrgan/archs/srvgg_arch.py); its license is bundled with the app.
 
-Use **Edit Image…** beneath Generate Artwork to enter a standalone Flux edit instruction for the selected image. The existing image supplies the visual conditioning; segment prompts, templates, neighboring references and automatic LoRA trigger text are excluded from this edit instruction. The result updates only the unchanged image tile, keeping its prompt, role and timing.
+### Generate and edit with MiniMax H3-Image
+
+Select **Local · MiniMax H3-Image** as the default image generation model for text-to-image and reference-based artwork. The editor’s fixed 12 GiB guide turns yellow at 1.58 MP and red near 1.98 MP. This estimate uses a 1024 × 576 two-picture render with disk offload, a 3.42 GiB peak and a 9.15 GiB device ceiling. Actual memory use varies.
+
+Open **Settings → Local models → Images · H3**. Leave both overrides blank to reuse the **Video · H3** Qwen3-VL encoder and processor. Select the INT8 ConvRot checkpoint and FP16 image VAE or choose **Download H3-Image…** to get both files (22.15 GB). Use **Get processor files** if you need a processor folder. Save settings on the computer that renders. H3-Image runs in Director’s local image worker alongside FLUX and Pony.
+
+![Separate H3 image settings and download controls](images/h3-image-settings.png)
+
+Right-click a timeline image and choose **Artwork → Edit with MiniMax H3-Image**, or use the same action on a catalog image. Start around 1024 × 1024 with one source on a 12 GiB card. Larger inputs and additional pictures consume more memory. Click the output dimensions for exact sizes, up to 4096 per side. The model samples on a 32-pixel grid and Director exports the requested size. Six steps are recommended. CFG is fixed at 1.
+
+The cropped source is `<Picture 1>`. Add up to 15 pictures by dropping files or using the picker. For example, write “Replace the chair in `<Picture 1>` with the chair from `<Picture 2>` and keep the room unchanged.” Role and influence are written into the prompt. Removing a picture renumbers later entries, so check any picture numbers you typed. **Refine** only sees the text. **Mask output** composites the generated edit within the painted area. Choose FLUX for latent inpainting or FLUX LoRAs.
+
+![Image editor showing ordered pictures and output controls](images/h3-image-editor.png)
+
+**Generate** submits an image edit to Render Queue. Reopen it with **Edit Image…** to reuse the saved instruction, crop, mask and picture list. Keep reference files accessible. Catalog edits save a separate image in the original folder.
+
+### Edit with Flux
+
+Use **Artwork → Edit with Flux** to enter a standalone Flux edit instruction for the selected image. The existing image supplies the visual conditioning; segment prompts, templates, neighboring references and automatic LoRA trigger text are excluded from this edit instruction. The result updates only the unchanged image tile, keeping its prompt, role and timing.
 
 Both **Edit Image** and **Upscale image with AI** open a crop preview first. Drag crop edges, move the rectangle, or enter Left/Top/Width/Height in source pixels. **Maintain aspect ratio** locks the source proportions; Reset crop restores the complete image. Upscaling starts only after **Upscale**.
 
@@ -196,7 +222,19 @@ A single **FLUX.2 Klein I2I** entry in Models stores the official I2I guidance i
 
 ### Image editing workspace
 
+Drag the header to move **Edit Image** or **Crop Image**. Double-click the header to maximize or restore the window. The top-right buttons minimize, maximize or restore, and close the dialog. Drag the bottom-right grip to resize it.
+
+![Edit Image with the shared window controls and Generate action](images/edit-image-dialog.png)
+
+In **Crop Image**, use **Fit** to see the full source and **Center crop** to reset the framing. Choose **Apply crop** to keep the framing or **Cancel** to leave it unchanged.
+
+![Crop Image with framing guides and footer controls](images/crop-image-dialog.png)
+
 **Edit Image** opens a separate, nonmodal workspace: keep working in Director while it is open. The left rail selects Move, Crop, Inpaint Brush, Eraser, rectangular Mask Selection, Color Picker and Zoom. Move pans the canvas, the wheel zooms, and Fit to Screen restores the fitted view. The color picker copies a sampled hexadecimal color to the clipboard. Undo and Redo restore crop and mask edits.
+
+Use **Controls** in the top rail to hide the right panel and expand the canvas. Select **Controls** again to return to the same settings and scroll position. The × inside the panel hides only that panel.
+
+![Edit Image with the controls hidden](images/edit-image-expanded.png)
 
 The right column contains collapsible Crop Settings, Brush & Mask, Reference Image, Prompt & Instructions, and Generation Parameters. Select a crop preset or enter pixel dimensions and position; Maintain aspect ratio locks the current crop shape. Brush hardness controls the solid center and soft edge. Clear removes the painted area; Invert swaps the masked and unmasked areas.
 
@@ -212,9 +250,30 @@ After a successful Flux image render, Director keeps the compatible model and VA
 Image edits stream sampling previews and verbose engine output into the Image Generation panel for local and network jobs. The final displayed image includes the crop/output sizing and inpaint compositing. Upscaling reports its progress and final image in the same panel.
 
 
+When you add a reference in **Edit Image**, Director copies it into the project’s **Assets/References** folder or reuses an identical project asset. Wait for the thumbnail before moving or deleting the original. **Generate** stays unavailable while a picture is being imported. If an import fails, remove or replace that picture. The saved edit and the queue both use the project copy.
+
 Reopening an image-edit job restores its original input, pixel crop, saved painted mask, mask toggle, brush size and hardness, active tool, references, output size, sampling steps, and canvas zoom/pan. Painted masks remain saved even when Use Inpaint Mask was switched off. Older jobs restore their saved crop and mask; brush settings that were not recorded use their defaults. Crop handles accept a larger screen-space hit area, including just outside the image boundary, with directional resize cursors.
 
 
 ### Image sampling previews
 
 Under **Settings → Local models → Images**, **Decode image previews with VAE (slower)** is off by default. With it off, sampling uses a lightweight latent-to-RGB projection without intermediate VAE decoding. Enable it to periodically decode preview images through the VAE. **Image preview every N steps** controls the interval; latent mode also shows the first sampling step. The final saved image is decoded normally in either mode. The preview choice applies to local and network image rendering.
+
+Flux and Pony show lightweight JPEG previews up to 768 pixels on the longest side. If previews fall behind, Director skips queued drafts and keeps sampling. The final PNG keeps the requested resolution.
+
+With CPU offload enabled, the render log shows how many Flux transformer blocks fit on the GPU. The prompt encoder releases its GPU weights as it runs. Pony keeps compatible weights on the GPU when space allows. A change of model or active LoRA set reloads the weights. If an image job runs out of GPU memory, Director retries once with more offloading.
+
+## MiniMax H3-Image sampling steps
+
+Set **Default sampling steps** in **Settings → Local models → Images · H3**. Use **Generation Parameters → Steps** in Edit Image to override it for one job. Reopening a queued edit restores that job’s value. Six steps use the checkpoint’s original schedule. Other counts from 1 to 100 resample it and can change image quality. Extra steps increase render time.
+
+## MiniMax H3-Image previews
+
+In **Settings → Local models → Images · H3**, turn on **Use TinyVAE for step previews** for more detailed previews during sampling. The decoder uses the same `taeh3.pth` file as Video · H3. Download it once from either model page. Director uses latent previews by default and falls back to them if TinyVAE fails. The full image VAE decodes the final result.
+
+## Reusing H3-Image inputs
+
+Consecutive edits in the same local worker can reuse the last prompt and picture encodings. If only the instruction changes, Director can reuse the picture portion and encode the new words. Changing a picture or its position in the list invalidates the combined prompt. Individual VAE encodings follow the picture pixels. Sampling still uses the current seed.
+
+Disk offload uses the engine’s normal mapping lifetime. Director keeps reusable conditioning inputs warm in memory. Director limits cached inputs to 1 GiB of system memory and reduces that allowance when memory is tight. Large picture sets may require a full prompt encoding. Switching models or closing the worker releases the cache.
+

@@ -35,29 +35,55 @@ def engine_python():
 
 
 def default_profile():
-    return dict(python=engine_python(), models_root=str(Path.home() / 'Programs/ComfyUI/models'),
+    from .pony_image import CHECKPOINT, NEGATIVE
+    pony_root = data_root() / 'models' / 'pony-realism'
+    return dict(h3_image_model='', h3_image_vae='', h3_image_encoder='', h3_image_assets='', h3_image_reserve=2.5, h3_image_steps=6, h3_image_preview_tiny=False,
+                pony_model=str(pony_root / CHECKPOINT), pony_assets=str(pony_root),
+                pony_cfg=6.0, pony_strength=.65, pony_inpaint_strength=1.0, pony_negative=NEGATIVE, python=engine_python(), models_root=str(Path.home() / 'Programs/ComfyUI/models'),
                 video_model='', video_encoder='', video_vae='', audio_vae='', video_assets='', video_variant='ref2va', video_seed=-1,
-                video_width=960, video_height=544, video_duration=15, video_steps=20, video_sampler='res_multistep', video_attention_mode='auto', video_sage_attention=True, video_preview_mode='noisy', video_preview_every=5,
+                video_width=960, video_height=544, video_duration=15, video_steps=20, video_sampler='res_multistep', video_attention_mode='auto', video_sage_attention=True, video_preview_tiny=False, video_preview_mode='noisy', video_preview_every=5,
                 upscale_model=(str(data_root()/'models'/'upscale'/'realesr-general-x4v3.pth') if (data_root()/'models'/'upscale'/'realesr-general-x4v3.pth').is_file() else ''), upscale_tile=256, image_model='', image_encoder='', image_vae='', image_assets='', image_variant='4b',
                 llm_model='', writer_repo='Qwen/Qwen3-4B-Instruct-2507', device='cuda', offload=True,
-                steps=30, preview_every=5, image_preview_vae=False, vram_gb=0, video_loras=[], image_loras=[])
+                steps=30, preview_every=5, image_preview_vae=False, vram_gb=0, video_loras=[], image_loras=[], pony_loras=[])
 
+
+
+def flux_edit_variant(profile):
+    for key in ('flux_variant', 'image_variant'):
+        if profile.get(key) in ('4b', '9b'):
+            return profile[key]
+    return '9b' if '9b' in profile.get('image_model', '').lower() else '4b'
+
+
+def image_edit_selection(profile):
+    """Portable per-edit model family and adapter settings without credentials."""
+    import copy
+    if profile.get('image_variant') == 'h3_image':
+        return {'image_variant': 'h3_image', 'h3_image_preview_tiny': profile.get('h3_image_preview_tiny') is True}
+    fields=('image_variant','flux_variant','image_loras','pony_loras','pony_cfg',
+            'pony_strength','pony_inpaint_strength','pony_negative','pony_preview_every',
+            'pony_preview_vae','image_preview_vae','preview_every','steps')
+    return {key:copy.deepcopy(profile[key]) for key in fields if key in profile}
 
 def normalize_profile(profile):
     from .local_lora import normalize_loras
     value = dict(profile)
     value['video_max_frames']=video_limit_frames(value)
     value['video_duration']=value['video_max_frames']/24
-    for kind in ('image', 'video'):
+    for kind in ('image', 'video', 'pony'):
         if kind + '_loras' in value: value[kind + '_loras'] = normalize_loras(value[kind + '_loras'])
-    for key in ('python', 'models_root', 'video_model', 'video_encoder', 'video_vae', 'audio_vae',
-                'video_assets', 'image_model', 'image_encoder', 'image_vae', 'image_assets', 'llm_model', 'upscale_model'):
+    for key in ('python', 'models_root', 'tiny_vae_path', 'video_model', 'video_encoder', 'video_vae', 'audio_vae',
+                'video_assets', 'h3_image_assets', 'h3_image_model', 'h3_image_encoder', 'h3_image_vae', 'image_model', 'image_encoder', 'image_vae', 'image_assets', 'pony_model', 'pony_assets', 'llm_model', 'upscale_model'):
         if value.get(key): value[key] = str(Path(value[key]).expanduser().absolute())
     return value
 
 
 def load_profile(settings):
-    try: value = json.loads(settings.value(PROFILE_KEY, '{}'))
+    return decode_profile(settings.value(PROFILE_KEY, '{}'))
+
+
+def decode_profile(raw):
+    try: value = json.loads(raw)
     except (TypeError, ValueError): value = {}
     return normalize_profile({**default_profile(), **(value if isinstance(value, dict) else {})})
 
@@ -79,21 +105,24 @@ def gpu_memory():
 def scan_models(root):
     """Read names only, excluding adapters and LoRAs; never load checkpoint tensors."""
     root = Path(root).expanduser()
-    groups = {key: [] for key in ('video_model', 'video_encoder', 'video_vae', 'audio_vae',
-                                  'image_model', 'image_encoder', 'image_vae', 'llm_model')}
+    groups = {key: [] for key in ('video_model', 'video_encoder', 'video_vae', 'audio_vae', 'tiny_vae_path',
+                                  'image_model', 'image_encoder', 'image_vae', 'h3_image_model', 'h3_image_vae', 'llm_model')}
     if root.is_dir():
+        groups['tiny_vae_path'] = [str(p) for p in root.rglob('taeh3.*') if p.suffix in ('.pth', '.safetensors')]
         for directory in ('diffusion_models', 'text_encoders', 'vae'):
             folder = root / directory
             if not folder.is_dir(): continue
             for path in sorted(folder.rglob('*.safetensors')):
                 name = path.name.lower()
                 if directory == 'diffusion_models':
-                    if 'minimax' in name and 'pruned' in name: groups['video_model'].append(str(path))
+                    if 'minimax_h3_image_pruned_int8_convrot' in name: groups['h3_image_model'].append(str(path))
+                    elif 'minimax' in name and 'pruned' in name and 'image' not in name: groups['video_model'].append(str(path))
                     if 'flux' in name and ('klein' in name or 'flux2' in name): groups['image_model'].append(str(path))
                 elif directory == 'text_encoders':
-                    if 'minimax' in name: groups['video_encoder'].append(str(path))
+                    if 'minimax' in name and 'image' not in name: groups['video_encoder'].append(str(path))
                     elif 'qwen_3_' in name or 'qwen3_' in name: groups['image_encoder'].append(str(path))
                     # Encoder-only checkpoints are deliberately not offered as chat models.
+                elif 'minimax_h3_image_vae' in name: groups['h3_image_vae'].append(str(path))
                 elif 'minimax' in name and 'video' in name: groups['video_vae'].append(str(path))
                 elif 'minimax' in name and 'audio' in name: groups['audio_vae'].append(str(path))
                 elif 'flux2' in name: groups['image_vae'].append(str(path))
@@ -104,6 +133,7 @@ def scan_models(root):
                 except (OSError, ValueError): continue
                 if any(str(name).endswith('ForCausalLM') for name in info.get('architectures', [])):
                     groups['llm_model'].append(str(config.parent))
+    groups['h3_image_model'].sort(key=lambda p: 'int8_convrot' not in Path(p).name.lower())
     return {'files': groups, 'gpu': gpu_memory()}
 
 
@@ -121,6 +151,15 @@ def recommended_writer(vram_gb):
 
 def validate_profile(profile, kind):
     from .local_lora import active_loras
+    if kind == 'image' and profile.get('image_variant') == 'h3_image':
+        from .local_h3_image import validate
+        validate(profile)
+        return
+    if kind == 'image' and profile.get('image_variant') == 'pony':
+        active_loras(profile, 'pony', validate=True)
+        if not Path(profile.get('pony_model') or '/nonexistent').is_file() or not (Path(profile.get('pony_assets') or '/nonexistent') / 'model_index.json').is_file():
+            raise ValueError('Download Pony Realism in Settings → Local models → Images first.')
+        return
     if kind in ('image', 'video'): active_loras(profile, kind, validate=True)
     fields = {'video': ('video_model', 'video_encoder', 'video_vae', 'audio_vae', 'video_assets'),
               'image': ('image_model', 'image_encoder', 'image_vae', 'image_assets'),
@@ -153,7 +192,7 @@ VIDEO_LIMIT_FIELDS = {'video_width', 'video_height', 'video_duration', 'video_ma
 
 def queued_video_profile(current, saved):
     """Replay authored sampling settings within the current host's model limits."""
-    return {**current, **{key: value for key, value in saved.items() if key not in VIDEO_LIMIT_FIELDS}}
+    return {**current, **{key: value for key, value in saved.items() if key not in VIDEO_LIMIT_FIELDS and key != 'tiny_vae_path'}}
 
 
 def validate_video_limits(profile, width, height, duration, *, frame_count=None):
@@ -161,6 +200,8 @@ def validate_video_limits(profile, width, height, duration, *, frame_count=None)
     max_height = int(profile.get('video_height', 544))
     maximum=video_limit_frames(profile)
     requested=align_h3_count(frame_count) if frame_count is not None else align_h3_frames(duration)
+    if profile.get('video_variant') == 'ref2va':
+        requested = ref2va_model_frames(round(duration * 24))
     if not (0 < width <= max_width and 0 < height <= max_height):
         raise ValueError(f'The project is {width} × {height}. The MiniMax model limit is {max_width} × {max_height}.')
     if requested > maximum:
@@ -192,7 +233,27 @@ def video_limit_frames(profile):
     return align_h3_count(frames) if frames is not None else align_h3_frames(profile.get('video_duration',15))
 
 
+def apply_ref2va_segment_duration(request, segments):
+    """Resolve the authored duration before H3 alignment, including queued jobs."""
+    if request.get('profile', {}).get('video_variant') != 'ref2va':
+        return False
+    frames = round(sum(segment.duration for segment in segments) * 24)
+    if frames <= 0:
+        return False
+    previous = request.get('frame_count') or align_h3_frames(request['duration'])
+    request.update(duration=frames / 24, frame_count=ref2va_model_frames(frames))
+    return previous != request['frame_count']
+
+
+def ref2va_model_frames(frames):
+    """Use the smallest complete H3 grid covering every authored frame."""
+    aligned = align_h3_count(frames)
+    return aligned if aligned >= frames else aligned + 17
+
+
 def video_request_frames(request):
+    if request.get('profile', {}).get('video_variant') == 'ref2va' and request.get('duration'):
+        return ref2va_model_frames(round(request['duration'] * 24))
     frames=request.get('frame_count')
     return align_h3_count(frames) if frames is not None else align_h3_frames(request.get('duration',5))
 
@@ -217,9 +278,15 @@ def run_request(request, on_event=None, cancel=None, timeout=None):
             ref.get('boundary') and ref.get('kind') == 'video' and not ref.get('blend_clip')
             for ref in request.get('conditioning', [])):
         from .local_blend_clip import prepare_blend_clips
-        job = Path(request['job_dir']) if request.get('job_dir') else data_root() / 'jobs' / uuid4().hex
-        request['conditioning'] = prepare_blend_clips(request['conditioning'], job / 'inputs', cancel)
+        from .project_paths import work_directory
+        job = Path(request['job_dir']) if request.get('job_dir') else work_directory('video')
+        from .group_storage import input_dir
+        request['conditioning'] = prepare_blend_clips(request['conditioning'], input_dir(job), cancel)
         request['job_dir'] = str(job)
+    if request.get('kind') == 'video' and request['profile'].get('video_variant') == 'ref2va':
+        from .local_conditioning import ref2va_submission_grid
+        request['conditioning'] = ref2va_submission_grid(
+            request.get('conditioning', []), request['duration'], request['frame_count'])
     if REMOTE_TARGET.get() and request.get('kind') in {'image','video','audio'}:
         return run_remote_request(request,REMOTE_TARGET.get(),on_event or LOCAL_PROGRESS.get(),cancel,timeout or 86400)
     timeout=timeout if timeout is not None else 86400 if request.get('kind')=='video' else 7200
@@ -233,7 +300,9 @@ def run_request(request, on_event=None, cancel=None, timeout=None):
             except WorkerError as error:
                 if not(error.memory_pressure and attempt==0):raise
                 MANAGER.close()
-                request['profile']['offload']=True
+                request = {**request, 'profile': {**request['profile'], 'offload': True}}
+                if request['kind'] == 'image':
+                    request['low_memory_retry'] = True
                 callback=on_event or LOCAL_PROGRESS.get()
                 if callback:callback(dict(kind='progress',message='Freeing cached model memory and retrying this render…'))
 
@@ -248,7 +317,11 @@ def _run_request(request, on_event=None, cancel=None, timeout=None, manager=None
         raise RuntimeError('Prepare the local engine in Settings → Local models, or select an inference Python interpreter.')
     root = data_root()
     run_id = uuid4().hex
-    job = Path(request['job_dir']) if request.get('job_dir') else root / 'jobs' / run_id
+    if request.get('job_dir'):
+        job = Path(request['job_dir'])
+    else:
+        from .project_paths import work_directory
+        job = work_directory(request.get('kind','worker'))
     job.mkdir(parents=True, mode=0o700, exist_ok=True)
     request = {**request, 'profile': profile, 'job_dir': str(job)}
     path = job / 'request.json'
@@ -274,12 +347,16 @@ def _run_request(request, on_event=None, cancel=None, timeout=None, manager=None
         key=(runtime_key(request),file_identity(python),file_identity(str(Path(__file__).with_name('__init__.py'))),os.environ.get('CUDA_VISIBLE_DEVICES'))
         if manager.current and (manager.current.key!=key or manager.current.process.poll() is not None):manager.close()
         session=manager.current;manager.reused=session is not None
-        if session is not None:runtime=session.runtime
+        if session is not None:
+            runtime=session.runtime
+        else:
+            from tempfile import mkdtemp
+            runtime=Path(mkdtemp(prefix='director-runtime-'))
     package = runtime / 'ltx_prompt_director'; package.mkdir(parents=True,exist_ok=True)
     source = Path(__file__).parent
     if session is None:
-        for module in (source / '__init__.py', source / 'blend_timing.py',
-                       source / 'flux_image_edit.py', source / 'image_upscale.py',
+        for module in (source / '__init__.py', source / 'blend_timing.py', source / 'conditioning_tracks.py', source / 'project_paths.py', source / 'library_folders.py', source / 'group_storage.py', source / 'revision_store.py',
+                       source / 'flux_image_edit.py', source / 'image_upscale.py', source / 'pony_image.py',
                        *source.glob('local_*.py')):
             shutil.copy2(module, package / module.name)
     env['PYTHONPATH'] = str(runtime)
@@ -388,7 +465,10 @@ def _run_request(request, on_event=None, cancel=None, timeout=None, manager=None
             for stream in (process.stdout, process.stderr):
                 if stream: stream.close()
         path.unlink(missing_ok=True)  # Prompt text and raw logs are not retained on disk.
-        if manager is None:shutil.rmtree(runtime, ignore_errors=True)
+        if manager is None or session is None:shutil.rmtree(runtime, ignore_errors=True)
+        if job.name.startswith('director-worker-'):
+            try:job.rmdir()
+            except OSError:pass
 
 
 def flux_image_size(width, height):
@@ -399,11 +479,34 @@ def flux_image_size(width, height):
 def generate_image(prompt, profile, source='', references=None):
     from .network_render import REMOTE_TARGET
     if not REMOTE_TARGET.get():validate_profile(profile, 'image')
-    width, height = flux_image_size(profile.get('image_width', 1024), profile.get('image_height', 1024))
-    event = run_request({'kind': 'image', 'profile': profile, 'prompt': prompt, 'source': source,
-                         'references': references or [], 'width': width, 'height': height,
-                         'steps': int(profile.get('steps', 30))}, on_event=LOCAL_PROGRESS.get(), cancel=LOCAL_CANCEL.get())
+    width, height = (int(profile.get(key, 1024)) for key in ('image_width', 'image_height'))
+    if profile.get('image_variant') == 'h3_image':
+        width, height = (max(256, min(4096, round(side / 32) * 32)) for side in (width, height))
+        steps = profile.get('h3_image_steps', 6)
+    else:
+        width, height = flux_image_size(width, height)
+        steps = profile.get('steps', 30)
+    from .artwork_tools import _referenced_prompt, _report_artwork
+    pictures = [('SOURCE IMAGE — edit this frame', source)] if source else []
+    pictures.extend((ref.get('label') or 'Reference image', ref.get('path') or ref.get('image'))
+                    for ref in references or [])
+    h3 = profile.get('image_variant') == 'h3_image'
+    if h3:
+        prompt = _referenced_prompt(prompt, pictures, source, h3=True)
+    details = f'{width} × {height} · {steps} steps'
+    if h3:
+        details += ' · CFG 1 · Seed 42'
+    _report_artwork(prompt, pictures, details)
+    event = run_request({'kind': 'image', 'operation': 'image_generation', 'profile': profile,
+                         'prompt': prompt, 'source': source, 'references': references or [],
+                         'width': width, 'height': height, 'steps': int(steps)},
+                        on_event=LOCAL_PROGRESS.get(), cancel=LOCAL_CANCEL.get())
     return Path(event['path']).read_bytes()
+
+
+def local_writing_prompt(rules, schema, contexts):
+    return (rules + '\nReturn only valid JSON matching this schema:\n' + json.dumps(schema)
+            + '\nAuthored timeline context (media is not supplied to this text-only model):\n' + json.dumps(contexts))
 
 
 def generate_text(images, rules, profile, schema, timeout):
@@ -415,6 +518,8 @@ def generate_text(images, rules, profile, schema, timeout):
         if event.get('kind') == 'text': send_stream('output', event.get('text', ''))
         elif event.get('kind') == 'progress': send_stream('status', event.get('message', 'Local model…'))
     contexts = [{k: item[k] for k in ('name', 'prompt', 'duration', 'role', 'kind') if k in item} for item in images]
+    from .activity_inputs import report_inputs
+    report_inputs([{'text': local_writing_prompt(rules, schema, contexts)}], schema)
     request = dict(kind='text', prompt=rules, images=contexts, schema=schema)
     if target:
         from .network_render import REMOTE_JOB_RECORD, run_remote_request

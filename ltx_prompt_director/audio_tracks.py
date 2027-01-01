@@ -10,7 +10,19 @@ from uuid import uuid4
 from .media import APP_CACHE, safe_media_filename
 
 FPS = 24
-AUDIO_SUFFIXES = {'.wav', '.mp3', '.flac', '.ogg', '.opus', '.m4a', '.aac', '.aif', '.aiff', '.webm', '.mp4'}
+FINAL_ONLY = -2  # Outside the denoising range and distinct from Qt's unselected ID.
+AUDIO_TINTS = {FINAL_ONLY: '#efadca', 0: '#42e2be', 25: '#58cbff', 50: '#aba5ff', 75: '#f4b96b', 100: '#a0afc1'}
+AUDIO_SUFFIXES = {'.wav', '.mp3', '.flac', '.ogg', '.opus', '.m4a', '.aac', '.aif', '.aiff', '.webm', '.mp4',
+                  '.aifc', '.alac', '.amr', '.ape', '.au', '.ac3', '.eac3', '.dts', '.caf',
+                  '.m4b', '.mka', '.mp2', '.mpa', '.oga', '.spx', '.snd', '.wma', '.wv',
+                  '.weba', '.wavpack', '.w64', '.bwf', '.tta', '.dsf', '.dff', '.ra'}
+
+
+def audio_path(path):
+    from PySide6.QtCore import QMimeDatabase
+    if Path(path).suffix.lower() in AUDIO_SUFFIXES:
+        return True
+    return QMimeDatabase().mimeTypeForFile(str(path), QMimeDatabase.MatchMode.MatchExtension).name().startswith('audio/')
 
 
 @dataclass
@@ -33,10 +45,13 @@ class AudioClip:
     height: float = 0.
     spread: float = 0.
     dimmed: bool = False
+    regeneration: int = 100
 
     def __post_init__(self):
         if not math.isfinite(self.source_duration) or self.source_duration < 1 / FPS:
             raise ValueError('Audio must contain at least one frame of decodable sound.')
+        if self.regeneration not in AUDIO_TINTS:
+            self.regeneration = 100
         self.id = self.id or uuid4().hex
         self.start_frame = max(0, int(self.start_frame))
         self.lane = max(0, int(self.lane))
@@ -57,7 +72,10 @@ class AudioClip:
 
     @classmethod
     def from_dict(cls, value):
-        return cls(**{key: value[key] for key in cls.__dataclass_fields__ if key in value})
+        fields = {key: value[key] for key in cls.__dataclass_fields__ if key in value}
+        # Older projects mixed their strips into the bake without conditioning.
+        fields.setdefault('regeneration', FINAL_ONLY)
+        return cls(**fields)
 
     def move(self, frame, lane=None):
         self.start_frame = max(0, int(frame))
@@ -141,7 +159,7 @@ def prepare_audio(paths):
         destination = None
         try:
             source = Path(path)
-            if source.suffix.lower() not in AUDIO_SUFFIXES:
+            if not audio_path(source):
                 raise ValueError('Unsupported audio format')
             destination = directory / (uuid4().hex + '-' + safe_media_filename(source.name, 'Audio'))
             shutil.copy2(source, destination)
@@ -181,7 +199,7 @@ def audio_export_records(clips, media_directory, used_names):
     from .missing_media import audio_source
     records = []
     for clip in clips:
-        if clip.muted:
+        if clip.muted or clip.regeneration == FINAL_ONLY:
             continue
         source = audio_source(clip.media_path, clip.source_duration)
         name = unique_media_filename(safe_media_filename(clip.name, 'Audio', suffix=source.suffix), used_names)
@@ -194,3 +212,28 @@ def audio_export_records(clips, media_directory, used_names):
                         'fileName': name, 'fileSize': destination.stat().st_size,
                         'waveformPeaks': clip.peaks, 'lane': clip.lane})
     return records
+
+
+def group_audio_conditions(audio, first, frames):
+    """Intersect half-open strip and group windows in authored 24 fps frames."""
+    if not audio.get('enabled', True):
+        return []
+    clips = audio.get('clips', [])
+    rows = {key: i for i, key in enumerate(sorted({c.get('lane', 0) for c in clips}))}
+    solo = any(c.get('solo') and c.get('regeneration') in (0, 25, 50, 75) for c in clips)
+    result = []
+    for clip in clips:
+        percent = clip.get('regeneration', 100)
+        if percent not in (0, 25, 50, 75) or clip.get('muted') or (solo and not clip.get('solo')):
+            continue
+        origin = clip.get('start_frame', 0)
+        start = max(first, origin)
+        end = min(first + frames, origin + clip['duration_frames'])
+        if end <= start:
+            continue
+        result.append(dict(kind='audio', path=clip['media_path'], name=clip['name'],
+                           timeline_time=(start-first)/FPS, duration=(end-start)/FPS,
+                           start=(clip.get('trim_start', 0)+start-origin)/FPS,
+                           regeneration=percent, gain_db=clip.get('gain_db', 0),
+                           lane=clip.get('display_lane', rows[clip.get('lane', 0)]), track_id='audio-' + clip['id']))
+    return result
