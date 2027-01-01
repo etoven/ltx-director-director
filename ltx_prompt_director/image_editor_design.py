@@ -360,7 +360,12 @@ def build(d):
         d.output_readout.setToolTip('Enter width × height to change the output size.')
         d.output_readout.setStyleSheet('QLineEdit{background:transparent;border:0;color:#eef0f5;font-weight:600;padding:0} QLineEdit:focus{border:1px solid #9a75f4}')
         d.output_readout.editingFinished.connect(d.apply_output_readout)
-        params.addWidget(parameter_row('Output Resolution',d.resolution,d.output_readout));d.update_output_readout()
+        params.addWidget(parameter_row('Output Resolution',d.resolution,d.output_readout))
+        if d.h3_image:
+            d.match_crop = ActionButton('Match source crop', compact=True, icon=icon(1))
+            d.match_crop.clicked.connect(d.match_crop_size)
+            params.addWidget(d.match_crop)
+        d.update_output_readout()
     d.scale=DirectorComboBox();d.scale.addItem('2×',2);d.scale.addItem('4×',4);d.scale.setCurrentIndex(d.scale.findData(d.upscale_factor))
     if d.mode=='upscale':params.addWidget(labeled('Upscale factor',d.scale))
     else:d.scale.hide()

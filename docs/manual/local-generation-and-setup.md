@@ -199,6 +199,18 @@ The cropped source is `<Picture 1>`. Add up to 15 pictures by dropping files or 
 
 **Generate** submits an image edit to Render Queue. Reopen it with **Edit Image…** to reuse the saved instruction, crop, mask and picture list. Keep reference files accessible. Catalog edits save a separate image in the original folder.
 
+#### Keep detail through repeated H3 edits
+
+Open **Insert template** and choose **Restore focus after repeated edits** for a single image. If you have a sharp earlier frame, add it under **Reference pictures** and choose **Recover detail from a sharper original**. Keep the latest composition as `<Picture 1>`. Choose the earlier frame as the texture reference. **Fine skin and fur · 4K detail** targets visible texture while asking the model to preserve the color grade.
+
+For a localized change, paint the area and enable **Mask output** to keep the rest of the image from being regenerated in the final composite. Click **Match source crop** under **Output Resolution** to export at the crop’s pixel dimensions. Each side must be 256–4096 pixels. Check the memory guide before generating at a larger size. The 4K wording describes the desired finish. Output dimensions control the actual file size.
+
+![H3 focus repair prompt and Match source crop button](images/h3-match-source.png)
+
+**Clean background plate** removes foreground subjects and rebuilds the scene. **Clean foreground plate** places the subjects on neutral gray. **Swap character body part** uses a donor reference. Change “right hand” to the intended part before generating. **Adjust camera angle** starts with a 30° move to the right. Edit the direction and angle as needed. **Cinematic vanity shot · shallow DOF** adds soft rays and drifting dust while keeping the nearest eye sharp.
+
+Customize these prompts under **Settings → Local models → Images · H3 → Boilerplate**.
+
 ### Edit with Flux
 
 Use **Artwork → Edit with Flux** to enter a standalone Flux edit instruction for the selected image. The existing image supplies the visual conditioning; segment prompts, templates, neighboring references and automatic LoRA trigger text are excluded from this edit instruction. The result updates only the unchanged image tile, keeping its prompt, role and timing.

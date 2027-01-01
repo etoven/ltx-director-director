@@ -244,6 +244,20 @@ class ImageOperationDialog(DirectorDialog):
         width,height=self.resolution.current_size
         self.output_readout.setText(f'{width} × {height} ({width*height/1_000_000:.2f} MP)')
 
+        if self.h3_image:
+            left, top, right, bottom = self.crop_pixels()
+            w, h = right - left, bottom - top
+            valid = 256 <= min(w, h) and max(w, h) <= 4096
+            self.match_crop.setEnabled(valid and (w, h) != (width, height))
+            self.match_crop.setText(f'Match source crop · {w} × {h}' if valid else 'Match source crop')
+            self.match_crop.setToolTip(
+                'Use the cropped source dimensions to avoid losing detail between edits. Check GPU memory before generating.'
+                if valid else 'The source crop must be between 256 and 4096 pixels per side.')
+
+    def match_crop_size(self):
+        left, top, right, bottom = self.crop_pixels()
+        self.output_changed(right - left, bottom - top)
+
     def apply_output_readout(self):
         import re
         match=re.match(r'^\s*(\d+)\s*[xX×]\s*(\d+)',self.output_readout.text())
@@ -314,6 +328,14 @@ class ImageOperationDialog(DirectorDialog):
     def set_output_ratio(self):
         width,height=self.preview.source_size;c=self.preview.crop
         ratio=(max(1,round(width*c.width())),max(1,round(height*c.height())))
+        if self.h3_image:
+            # Mask strokes and preview changes also emit sync_crop. Do not round an
+            # exact export size back through the MP slider when the aspect is intact.
+            left, top, right, bottom = self.crop_pixels()
+            ratio = right - left, bottom - top
+            out_w, out_h = self.resolution.current_size
+            if out_w * ratio[1] == out_h * ratio[0]:
+                return
         self.resolution.custom_ratio=ratio
         self.resolution.aspect.blockSignals(True);self.resolution.aspect.setCurrentIndex(self.resolution.aspect.findData(None));self.resolution.aspect.blockSignals(False)
         width,height=self.resolution.canvas_size(ratio,self.resolution.slider.value())

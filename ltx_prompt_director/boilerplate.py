@@ -12,6 +12,50 @@ from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit, QMenu,
 # Indices follow settings_design.SECTIONS, including the audio pages.
 MODELS = {1: 'video', 2: 'flux', 3: 'pony', 4: 'writing', 6: 'h3_image',
           7: 'dialog', 8: 'foley', 9: 'music'}
+# These ship separately so existing customized libraries can pick up the new rows once.
+H3_DETAIL_TEMPLATES = [
+    ('Clean background plate',
+     'Create an empty background plate from <Picture 1>. Remove the characters, foreground props and their '
+     'cast shadows and reflections. Reconstruct the revealed surfaces along existing perspective lines. '
+     'Retain permanent scenery, ambient shadows, lens distortion, framing, grain and the original color grade.'),
+    ('Clean foreground plate',
+     'Isolate the foreground subjects and anything they hold in <Picture 1>. Replace the scenery with a uniform '
+     'neutral gray matte, including gaps between limbs. Keep the original silhouettes, fine hair and fur edges, '
+     'motion blur, subject lighting and color grade. Keep the same pixel positions and scale. Avoid edge halos.'),
+    ('Swap character body part',
+     'Replace only the foreground character’s right hand in <Picture 1> with the corresponding hand from '
+     '<Picture 2>. Follow the donor’s anatomy and surface detail. Fit it to the existing joint, pose, scale, '
+     'perspective and contact points. Blend the boundary naturally with continuous skin or fur and matching '
+     'shadows. Keep the face, other limbs, clothing, background and color grade of <Picture 1> unchanged.'),
+    ('Adjust camera angle',
+     'Move the camera 30 degrees to camera right around the main subject in <Picture 1>, at the same height '
+     'and distance. Keep the lens and subject scale consistent. Show natural parallax and reconstruct newly '
+     'visible surfaces. Hold the exact moment, pose, gaze, lighting direction, exposure and color grade.'),
+    ('Cinematic vanity shot · shallow DOF',
+     'Give <Picture 1> a cinematic 4K beauty-shot finish. Focus precisely on the nearest eye, lashes and '
+     'fine strands along the face. Let a shallow depth of field fall off smoothly into soft optical bokeh. '
+     'Shape the existing key light into subtle volumetric god rays catching a few drifting dust motes. '
+     'Keep the air clear over the face and preserve shadow detail, skin tones, original color grade and framing.'),
+    ('Restore focus after repeated edits',
+     'Restore <Picture 1> as a clean, finely resolved cinematic 4K still. Keep the latest composition, anatomy, '
+     'expression and all intentional edits exactly in place. Correct accumulated softness and smeared edges on '
+     'the subject. Resolve eyes, whiskers, individual hairs and fabric weave using the visible contours. '
+     'Maintain natural lens falloff and intentional motion blur. Preserve the original color grade, white balance, '
+     'exposure, contrast and grain. Avoid halos, doubled edges, waxy smoothing and invented markings.'),
+    ('Recover detail from a sharper original',
+     'Keep <Picture 1> as the final scene, including its current character design, pose, framing and edits. '
+     'Use <Picture 2> only as a sharpness and texture reference for matching surfaces. Recover fine detail '
+     'lost through repeated edits without copying the earlier composition or reverting changes. Keep edges '
+     'clean and natural, preserve the focal plane, and match the color grade and exposure of <Picture 1> exactly.'),
+    ('Fine skin and fur · 4K detail',
+     'Enhance only in-focus surface detail in <Picture 1> for a natural cinematic 4K finish. Resolve subtle '
+     'pores, fine facial hairs and soft skin highlights. Where fur is present, separate guard hairs from the '
+     'undercoat and follow the local growth direction, density and markings. Preserve the transition between '
+     'skin and fur, catchlights and fine whiskers. Keep the original color grade, light, identity and depth '
+     'of field. Avoid crunchy sharpening, plastic skin and added noise.'),
+]
+H3_DETAIL_KEY = 'boilerplate/h3_detail_templates_v1'
+
 EXAMPLES = {
     'h3_image': [
         ('Character replacement', 'Replace the foreground character in <Picture 1> with the person from <Picture 2>. Match their facial proportions, complexion, hairline and hairstyle. Keep the pose, gaze, expression and wardrobe from <Picture 1>. Match the direction and softness of the light across the face and neck. Preserve the framing, background and everyone else.'),
@@ -19,6 +63,7 @@ EXAMPLES = {
         ('Prop replacement', 'Replace the object in the foreground hand in <Picture 1> with the object shown in <Picture 2>. Keep its distinctive silhouette and surface finish. Match the grip, perspective and focus distance. Let the fingers overlap it naturally and preserve the scene beyond the hand.'),
         ('Match color and lighting', 'Relight <Picture 1> using the key light direction, shadow density and color palette of <Picture 2>. Preserve the original geometry, skin detail and camera position. Retain the subjects and scenery of <Picture 1> throughout.'),
         ('Clean background', 'Remove the distracting objects behind the main subject in <Picture 1>. Continue the surrounding textures and perspective lines through the cleared area. Preserve fine hair edges, cast shadows and the original depth of field.'),
+        *H3_DETAIL_TEMPLATES,
     ],
     'flux': [
         ('Character replacement', 'Replace the foreground character in the source image with the person in the reference image. Carry over the face shape, hair and distinguishing features. Keep the original gesture, eyeline and clothing. Match the existing light and lens perspective. Leave all other people and the background unchanged.'),
@@ -45,6 +90,9 @@ def templates(settings, model):
         rows = json.loads(settings.value('boilerplate/' + model, 'null'))
         if isinstance(rows, list) and all(isinstance(row, list) and len(row) == 2
                                          and all(isinstance(v, str) for v in row) for row in rows):
+            if model == 'h3_image' and not settings.value(H3_DETAIL_KEY, False, bool):
+                names = {name.strip().casefold() for name, _ in rows}
+                rows.extend([name, text] for name, text in H3_DETAIL_TEMPLATES if name.casefold() not in names)
             return rows
     except (ValueError, TypeError):
         pass
@@ -143,7 +191,10 @@ class TemplatePage(QWidget):
 
     def save(self):
         for model, rows in self.drafts.items():
-            if rows != templates(self.settings, model):
+            if rows != templates(self.settings, model) or (
+                    model == 'h3_image' and not self.settings.value(H3_DETAIL_KEY, False, bool)):
+                if model == 'h3_image':
+                    self.settings.setValue(H3_DETAIL_KEY, True)
                 self.settings.setValue('boilerplate/' + model, json.dumps(rows, ensure_ascii=False))
 
 
