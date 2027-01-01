@@ -35,6 +35,9 @@ def execute(owner, key, *, audio=False, shots_focused=False):
     sequence = owner.workspace_engine == 'shot_sequence'
     row = shots.currentRow() if sequence else owner.timeline.currentRow()
     if not 0 <= row < len(owner.segments):
+        if key == 'insert' and not owner.prompt_only_workspace:
+            last = owner.segments[-1] if owner.segments else None
+            owner.timeline_groups.insert_empty_after(last.render_group if last else 0, last.id if last else None)
         return True
     item = owner.segments[row]
     group = item.render_group

@@ -844,13 +844,14 @@ class StudioController(QObject):
             self.clear_project_drop_feedback()
             timeline._clear_drop_state()
             index = timeline.project_insertion_index(point) if timeline.count() else 0
-            insert = timeline.insertion_index(point)
+            insert, target = timeline.drop_target(point)
+            target_group = target.data(Qt.UserRole + 1) if target else None
             scope = owner.workspace_revision,owner.current_project_id,owner._edit_serial
             def route(valid):
                 if scope != (owner.workspace_revision,owner.current_project_id,owner._edit_serial):
                     return
                 if not valid:
-                    timeline.files_dropped.emit(paths,insert)
+                    timeline.files_dropped.emit(paths, insert, target_group, None)
                 elif opens_project:
                     owner.project_files_dropped(paths)
                 else:
@@ -1127,6 +1128,12 @@ class StudioController(QObject):
         o = self.owner
         menu = self.add_menu
         menu.clear()
+        if not o.prompt_only_workspace and (o.workspace_engine.startswith('minimax') or o.video_extensions
+                                            or (o.workspace_engine == 'shot_sequence' and o.segments)):
+            from .timeline_commands import execute
+            from .timeline_keys import hint
+            action = menu.addAction('Add empty group', lambda: execute(o, 'insert'))
+            hint(action, o, 'insert').setEnabled(not o.ai_busy)
         if o.workspace_engine == 'shot_sequence':
             menu.addAction(MENU_TEXT['studiocontroller_add_shots'], o.shot_sequence_panel.choose)
             menu.addAction(MENU_TEXT['studiocontroller_add_collection_previews'], o.shot_sequence_panel.add_collection_movies)

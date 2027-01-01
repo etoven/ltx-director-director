@@ -148,7 +148,7 @@ class ExtensionBrackets(QWidget):
             return 'resize'
         if x - left < 11 and group in self.owner._extension_boxes:
             return 'in'
-        if right-left > 68 and 12 <= x-left < 28:
+        if right-left >= 42 and 12 <= x-left < 28:
             return 'reorder'
         return 'slide'
 
@@ -180,6 +180,17 @@ class ExtensionBrackets(QWidget):
         if box is self.owner._extension_boxes.get(box.group):
             box.count.slide_by(delta)
 
+    def group_target(self, point):
+        spans = self.spans()
+        hit = next((i for i, span in enumerate(spans) if self.contains(*span, point)), None)
+        if hit is None:
+            slot = next((i for i, (_, left, right) in enumerate(spans)
+                         if point.x() < (left + right) / 2), len(spans))
+        else:
+            _, left, right = spans[hit]
+            slot = hit + int(point.x() >= (left + right) / 2)
+        return spans[slot][0] if slot < len(spans) else None
+
     def mouseMoveEvent(self, event):
         if self.slide is not None:
             self.move_slide(event)
@@ -187,11 +198,12 @@ class ExtensionBrackets(QWidget):
             return
         if self.group_drag is not None:
             drag = self.group_drag
-            if abs(event.globalPosition().x()-drag['x']) > 8:
+            if drag['active'] or abs(event.globalPosition().x()-drag['x']) >= QApplication.startDragDistance():
                 drag['active'] = True
-                spans = self.spans()
-                drag['before'] = next((key for key,left,right in spans
-                                       if event.position().x() < (left+right)/2), None)
+                drag['before'] = self.group_target(event.position())
+                row = next((i for i, s in enumerate(self.owner.segments) if s.render_group == drag['before']),
+                           len(self.owner.segments))
+                self.owner.timeline.show_slot(row, 'Move group', after=drag['before'] is None)
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 self.update()
             event.accept();return
@@ -215,7 +227,7 @@ class ExtensionBrackets(QWidget):
             if self.contains(group, left, right, event.position()):
                 self.hover_group = group
                 self.delete_button.setGeometry(max(0, min(right, self.width())-33), self.track_y(group), 20, 20)
-                self.delete_button.setVisible(right-left >= 55)
+                self.delete_button.setVisible(right-left >= 65)
                 grip = self.grip(group, left, right, event.position().x())
                 edge = grip in ('resize', 'in')
                 self.setCursor(Qt.CursorShape.SizeHorCursor if edge else Qt.CursorShape.OpenHandCursor)
@@ -258,7 +270,8 @@ class ExtensionBrackets(QWidget):
                         self.slide = dict(group=group, x=event.globalPosition().x(), target=None, incoming=grip == 'in')
                         self.grabMouse()
                     else:
-                        self.group_drag = dict(group=group,x=event.globalPosition().x(),active=False,before=group)
+                        self.group_drag = dict(group=group,x=event.globalPosition().x(),active=False,before=group,
+                                               order=list(self.owner.render_groups()))
                         self.grabMouse()
                     event.accept();return
         super().mousePressEvent(event)
@@ -283,7 +296,9 @@ class ExtensionBrackets(QWidget):
         if self.group_drag is not None and event.button() == Qt.MouseButton.LeftButton:
             drag=self.group_drag;self.group_drag=None;self.releaseMouse();self.unsetCursor();self.update()
             if drag['active']:
-                self.owner.timeline_groups.reorder(drag['group'],drag['before'])
+                self.owner.timeline._clear_drop_state()
+                if drag['order'] == list(self.owner.render_groups()):
+                    self.owner.timeline_groups.reorder(drag['group'], self.group_target(event.position()))
             elif self.owner.grouped_sequence.enabled:
                 self.owner.seek_timeline_point(event.globalPosition().toPoint())
             event.accept();return
@@ -355,12 +370,14 @@ class ExtensionBrackets(QWidget):
                 painter.drawLine(left,25,left,9);painter.drawLine(left,9,right,9);painter.drawLine(right,9,right,25)
                 if right - left > 16:
                     painter.drawLine(right-3,13,right-3,22)
+                left-=3;right+=3
             group_label = self.owner.render_group_options.get(str(group), {}).get('groupName') or f'Group {groups.index(group)+1}'
             if reference_review_applies(self.owner, group):
                 group_label = '⚑ ' + group_label
             link = self.owner.render_group_options.get(str(group), {}).get('projectLink', {})
             title = f'{group_label} · {self.duration_text(group)}' + (' · Linked (read-only)' if link else '')
-            visible_left=max(0,left);visible_right=min(self.width(),right)
+            visible_left = max(0, left + (25 if right-left >= 42 else 0))
+            visible_right = min(self.width(), right-8)
             if linked:
                 visible_right = max(visible_left, visible_right-55)
             available = max(0, visible_right-visible_left-12)
@@ -393,7 +410,7 @@ class ExtensionBrackets(QWidget):
                 if group in self.owner._extension_boxes:
                     for x in (left+5, left+8):
                         painter.drawLine(x, 7, x, 17)
-            if right-left > 68:
+            if right-left >= 42:
                 painter.setPen(QPen(color.lighter(130), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 for x in (left+17, left+21):
                     for y in (8,12,16):

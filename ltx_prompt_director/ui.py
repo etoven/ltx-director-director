@@ -70,7 +70,8 @@ from .workspaces import is_obsolete_stock_definition, WorkspaceStore, resolve_pr
 from .timing_limits import sequence_limit, fit_sequence, shot_limit, SHOT_COUNT_LIMIT
 from .shot_sequence import DEFAULTS as SHOT_DEFAULTS, settings as shot_settings, ensure_collection_sequences, shot_layout
 from .shot_sequence_widgets import ShotSequencePanel
-from .models import Segment, order_segments_by_ids, split_segment, split_segment_parts, roll_segment_boundary, text_segment_from_ltx
+from .timeline_drop import TimelineDropList
+from .models import Segment, split_segment, split_segment_parts, roll_segment_boundary, text_segment_from_ltx
 from .segment_split import divide_segment_prompt
 from .timeline_timing import TIMING_FIELDS, plan_sequence_timing, retimed_segments
 from .project_data import ARCHIVE_COLOR, DEFAULT_PROJECT_TAGS, load_other_tags, load_project_tags, new_note, normalize_notes, normalize_project_labels
@@ -520,16 +521,26 @@ def prepare_project_open(path, directory):
             project_audio_clips(payload.get("conditioningAudio", {}), cache_key))
 
 
-def _prepare_media_batch(paths: list[str], directory: Path) -> tuple[list[tuple[str, str, str, int | None, int | None, str]], list[str]]:
+def _prepare_media_batch(paths: list[str | QImage], directory: Path) -> tuple[list[tuple[str, str, str, int | None, int | None, str]], list[str]]:
     prepared, errors = [], []
     for index, path in enumerate(paths):
         report_progress(100 * index / len(paths), f"Preparing media {index + 1} of {len(paths)}")
+        name = "Dropped image.png" if isinstance(path, QImage) else Path(path).name
         try:
-            local = str(store_project_media(path, directory))
+            if isinstance(path, QImage):
+                from io import BytesIO
+                from .media import store_project_media_stream
+                buffer = QBuffer()
+                buffer.open(QIODevice.WriteOnly)
+                if not path.save(buffer, "PNG"):
+                    raise ValueError("Unable to encode dropped image")
+                local = str(store_project_media_stream(BytesIO(bytes(buffer.data())), directory, name))
+            else:
+                local = str(store_project_media(path, directory))
             kind, preview, frames, trim = prepare_media(local)
-            prepared.append((local, kind, preview, frames, trim, Path(path).name))
+            prepared.append((local, kind, preview, frames, trim, name))
         except Exception as error:
-            errors.append(f"{Path(path).name}: {error}")
+            errors.append(f"{name}: {error}")
     return prepared, errors
 
 
@@ -620,18 +631,13 @@ def _export_ltx_snapshot(segments: list[Segment], global_prompt: str, output_wid
         Path(temporary_name).unlink(missing_ok=True)
 
 
-class TimelineListWidget(QListWidget):
-    files_dropped = Signal(list, int)
-    files_replaced = Signal(list, int)
-    projects_dropped = Signal(list)
-    project_groups_dropped = Signal(list, int)
+class TimelineListWidget(TimelineDropList):
     viewport_painted = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._scroll_animation = None
         self._scroll_target = 0
-        self._drop_index = -1
         self.setAcceptDrops(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -688,6 +694,7 @@ class TimelineListWidget(QListWidget):
         self.click_global_pos = event.globalPosition().toPoint()
         owner=self.window();item=self.itemAt(event.position().toPoint())
         row=self.row(item) if item else -1
+        self._pressed_id = item.data(Qt.UserRole) if item and event.button() == Qt.LeftButton else None
         grouped=(hasattr(owner,'select_timeline_group') and owner.workspace_engine!='shot_sequence'
                  and getattr(owner,'grouped_sequence',None) and owner.grouped_sequence.enabled)
         if grouped and event.button()==Qt.MouseButton.LeftButton and 0<=row<len(owner.segments):
@@ -703,89 +710,6 @@ class TimelineListWidget(QListWidget):
         if getattr(self,'_group_selection_click',False):
             self._group_selection_click=False;event.accept();return
         super().mouseReleaseEvent(event)
-
-    @staticmethod
-    def _media_paths(event) -> list[str]:
-        if not event.mimeData().hasUrls():
-            return []
-        supported = {".png", ".jpg", ".jpeg", ".webp", ".gif", *TIMELINE_VIDEO_SUFFIXES}
-        return [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in supported]
-
-    @staticmethod
-    def _project_paths(event) -> list[str]:
-        if not event.mimeData().hasUrls():
-            return []
-        supported = {".ltxd", ".json"}
-        return [
-            url.toLocalFile() for url in event.mimeData().urls()
-            if url.isLocalFile() and Path(url.toLocalFile()).is_file() and Path(url.toLocalFile()).suffix.casefold() in supported
-        ]
-
-    def dragEnterEvent(self, event) -> None:
-        if self._media_paths(event) or self._project_paths(event):
-            self.setProperty("dropActive", True)
-            self.style().unpolish(self)
-            self.style().polish(self)
-            event.acceptProposedAction()
-            return
-        super().dragEnterEvent(event)
-
-    def dragMoveEvent(self, event) -> None:
-        media_paths = self._media_paths(event)
-        project_paths = self._project_paths(event)
-        if media_paths or project_paths:
-            replacing = bool(getattr(event, "modifiers", lambda: Qt.KeyboardModifier.NoModifier)() & Qt.KeyboardModifier.ControlModifier)
-            target = self.itemAt(event.position().toPoint()) if replacing else None
-            if project_paths and all(Path(path).suffix.casefold() == '.ltxd' for path in project_paths):
-                self._drop_index = self.project_insertion_index(event.position().toPoint())
-            else:
-                self._drop_index = self.row(target) if target else self.insertion_index(event.position().toPoint()) if media_paths else -1
-            self.viewport().update()
-            event.acceptProposedAction()
-            return
-        super().dragMoveEvent(event)
-
-    def dragLeaveEvent(self, event) -> None:
-        self._clear_drop_state()
-        super().dragLeaveEvent(event)
-
-    def dropEvent(self, event) -> None:
-        paths = self._media_paths(event)
-        project_paths = self._project_paths(event)
-        insertion_index = self.insertion_index(event.position().toPoint())
-        group_index = self.project_insertion_index(event.position().toPoint())
-        self._clear_drop_state()
-        if project_paths:
-            if all(Path(path).suffix.casefold() == '.ltxd' for path in project_paths) and self.count():
-                self.project_groups_dropped.emit(project_paths, group_index)
-            else:
-                self.projects_dropped.emit(project_paths)
-            event.acceptProposedAction()
-            return
-        if paths:
-            target = self.itemAt(event.position().toPoint()) if getattr(event, "modifiers", lambda: Qt.KeyboardModifier.NoModifier)() & Qt.KeyboardModifier.ControlModifier else None
-            if target:
-                self.files_replaced.emit(paths, self.row(target))
-            else:
-                self.files_dropped.emit(paths, insertion_index)
-            event.acceptProposedAction()
-            return
-        super().dropEvent(event)
-
-    def _clear_drop_state(self) -> None:
-        self._drop_index = -1
-        self.setProperty("dropActive", False)
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.viewport().update()
-
-    def insertion_index(self, point) -> int:
-        item = self.itemAt(point)
-        if item is None:
-            return self.count()
-        row = self.row(item)
-        rect = self.visualItemRect(item)
-        return row + (1 if point.x() >= rect.center().x() else 0)
 
     def project_insertion_index(self, point):
         if not self.count():
@@ -810,12 +734,6 @@ class TimelineListWidget(QListWidget):
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
         self.viewport_painted.emit()
-        if self._drop_index < 0:
-            return
-        x = self.drop_indicator_x(self._drop_index)
-        painter = QPainter(self.viewport())
-        painter.setPen(QPen(QColor("#68b9ee"), 4))
-        painter.drawLine(x, 4, x, self.viewport().height() - 4)
 
 
 class ProjectListWidget(QListWidget):
@@ -4627,7 +4545,6 @@ class MainWindow(QMainWindow):
         self.timeline.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.timeline.setSpacing(0)
         self.timeline.setFixedHeight(self.timeline_height)
-        self.timeline.setDragDropMode(QListWidget.DragDropMode.InternalMove)
         self.timeline.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.timeline.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.timeline.customContextMenuRequested.connect(self.timeline_menu)
@@ -4635,7 +4552,7 @@ class MainWindow(QMainWindow):
         self.timeline.currentRowChanged.connect(self.update_timeline_selection_style)
         self.timeline.itemSelectionChanged.connect(lambda:self.update_timeline_selection_style(self.timeline.currentRow()))
         self.timeline.itemClicked.connect(self.reload_clicked_segment)
-        self.timeline.model().rowsMoved.connect(lambda *_: self.sync_order())
+        self.timeline.segment_moved.connect(lambda *args: self.timeline_groups.move_segment(*args))
         self.timeline.files_dropped.connect(self.add_media_paths)
         self.timeline.files_replaced.connect(self.replace_timeline_media)
         self.timeline.projects_dropped.connect(self.project_files_dropped)
@@ -10092,32 +10009,46 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Text-only segment added; enter its prompt or use Magic Build")
 
 
-    def add_media_paths(self, paths: list[str], insert_index: int | None = None) -> None:
+    def add_media_paths(self, paths: list[str | QImage], insert_index: int | None = None, target_group=None, split=None) -> None:
         if self.workspace_engine == "shot_sequence":
-            self.shot_sequence_panel.add_paths(paths,insert_index)
+            self.shot_sequence_panel.add_paths([p for p in paths if not isinstance(p, QImage)], insert_index)
             return
         if self.prompt_only_workspace:
             return
-        paths = [path for path in paths if Path(path).is_file()]
         if not paths:
             return
         kinds = self.timeline_media_kinds()
-        allowed_paths = [path for path in paths if ("video" if Path(path).suffix.lower() in TIMELINE_VIDEO_SUFFIXES else "image") in kinds]
+        def media_kind(path):
+            if not isinstance(path, QImage) and Path(path).suffix.lower() in TIMELINE_VIDEO_SUFFIXES:
+                return "video"
+            return "image"
+
+        allowed_paths = [path for path in paths if media_kind(path) in kinds]
         if len(allowed_paths) != len(paths):
             self.statusBar().showMessage("Media types unsupported by this workspace were skipped.")
         paths = allowed_paths
         if not paths:
             return
-        if not self.timeline_count_allowed(len(self.segments) + len(paths)):
+        if not self.timeline_count_allowed(len(self.segments) + len(paths) + int(bool(split))):
             return
-        self.settings.setValue("last_media_dir", str(Path(paths[0]).parent))
-        target_group = self._active_render_group if self.video_extensions else 0
-        group_rows = [i for i,s in enumerate(self.segments) if s.render_group==target_group]
-        target = (group_rows[-1]+1 if group_rows else len(self.segments)) if insert_index is None else max(0,min(insert_index,len(self.segments)))
-        if insert_index is not None and target<len(self.segments):target_group=self.segments[target].render_group
+        if not isinstance(paths[0], QImage):
+            self.settings.setValue("last_media_dir", str(Path(paths[0]).parent))
+        if insert_index is None:
+            target_group = self._active_render_group if self.video_extensions else 0
+            target = max((i+1 for i, s in enumerate(self.segments) if s.render_group == target_group),
+                         default=len(self.segments))
+        else:
+            target = max(0, min(insert_index, len(self.segments)))
+            if target_group is None:
+                target_group = self.segments[min(target, len(self.segments)-1)].render_group if self.segments else 0
         if self.linked_group(target_group):
             return
-        before_id = self.segments[target].id if target < len(self.segments) else None
+        before = target < len(self.segments) and self.segments[target].render_group == target_group
+        anchor = self.segments[target if before else target-1].id if self.segments else None
+        if split:
+            if not before or anchor != split[0]:
+                return
+            original = copy.deepcopy(self.segments[target])
         workspace = (self.workspace_revision, self.current_project_id)
         self.statusBar().showMessage(f"Preparing {len(paths)} media file(s) in background…")
 
@@ -10125,19 +10056,46 @@ class MainWindow(QMainWindow):
             if workspace != (self.workspace_revision, self.current_project_id):
                 return
             prepared, errors = result
-            if not self.timeline_count_allowed(len(self.segments) + len(prepared)):
+            if not self.timeline_count_allowed(len(self.segments) + len(prepared) + int(bool(split))):
                 return
-            index = next((i for i, segment in enumerate(self.segments) if segment.id == before_id), len(self.segments))
+            index = next((i + int(not before) for i, segment in enumerate(self.segments)
+                          if segment.id == anchor and segment.render_group == target_group),
+                         0 if anchor is None and not self.segments else None)
+            if index is None or self.linked_group(target_group):
+                self.statusBar().showMessage("The drop target changed. Drop the media again.", 6000)
+                return
+            starts = self.timeline_groups.linked_starts()
+            image_duration = 5.0
+            if prepared and insert_index is not None and all(entry[1] == "image" for entry in prepared):
+                limit = self.render_group_limit(target_group)
+                if limit is not None:
+                    used = sum(s.duration for s in self.segments if s.render_group == target_group)
+                    available = int((limit - used) * FPS + .0001) // len(prepared)
+                    if available > 0:
+                        image_duration = min(image_duration, available / FPS)
+            if split and prepared:
+                if (self.segments[index] != original or original.artwork_status == "generating"
+                        or self.ai_busy or getattr(self, "timeline_review_pending", None)):
+                    self.statusBar().showMessage("The target is busy or changed. Drop the image again.", 6000)
+                    return
+                try:
+                    self.segments[index:index+1] = split_segment(self.segments[index], split[1] / FPS, FPS)
+                except ValueError:
+                    return
+                index += 1
+            previous = {s.id: s.duration for s in self.segments if s.render_group == target_group}
             for path, kind, preview, frames, trim, name in prepared:
-                duration = 1.0 if kind == "video" else 5.0
+                duration = 1.0 if kind == "video" else image_duration
                 self.segments.insert(index, Segment(name, path, preview, kind, "end" if index % 2 else "start", duration=duration, media_duration_frames=frames, trim_start=trim, render_group=target_group))
                 index += 1
             if prepared:
-                self.mark_dirty()
-                self.refresh_timeline(max(0, index - 1))
+                self.timeline_groups.finish_move(index - 1, starts)
             if errors:
                 QMessageBox.warning(self, "Media error", "\n".join(errors))
-            self.statusBar().showMessage(f"Added {len(prepared)} media file{'s' if len(prepared) != 1 else ''}")
+            message = f"Added {len(prepared)} media file{'s' if len(prepared) != 1 else ''}"
+            if any(s.duration != previous[s.id] for s in self.segments if s.id in previous):
+                message += " · Durations adjusted to fit the group time limit"
+            self.statusBar().showMessage(message)
 
         self.start_disk_job(_prepare_media_batch, (paths, self.project_media_directory()), ready,
                             lambda message: QMessageBox.warning(self, "Media error", message))
@@ -10232,10 +10190,13 @@ class MainWindow(QMainWindow):
             starts = self.group_tile_starts()
             encoder_size = self.conditioning_encoder_size()
             missing_media_sizes = {}
+            group_numbers = {key: i for i, key in enumerate(self.render_groups(), 1)}
             for index, segment in enumerate(self.segments):
                 item = QListWidgetItem()
                 item.setData(Qt.ItemDataRole.UserRole, segment.id)
                 item.setData(Qt.ItemDataRole.UserRole + 1, segment.render_group)
+                if len(group_numbers) > 1:
+                    item.setData(Qt.UserRole + 2, group_numbers[segment.render_group])
                 item.setSizeHint(QSize(widths[index], card_height))
                 self.timeline.addItem(item)
             # Let Qt lay out the complete row once before installing card widgets.
@@ -10430,18 +10391,6 @@ class MainWindow(QMainWindow):
         if hasattr(self,'extension_brackets'):self.extension_brackets.update()
         if hasattr(self, 'studio') and not self._loading:
             self.studio.frame_warning.refresh()
-
-    def sync_order(self) -> None:
-        if self._loading:
-            return
-        self.reject_segment_prompt_review()
-        ordered_ids = [self.timeline.item(row).data(Qt.ItemDataRole.UserRole) for row in range(self.timeline.count())]
-        ordered=order_segments_by_ids(self.segments,ordered_ids)
-        groups=list(dict.fromkeys(segment.render_group for segment in ordered))
-        self.segments=[segment for group in groups for segment in ordered if segment.render_group==group]
-        self.retime_unified_prompt()
-        self.refresh_timeline(self.timeline.currentRow())
-        self.mark_dirty()
 
     def update_segment_start_times(self) -> None:
         starts = self.group_tile_starts()
@@ -13476,8 +13425,7 @@ class MainWindow(QMainWindow):
 
 
 
-    def replace_timeline_media(self, paths: list[str], index: int, *, convert_text=False) -> None:
-        paths = [path for path in paths if Path(path).is_file()]
+    def replace_timeline_media(self, paths: list[str | QImage], index: int, *, convert_text=False) -> None:
         if not paths or not 0 <= index < len(self.segments):
             return
         if self.linked_group(self.segments[index].render_group):
@@ -13491,6 +13439,8 @@ class MainWindow(QMainWindow):
             location = next((i for i, item in enumerate(self.segments) if item.id == target_id), -1)
             if prepared and location >= 0:
                 old = self.segments[location]
+                if self.linked_group(old.render_group):
+                    return
                 path, kind, preview, frames, trim, name = prepared[0]
                 replacement=copy.deepcopy(old)
                 replacement.name=name;replacement.media_path=path;replacement.preview_path=preview
@@ -13504,7 +13454,7 @@ class MainWindow(QMainWindow):
                 self.mark_dirty()
                 self.refresh_timeline(location)
                 if len(prepared) > 1:
-                    self.add_media_paths(paths[1:], location + 1)
+                    self.add_media_paths(paths[1:], location + 1, old.render_group)
             if errors:
                 QMessageBox.warning(self, "Media error", "\n".join(errors))
         self.start_disk_job(_prepare_media_batch, (paths, self.project_media_directory()), ready,

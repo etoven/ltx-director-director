@@ -18,7 +18,23 @@ Segment cards keep their place while previews load. Scroll the timeline to load 
 | Video | Source footage or movement context | Add media or timeline drag-and-drop; MP4 and WebM |
 | Text | An action, pause or transition without its own reference image | Add text |
 
-Drop media near the position where you want it inserted. The timeline shows when it is accepting a drop. Project archives and Director JSON dropped into supported project or timeline areas open or import their workspaces.
+Drag an image onto the timeline to create a new image segment with a blank prompt. Hold **Ctrl** while dropping onto an existing card to replace its media and keep its prompt and timing.
+
+### Insert, move or split
+
+Drag the body of a card to move just that segment, even when the whole group is highlighted. For either a card or an image, aim near an edge to snap to the boundary. At the join between two groups, move slightly onto the side that should receive the card. Check the group number in the dashed placeholder.
+
+![Moving one segment to the start of Group 2](images/timeline-boundary.png)
+
+Move farther inside a card to preview a split. **Split at 48f** means 48 frames from the start of that card. Release to place the new image or moved segment between the two pieces. The second piece resumes from the cut with the same prompt and source. The group's time limit still applies.
+
+![The solid line marks a cut 48 frames into the destination card](images/timeline-split.png)
+
+Use **+ → Add empty group** or **Shift+G** to add a group after the current one. Drag the dotted grip on a group header to move all its cards together. Moving the last card out of a group leaves a blank text segment to retain the group's settings and attachments. Linked groups remain read-only.
+
+### Other media
+
+Project archives and Director JSON dropped into supported project or timeline areas open or import their workspaces.
 
 Videos use a preview frame from the clip’s final second for the timeline and AI image context. The complete source clip remains available for project storage and export. A GIF is handled as image media; use MP4 or WebM for a video segment.
 

@@ -165,29 +165,96 @@ class ProjectPicker(QDialog):
 
 
 class TimelineGroups(QObject):
+    def move_segment(self, ident, boundary, destination, split=None):
+        """Move the pressed card. The drop boundary refers to the pre-move list."""
+        from .blend_timing import FPS
+        from .models import split_segment
+
+        o = self.owner
+        items = o.segments
+        if (o.ai_busy or o.workspace_engine == 'shot_sequence' or getattr(o, 'timeline_review_pending', None)
+                or not 0 <= boundary <= len(items) or o.linked_group(destination)):
+            return
+        row = next((i for i, item in enumerate(items) if item.id == ident), None)
+        if row is None or o.linked_group(items[row].render_group):
+            return
+        moving = items[row]
+        source = moving.render_group
+        if not any(s.render_group == destination for s in items[max(0, boundary-1):boundary+1]):
+            return
+        if split:
+            if boundary >= len(items) or row == boundary:
+                return
+            target = items[boundary]
+            if (target.id != split[0] or target.render_group != destination
+                    or target.artwork_status == 'generating'):
+                return
+        elif source == destination and boundary in (row, row+1):
+            return
+        groups = o.render_groups()
+        keep_group = source != destination and len(groups[source]) == 1
+        if not o.timeline_count_allowed(len(items) + int(keep_group) + int(bool(split))):
+            return
+        o.finish_prompt_reviews()
+        o.store_render_group()
+        if split:
+            try:
+                halves = split_segment(target, split[1] / FPS, FPS)
+            except ValueError:
+                return
+        starts = self.linked_starts()
+        if keep_group:
+            items[row] = Segment('Text segment', '', '', 'text', 'text', '',
+                                 moving.duration, render_group=source)
+        else:
+            items.pop(row)
+            if row < boundary:
+                boundary -= 1
+        moving.render_group = destination
+        if split:
+            items[boundary:boundary+1] = halves
+            boundary += 1
+        items.insert(boundary, moving)
+        before = {s.id: s.duration for s in items if s.render_group == destination}
+        self.finish_move(boundary, starts)
+        if any(s.duration != before[s.id] for s in o.segments if s.id in before):
+            o.statusBar().showMessage("Durations adjusted to fit the destination group’s time limit.", 6000)
+
+    def linked_starts(self):
+        o = self.owner
+        return {key: group_window(o, key)[0] for key in o.render_groups() if o.linked_group(key)}
+
+    def finish_move(self, row, starts):
+        o = self.owner
+        o.grouped_sequence.data.pop('authoring', None)
+        o.timeline_preview.cancel()
+        o.grouped_sequence.timeline_active = False
+        o.refresh_timeline(row)
+        if starts:
+            offsets = {ident: group_window(o, key)[0] - start for key, start in starts.items()
+                       for ident in o.render_group_options[str(key)]['projectLink'].get('audioIds', [])}
+            records = o.audio_panel.records()
+            if any(offsets.get(record['id']) for record in records):
+                for record in records:
+                    record['start_frame'] += offsets.get(record['id'], 0)
+                o.audio_panel.set_project(records, o.audio_panel.enabled.isChecked())
+        o.retime_unified_prompt()
+        o.mark_dirty()
+
     def reorder(self,group,before=None):
         """Move one complete group, preserving its IDs, media and inner order."""
         o=self.owner;groups=o.render_groups();order=list(groups)
-        if group not in groups or before==group or o.ai_busy:return
-        o.store_render_group()
+        if group not in groups or before == group or o.ai_busy or (before is not None and before not in groups):
+            return
         order.remove(group)
-        order.insert(order.index(before) if before in order else len(order),group)
-        if order==list(groups):return
-        starts={key:group_window(o,key)[0] for key in groups}
-        o.segments=[segment for key in order for segment in groups[key]]
-        offsets={key:group_window(o,key)[0]-starts[key] for key in groups}
-        records=o.audio_panel.records()
-        linked={ident:key for key in groups for ident in
-                o.render_group_options.get(str(key),{}).get('projectLink',{}).get('audioIds',[])}
-        if any(record['id'] in linked for record in records):
-            for record in records:
-                if record['id'] in linked:record['start_frame']+=offsets[linked[record['id']]]
-            o.audio_panel.set_project(records,o.audio_panel.enabled.isChecked())
-        o.grouped_sequence.data.pop('authoring',None)
-        o.timeline_preview.cancel();o.grouped_sequence.timeline_active=False
-        o.retime_unified_prompt()
-        o.refresh_timeline(next(i for i,s in enumerate(o.segments) if s.render_group==group))
-        o.mark_dirty()
+        order.insert(order.index(before) if before is not None else len(order), group)
+        if order == list(groups):
+            return
+        o.finish_prompt_reviews()
+        o.store_render_group()
+        starts = self.linked_starts()
+        o.segments = [segment for key in order for segment in groups[key]]
+        self.finish_move(next(i for i, s in enumerate(o.segments) if s.render_group == group), starts)
 
     def __init__(self, owner):
         super().__init__(owner)
@@ -299,24 +366,29 @@ class TimelineGroups(QObject):
         sequence = o.workspace_engine == 'shot_sequence'
         rows = [i for i, item in enumerate(o.segments)
                 if (item.id == shot_id if sequence and shot_id else item.render_group == group)]
-        if not rows:
+        if o.ai_busy or (not rows and (o.segments or sequence)):
             return
         models, key, mode, seconds, count, frames = defaults(o.settings, o.workspace_definitions)
         if not key:
             o.statusBar().showMessage('Enable a MiniMax workspace to add an empty project group.', 6000)
             return
-        row = rows[-1] + 1
+        row = rows[-1] + 1 if rows else 0
         o.finish_prompt_reviews()
         if sequence:
             o.grouped_sequence.ensure_authoring()
         else:
             o.store_render_group()
         # Group IDs also own attachments, renders and drafts. Only change display order.
-        new = max([*o.render_groups(), *map(int, o.render_group_options)]) + 1
+        new = max([*o.render_groups(), *map(int, o.render_group_options)]) + 1 if rows else 0
         total = seconds * FPS
         length, extra = divmod(total, count)
         segments = [Segment('Text segment', '', '', 'text', 'text', '',
                             (length + (i < extra)) / FPS, render_group=new) for i in range(count)]
+        if not rows:
+            o.segments.extend(segments)
+            o.refresh_timeline(0)
+            o.mark_dirty()
+            return
         workspace = copy.deepcopy(models[key])
         context = dict(projectType=key, workspaceDefinition=workspace, globalPrompt='', directorIntent='',
                        directionOptions=dict(requestedLength=seconds),
